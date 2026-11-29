@@ -1,0 +1,140 @@
+# Sync protocol v1 (preview)
+
+Status: source-only preview. `FinaticMT5SyncEA.mq5`, `FinaticMT4SyncEA.mq4` and `FinaticSyncCore.mqh` are not
+compiled, not tested on a terminal, and not release assets. The shipped connector is still
+`FinaticMT{4,5}ConnectorEA` until Phase 0/1 acceptance. Server side: FinaticBackground `POST .../sync`, behind
+`MT_SYNC_ROUTE_ENABLED` (default off). Background-side operator notes: `docs/mt-sync-route.md` there.
+
+## Why
+
+The legacy EA posts one synchronous `WebRequest` per trade event from `OnTradeTransaction` (events lost on
+failure, handler blocked up to 12 s), polls commands every 15 s, and the MT4 build relies on `OnTrade()`, which
+MQL4 does not have. v1 replaces that with enqueue-only handlers and one serialized loop.
+
+## EA behaviour
+
+- Inputs: `FinaticConnectorId`, `FinaticConnectorSecret`, `FinaticIngestUrl` (the connector's ingest URL; the EA
+  appends `/sync`). Everything else is server-driven or a constant.
+- `EventSetMillisecondTimer(100)` drives `finaticSyncTick()`. One request in flight. A request is due when
+  `GetTickCount()` passes the deadline set from the last response's `next_ms` (or a capped exponential backoff on
+  failure).
+- MT5 `OnTradeTransaction` only builds the event JSON and appends it to the outbox. No network in the handler.
+- MT4 has no trade event. `OnTimer` diffs `OrdersTotal()/OrderSelect` against the previous pool (opened, SL/TP/
+  price/lots changed, pending triggered, closed/deleted) and enqueues events. A position that opens and closes
+  between two diffs is invisible to the diff; history sync is the backstop. A closed position also schedules a
+  reconcile snapshot, at most every 30 s.
+- Event shapes reuse the legacy types (`order.upsert`, `order.fill`, `position.upsert`, `history.batch`), so
+  server normalizers need no change. MT4 close fills use `deal_id = "<ticket>-close"` and the opposite side.
+  Confirm the server mapping for these during Phase 1 acceptance.
+
+### Files (terminal `MQL{4,5}\Files`, prefix `finatic_<first 8 of connector id>`)
+
+| file | content | rewrite |
+|---|---|---|
+| `.outbox` | `H|<epoch>|<next_seq>|#` then `E|<seq>|<event json>|#` | appended per event; rewritten on ack |
+| `.results` | `R|<command_id>|<result json>|#` pending results | appended; rewritten when acked |
+| `.seen` | `S|<command_id>|<P or S>|<result json>|#` last 500 commands | appended; trimmed |
+
+Text, UTF-16, `%`/CR/LF escaped, every line ends `|#` so a line cut by a crash is ignored. Rewrites go through a
+temp file and `FileMove(... FILE_REWRITE)`. The outbox is bounded (5000 events / 8 MB): beyond that the newest
+event is refused (the sequence stays gap-free), a counter is sent as `outbox_dropped`, and a reconcile snapshot is
+scheduled. A new `epoch` (random, generated when no outbox header exists) tells the server to reset its ack
+baseline.
+
+## Request
+
+`POST <IngestUrl>/sync`, `Content-Type: application/json`, signed exactly like the legacy routes:
+`X-Finatic-Signature` = hex HMAC-SHA256(secret, raw body), `X-Finatic-Timestamp` = unix seconds (GMT),
+`X-Finatic-Connector-Id`, `X-Finatic-Scheme-Version: 1`. WebRequest timeout = `hold_ms + 5000`.
+
+```json
+{
+  "proto": 1,
+  "connector_version": "2.0.0-alpha.1",
+  "build": 5200,
+  "platform": "mt5",
+  "epoch": "1764331200-123456-4242",
+  "caps": ["sync_history", "place_order", "modify_order", "cancel_order"],
+  "hold_ms": 1000,
+  "outbox_dropped": 0,
+  "events": [{"seq": 41, "event_type": "order.upsert", "payload": {"...": "..."}}],
+  "results": [{"command_id": "...", "accepted": true, "executed": true, "status": "ok",
+               "retcode": 10009, "ea_result": {"retcode": 10009, "comment": "...", "ticket": 123}}],
+  "snapshot": {"accounts": [], "positions": [], "orders": [], "balances": []}
+}
+```
+
+- `events[].seq` is the outbox sequence (per connector and `epoch`), not the legacy HMAC sequence. Sync polls never
+  consume the legacy sequence.
+- `hold_ms` is `0` whenever the EA has an outbox, pending results or a due snapshot, so acks are not delayed.
+- `snapshot` is sent at start, when the server asks (`should_send_snapshot`), and after outbox overflow or an MT4
+  close; a refused snapshot is retried at most every 30 s.
+- `retcode` is the raw broker result: MT5 trade-server retcode, MT4 `GetLastError()` code. Policy and
+  normalization stay server-side.
+
+## Response (200)
+
+```json
+{
+  "server_proto": 1, "min_ea_proto": 1, "update_required": false,
+  "acked_seq": 41,
+  "commands": [{"command_id": "...", "id": "...", "kind": "place_order", "op": "place_order",
+                "payload": {}, "args": {}, "expires_at_ms": 1764331800000}],
+  "result_acks": ["..."], "rejected_results": [],
+  "snapshot_accepted": null, "should_send_snapshot": false,
+  "busy": false, "next_ms": 100, "hold_ms": 1000, "server_time_ms": 1764331200123
+}
+```
+
+- `acked_seq`: every event with `seq <= acked_seq` is durable on the server; the EA drops them from the outbox. It
+  never decreases the EA's own acked mark. A lower value than the EA's last event means "resend from
+  `acked_seq + 1`".
+- `result_acks`: command ids whose result the server has recorded (including duplicates); the EA drops them.
+- `next_ms`, `hold_ms`: server-driven pacing. `busy: true` means the server is still processing an earlier request
+  from this connector; the EA waits at least 500 ms.
+- `server_time_ms`: the EA keeps an offset and judges `expires_at_ms` on the server clock.
+- Non-200: 401 signature, 409 secret rotation, 404 route not enabled (EA polls every 30 s), 429 rate limited
+  (`Retry-After`), 503 capacity. The EA backs off 0.5 s doubling to 30 s.
+
+## Commands: idempotency and expiry
+
+1. The command id is generated by the server (the EA never invents one).
+2. On receipt the EA looks the id up in `.seen`. `S` = already executed: re-queue the stored result, do not
+   execute. `P` = started but no stored result (terminal stopped mid-command): do not execute, report
+   `status: "indeterminate"` so the server reconciles.
+3. `expires_at_ms` is required. Missing/unreadable: reject. Past the server-clock time: `status: "expired"`, not
+   executed.
+4. The EA writes `P` to `.seen` **before** the trade call and `S` + the result to `.results` right after it, before
+   the next network call. Execution is at most once per id; delivery is at least once (the server re-sends until it
+   sees the result).
+5. The server never delivers an expired command, and records `expired` first-writer-wins so a later report cannot
+   overwrite it as executed.
+
+Command ops (`kind`, legacy names): `sync_history`, `place_order`, `modify_order`, `cancel_order`. Executors and
+JSON helpers are byte-identical to the legacy EA (enforced by `tests/unit/test_mql_sync_ea_contract.py`); only
+the transport changed (`sync_history` queues its page into the outbox; results are recorded, not POSTed).
+
+## Versioning
+
+`proto` is the wire version (1). Additive fields only within a major; unknown fields are ignored by both sides.
+New behaviour is gated by `caps`. `min_ea_proto` lets the server say when an update is actually required.
+
+## Folding in Phase 0 findings
+
+Everything the Phase 0 terminal runs may change is a constant or server setting, not wire format:
+`FINATIC_TIMER_MS` (timer resolution/jitter), `hold_ms`/`next_ms` (server env), batch limits in
+`FinaticSyncCore.mqh`, and `FileMove` / `FILE_UNICODE` behaviour under Wine/macOS. Open points to confirm there:
+MQL4 `OnTrade` really absent, MT4 `CryptEncode`/`FileMove`/`EventSetMillisecondTimer` availability on old builds,
+WebRequest TLS/keep-alive behaviour, outbox file semantics under the macOS and Wine sandboxes.
+
+## Known issue in the legacy MT5 EA
+
+`FinaticMT5ConnectorEA.mq5` v1.0.2 builds the `order.fill` event as `..."side":"<side>,"login":...` (the closing
+quote after the side value is missing), which is invalid JSON. The sync EA fixes it; the legacy file is
+intentionally untouched here.
+
+## Not verified
+
+Nothing in the EA sources has been compiled or run (no MetaEditor/terminal available). Python-side tests only
+check structure: shared core identical in both folders, three inputs, helpers defined, brackets balanced, legacy
+executors unchanged, enqueue-only `OnTradeTransaction`, no `OnTrade` in MT4, command-safety ordering.

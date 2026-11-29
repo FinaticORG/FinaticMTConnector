@@ -1,0 +1,208 @@
+"""Static contract checks for the sync-protocol preview EAs (no MetaEditor available).
+
+These do not replace compiling and running the EAs on a real terminal; they pin the
+structural properties the design depends on so a refactor cannot silently drop them.
+"""
+
+import re
+from pathlib import Path
+
+import pytest
+
+REF = (
+    Path(__file__).resolve().parents[2]
+    / "src/finatic_mt_connector/ea_reference"
+)
+MT4_EA = REF / "mt4/FinaticMT4SyncEA.mq4"
+MT5_EA = REF / "mt5/FinaticMT5SyncEA.mq5"
+MT4_CORE = REF / "mt4/FinaticSyncCore.mqh"
+MT5_CORE = REF / "mt5/FinaticSyncCore.mqh"
+LEGACY_MT4 = REF / "mt4/FinaticMT4ConnectorEA.mq4"
+LEGACY_MT5 = REF / "mt5/FinaticMT5ConnectorEA.mq5"
+
+FUNCTION_START = re.compile(r"^[A-Za-z_][\w<>:]*\s+(\w+)\s*\(")
+
+# Copied from the legacy EA and expected to stay byte-identical (executors, JSON, HMAC).
+VERBATIM_COMMON = (
+    "finaticJsonEscape",
+    "finaticExtractBalancedJsonObject",
+    "finaticSkipJsonWhitespace",
+    "finaticSkipJsonStringToken",
+    "finaticSkipJsonNumberToken",
+    "finaticSkipJsonValueAtDepth",
+    "finaticSkipJsonValue",
+    "finaticFindDirectJsonFieldValue",
+    "finaticIsExactJsonObject",
+    "finaticExtractJsonObjectField",
+    "finaticExtractJsonNonnegativeIntegerField",
+    "finaticExtractJsonDoubleField",
+    "finaticExtractJsonBoolField",
+    "finaticExecutePlaceOrderCommand",
+    "finaticExecuteCancelOrderCommand",
+    "finaticExecuteModifyOrderCommand",
+    "finaticExtractJsonStringField",
+    "finaticHmacSha256Hex",
+    "finaticBuildSnapshotInnerPayload",
+)
+
+
+def _functions(path: Path) -> dict[str, str]:
+    lines = path.read_text(encoding="utf-8").split("\n")
+    found: dict[str, str] = {}
+    index = 0
+    while index < len(lines):
+        match = FUNCTION_START.match(lines[index])
+        if match and not lines[index].rstrip().endswith(";"):
+            end = index
+            while end < len(lines) and lines[end] != "  }":
+                end += 1
+            found[match.group(1)] = "\n".join(lines[index : end + 1])
+            index = end
+        index += 1
+    return found
+
+
+_TOKEN = re.compile(r"""//[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'""")
+
+
+def _strip_strings_and_comments(source: str) -> str:
+    """Single left-to-right pass so quotes in comments and char literals are safe."""
+
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return "" if token.startswith("//") else token[0] * 2
+
+    return _TOKEN.sub(replace, source)
+
+
+EAS = (
+    ("mt4", MT4_EA, MT4_CORE, LEGACY_MT4),
+    ("mt5", MT5_EA, MT5_CORE, LEGACY_MT5),
+)
+
+
+def test_shared_core_is_identical_for_both_platforms() -> None:
+    assert MT4_CORE.read_bytes() == MT5_CORE.read_bytes()
+
+
+@pytest.mark.parametrize(("platform", "ea", "core", "legacy"), EAS)
+def test_only_three_inputs(
+    platform: str, ea: Path, core: Path, legacy: Path
+) -> None:
+    inputs = re.findall(r"^input\s+\w+\s+(\w+)", ea.read_text(), re.M)
+    assert inputs == [
+        "FinaticConnectorId",
+        "FinaticConnectorSecret",
+        "FinaticIngestUrl",
+    ]
+
+
+@pytest.mark.parametrize(("platform", "ea", "core", "legacy"), EAS)
+def test_every_called_helper_is_defined(
+    platform: str, ea: Path, core: Path, legacy: Path
+) -> None:
+    source = _strip_strings_and_comments(
+        ea.read_text() + "\n" + core.read_text()
+    )
+    defined = set(_functions(ea)) | set(_functions(core))
+    called = set(re.findall(r"\b(finatic\w+)\s*\(", source))
+    assert called - defined == set()
+
+
+@pytest.mark.parametrize(("platform", "ea", "core", "legacy"), EAS)
+def test_brackets_balance_outside_strings(
+    platform: str, ea: Path, core: Path, legacy: Path
+) -> None:
+    for path in (ea, core):
+        stripped = _strip_strings_and_comments(path.read_text())
+        for opening, closing in ("{}", "()", "[]"):
+            assert stripped.count(opening) == stripped.count(closing), (
+                path.name,
+                opening,
+            )
+
+
+@pytest.mark.parametrize(("platform", "ea", "core", "legacy"), EAS)
+def test_executors_and_json_helpers_are_unchanged_from_legacy(
+    platform: str, ea: Path, core: Path, legacy: Path
+) -> None:
+    new, old = _functions(ea), _functions(legacy)
+    for name in VERBATIM_COMMON:
+        assert name in new, name
+        assert new[name] == old[name], name
+
+
+@pytest.mark.parametrize(("platform", "ea", "core", "legacy"), EAS)
+def test_sync_history_only_changes_transport(
+    platform: str, ea: Path, core: Path, legacy: Path
+) -> None:
+    body = _functions(ea)["finaticExecuteSyncHistoryCommand"]
+    assert "finaticPostMinimalRoute" not in body
+    assert "finaticOutboxEnqueue" in body
+    assert "finaticRecordCommandResult" in body
+
+
+@pytest.mark.parametrize(("platform", "ea", "core", "legacy"), EAS)
+def test_no_legacy_sequence_or_blocking_post_in_sync_ea(
+    platform: str, ea: Path, core: Path, legacy: Path
+) -> None:
+    source = _strip_strings_and_comments(ea.read_text() + core.read_text())
+    for forbidden in (
+        "GlobalVariable",
+        "finaticPostMinimalRoute",
+        "FinaticSecretVersion",
+        "FinaticHeartbeatSeconds",
+    ):
+        assert forbidden not in source, forbidden
+
+
+def test_mt5_trade_transaction_only_enqueues() -> None:
+    handler = _functions(MT5_EA)["OnTradeTransaction"]
+    assert "finaticOutboxEnqueue" in handler
+    for forbidden in ("WebRequest", "finaticSync", "finaticHttp"):
+        assert forbidden not in handler
+
+
+def test_mt5_fill_event_closes_the_side_string() -> None:
+    builder = _functions(MT5_EA)["finaticBuildTransactionEventJson"]
+    assert r'"\",\"login\":\"" + login + "\"}}"' in builder, (
+        "side value must be followed by a closing quote"
+    )
+
+
+def test_mt4_uses_order_pool_diff_not_ontrade() -> None:
+    source = _strip_strings_and_comments(MT4_EA.read_text())
+    assert not re.search(r"\bvoid\s+OnTrade\s*\(", source)
+    timer = _functions(MT4_EA)["OnTimer"]
+    assert timer.index("finaticMt4DiffOrderPool") < timer.index(
+        "finaticSyncTick"
+    )
+
+
+def test_mt4_sources_avoid_mql5_only_api() -> None:
+    source = _strip_strings_and_comments(
+        MT4_EA.read_text() + MT4_CORE.read_text()
+    )
+    for forbidden in (
+        "MqlTradeRequest",
+        "PositionSelect",
+        "HistoryDealGet",
+        "GetTickCount64",
+        "OnTradeTransaction",
+        "uchar",
+    ):
+        assert forbidden not in source, forbidden
+
+
+def test_command_safety_rules_present_in_core() -> None:
+    handler = _functions(MT5_CORE)["finaticHandleCommand"]
+    # Dedupe lookup, expiry check and the pre-execution marker, in that order.
+    positions = [
+        handler.index("finaticSeenFind"),
+        handler.index("expires_at_ms"),
+        handler.index('finaticSeenMark(commandId, "P"'),
+        handler.index("finaticDispatchCommand"),
+    ]
+    assert positions == sorted(positions)
+    assert "indeterminate" in handler
+    assert "expired" in handler
