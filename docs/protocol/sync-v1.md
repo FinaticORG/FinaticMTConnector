@@ -133,6 +133,20 @@ WebRequest TLS/keep-alive behaviour, outbox file semantics under the macOS and W
 quote after the side value is missing), which is invalid JSON. The sync EA fixes it; the legacy file is
 fixed in v1.0.3 (not yet released); FinaticBackground repairs the v1.0.2 pattern at ingress.
 
+v1.0.3 (unreleased) also fixes, in both the legacy and the sync MT5 EA:
+- `order.fill` side came from `trans.order_type`, which MT5 leaves unset for `DEAL_ADD`, so every sell deal
+  (including position closes) was reported as `buy`. The side now comes from `trans.deal_type`.
+- `ORDER_DELETE` was always sent as `cancelled`, but it also fires when an order fills. The status now comes from
+  `trans.order_state` (filled / partially_filled / expired / rejected / cancelled).
+- Every MQL datetime was sent as trade-server wall clock (for example GMT+2), and ingest stored it as UTC, hours off.
+  Times are now converted to UTC ISO-8601 using the current `TimeTradeServer() - TimeGMT()` offset, rounded to 15
+  minutes. History rows from before a server DST change are still off by that DST hour.
+- Live `order.fill` had no time, so Core rejected it (`FDX_ORDER_EXECUTION_EVIDENCE_MISSING`) even after the v1.0.2
+  JSON repair. It now carries `time`, `deal_type` and `position_id`. Non-trade deals (balance, credit, fees) are no longer
+  sent as fills; history sync reports them as transactions.
+- Snapshot positions now carry `time_open`.
+
+
 ## Compile status and Phase 0 notes (MetaEditor 4 build 1492 / MetaEditor 5 build 6361, Windows Server 2022)
 
 - All four EAs (`FinaticMT{4,5}ConnectorEA`, `FinaticMT{4,5}SyncEA`) compile with 0 errors, 0 warnings. Before this

@@ -214,3 +214,23 @@ def test_legacy_fill_event_closes_the_side_string(path: Path) -> None:
     source = path.read_text()
     assert 'side\\":\\"" + finaticMt' in source
     assert not re.search(r'order(?:_type|Type)\) \+\n\s+",\\"login', source)
+
+
+@pytest.mark.parametrize("path", [LEGACY_MT5, MT5_EA])
+def test_mt5_fill_side_status_and_times_follow_the_trade_server(
+    path: Path,
+) -> None:
+    """2026-11-29 VM run: a closing SELL deal was sent as side "buy" (trans.order_type
+    is not filled for DEAL_ADD), a filled order's ORDER_DELETE was sent as "cancelled",
+    and every MQL datetime went out as trade-server wall clock (GMT+2 on
+    MetaQuotes-Demo), stored as UTC two hours in the future."""
+    source = path.read_text()
+    builder = source[source.index("string finaticBuildTransactionEventJson") :]
+    builder = builder[: builder.index("\n  }\n")]
+    assert "finaticMt5DealSide((long)trans.deal_type)" in builder
+    assert 'status = "cancelled"' not in builder
+    assert "finaticMt5TerminalOrderStatus((long)trans.order_state)" in source
+    assert '\\"time\\":\\"" + dealTime' in source
+    assert '\\"time_open\\":\\"" + finaticUtcIso(openTime)' in source
+    assert "TimeToString(" not in source
+    assert "TimeTradeServer() - (long)TimeGMT()" in source
