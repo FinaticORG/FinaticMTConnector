@@ -133,8 +133,19 @@ WebRequest TLS/keep-alive behaviour, outbox file semantics under the macOS and W
 quote after the side value is missing), which is invalid JSON. The sync EA fixes it; the legacy file is
 fixed in v1.0.3 (not yet released); FinaticBackground repairs the v1.0.2 pattern at ingress.
 
+## Compile status and Phase 0 notes (MetaEditor 4 build 1492 / MetaEditor 5 build 6361, Windows Server 2022)
+
+- All four EAs (`FinaticMT{4,5}ConnectorEA`, `FinaticMT{4,5}SyncEA`) compile with 0 errors, 0 warnings. Before this
+  change `FinaticMT4SyncEA` failed with error 125 (`'index' - variable already defined`) twice in `FinaticSyncCore.mqh`:
+  MQL4 scopes a `for(int ...)` variable to the whole function.
+- MQL4 `StringFormat("%02x", uchar)` sign-extends bytes >= 0x80 (`ffffff8c`), so the HMAC signature produced by both MT4
+  EAs was malformed and never verifies. Fixed with `(int)byte & 0xFF` in both MT4 EAs. MT5 is not affected.
+- MQL4 `WebRequest` cannot reach a custom port (err 5200); an MT4 ingest URL must be on :80/:443.
+- The MT5 WebRequest allowlist is not persisted by a forced terminal kill; add it again through Options.
+- Observed on a demo account with the market closed: the sync EA command round trip is ~130 ms (MT5) / ~175 ms (MT4)
+  thanks to the server hold; MT4 `ERR_MARKET_CLOSED` surfaces as retcode 132, MT5 as 10018.
+
 ## Not verified
 
-Nothing in the EA sources has been compiled or run (no MetaEditor/terminal available). Python-side tests only
-check structure: shared core identical in both folders, three inputs, helpers defined, brackets balanced, legacy
-executors unchanged, enqueue-only `OnTradeTransaction`, no `OnTrade` in MT4, command-safety ordering.
+Trade-dependent behaviour (fills, modify/close events, run-once across a restart with a real order, outbox replay
+under a network drop) was not exercised while the FX market was closed; see the Phase 0 findings.

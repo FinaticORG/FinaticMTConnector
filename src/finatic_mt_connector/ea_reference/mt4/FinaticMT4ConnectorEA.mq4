@@ -1260,7 +1260,7 @@ string finaticHmacSha256Hex(string secretValue, string messageValue)
    string hexResult = "";
    for(i = 0; i < ArraySize(outerHash); i++)
      {
-      string byteHex = StringFormat("%02x", outerHash[i]);
+      string byteHex = StringFormat("%02x", (int)outerHash[i] & 0xFF);
       hexResult += byteHex;
      }
    return(hexResult);

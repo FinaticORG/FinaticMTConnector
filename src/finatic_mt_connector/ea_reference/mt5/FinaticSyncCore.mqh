@@ -368,8 +368,8 @@ void finaticResultsDrop(string &ackedIds[], int ackedCount)
    ArrayResize(g_resJson, keep);
    string lines[];
    ArrayResize(lines, keep);
-   for(int index = 0; index < keep; index++)
-      lines[index] = "R|" + g_resId[index] + "|" + finaticEscapeLine(g_resJson[index]) + "|#";
+   for(int lineIndex = 0; lineIndex < keep; lineIndex++)
+      lines[lineIndex] = "R|" + g_resId[lineIndex] + "|" + finaticEscapeLine(g_resJson[lineIndex]) + "|#";
    finaticRewriteLines(finaticFileName("results"), lines, keep);
   }
 
@@ -400,8 +400,8 @@ void finaticSeenRewrite()
    ArrayResize(g_seenResult, keep);
    string lines[];
    ArrayResize(lines, keep);
-   for(int index = 0; index < keep; index++)
-      lines[index] = "S|" + g_seenId[index] + "|" + g_seenState[index] + "|" + finaticEscapeLine(g_seenResult[index]) + "|#";
+   for(int lineIndex = 0; lineIndex < keep; lineIndex++)
+      lines[lineIndex] = "S|" + g_seenId[lineIndex] + "|" + g_seenState[lineIndex] + "|" + finaticEscapeLine(g_seenResult[lineIndex]) + "|#";
    if(finaticRewriteLines(finaticFileName("seen"), lines, keep))
       g_seenFileLines = keep;
   }
