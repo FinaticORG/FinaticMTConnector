@@ -1,7 +1,7 @@
-#property version   "1.02"
-#property description "Finatic MT4 Connector v1.0.2 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property version   "1.03"
+#property description "Finatic MT4 Connector v1.0.3 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 
-#define FINATIC_CONNECTOR_VERSION "1.0.2"
+#define FINATIC_CONNECTOR_VERSION "1.0.3"
 
 input string FinaticPlatform = "mt4";
 input string FinaticConnectorId = "";
@@ -43,7 +43,7 @@ int OnInit()
       finaticPushSnapshot();
    EventSetTimer(FinaticHeartbeatSeconds);
    Print(
-      "Finatic MT4 Connector v1.0.2: timer=",
+      "Finatic MT4 Connector v1.0.3: timer=",
       FinaticHeartbeatSeconds,
       "s base=",
       g_ingestBaseUrl,
@@ -328,7 +328,7 @@ string finaticBuildTradeEventJson()
          "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
          ",\"price\":" + DoubleToString(OrderOpenPrice(), 5) +
          ",\"side\":\"" + finaticMt4OrderSide(orderType) +
-         ",\"login\":\"" + login + "\"}}"
+         "\",\"login\":\"" + login + "\"}}"
       );
      }
    side = finaticMt4OrderSide(orderType);

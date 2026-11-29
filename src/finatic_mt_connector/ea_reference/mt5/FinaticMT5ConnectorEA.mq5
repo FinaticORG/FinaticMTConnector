@@ -1,7 +1,7 @@
-#property version   "1.02"
-#property description "Finatic MT5 Connector v1.0.2 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property version   "1.03"
+#property description "Finatic MT5 Connector v1.0.3 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 
-#define FINATIC_CONNECTOR_VERSION "1.0.2"
+#define FINATIC_CONNECTOR_VERSION "1.0.3"
 
 input string FinaticPlatform = "mt5";
 input string FinaticConnectorId = "";
@@ -40,7 +40,7 @@ int OnInit()
    if(FinaticSnapshotRequired)
       finaticPushSnapshot();
    EventSetTimer(FinaticHeartbeatSeconds);
-   Print("Finatic MT5 Connector v1.0.2: timer=", FinaticHeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", FinaticSignEnvelopes);
+   Print("Finatic MT5 Connector v1.0.3: timer=", FinaticHeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", FinaticSignEnvelopes);
    return(INIT_SUCCEEDED);
   }
 
@@ -298,7 +298,7 @@ string finaticBuildTransactionEventJson(const MqlTradeTransaction& trans)
          "\",\"volume\":" + DoubleToString(trans.volume, 4) +
          ",\"price\":" + DoubleToString(trans.price, 5) +
          ",\"side\":\"" + finaticMt5OrderSide((long)trans.order_type) +
-         ",\"login\":\"" + login + "\"}}"
+         "\",\"login\":\"" + login + "\"}}"
       );
      }
    string side = finaticMt5OrderSide((long)trans.order_type);

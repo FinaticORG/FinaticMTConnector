@@ -131,7 +131,7 @@ WebRequest TLS/keep-alive behaviour, outbox file semantics under the macOS and W
 
 `FinaticMT5ConnectorEA.mq5` v1.0.2 builds the `order.fill` event as `..."side":"<side>,"login":...` (the closing
 quote after the side value is missing), which is invalid JSON. The sync EA fixes it; the legacy file is
-intentionally untouched here.
+fixed in v1.0.3 (not yet released); FinaticBackground repairs the v1.0.2 pattern at ingress.
 
 ## Not verified
 

@@ -206,3 +206,11 @@ def test_command_safety_rules_present_in_core() -> None:
     assert positions == sorted(positions)
     assert "indeterminate" in handler
     assert "expired" in handler
+
+
+@pytest.mark.parametrize("path", [LEGACY_MT5, LEGACY_MT4])
+def test_legacy_fill_event_closes_the_side_string(path: Path) -> None:
+    """v1.0.3: the side value must be followed by a closing quote (v1.0.2 omitted it)."""
+    source = path.read_text()
+    assert 'side\\":\\"" + finaticMt' in source
+    assert not re.search(r'order(?:_type|Type)\) \+\n\s+",\\"login', source)
