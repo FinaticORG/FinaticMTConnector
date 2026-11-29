@@ -32,7 +32,7 @@ from finatic_mt_connector.security.signing import (
 )
 
 logger = logging.getLogger(__name__)
-CONNECTOR_VERSION = "1.0.2"
+CONNECTOR_VERSION = "1.0.3"
 MAX_PERSISTED_SEQUENCE = (1 << 53) - 1
 MAX_RECOVERABLE_SEQUENCE = MAX_PERSISTED_SEQUENCE - 1
 SEQUENCE_ERROR_CODE = "MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER"
