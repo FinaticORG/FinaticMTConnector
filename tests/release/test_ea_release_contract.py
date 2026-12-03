@@ -363,3 +363,55 @@ def test_local_release_checks_ci_and_publish_native_commands() -> None:
         r"\s*\n\s*-Arguments \$releaseArguments",
         local_release,
     )
+
+
+def test_release_build_runs_on_ephemeral_hosted_windows_runner() -> None:
+    workflow = (REPO_ROOT / ".github/workflows/ea-build.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "runs-on: windows-latest" in workflow
+    assert "runs-on: [self-hosted" not in workflow
+    assert "mt-builder" not in workflow
+    for installer in ("mt4/mt4setup.exe", "mt5/mt5setup.exe"):
+        assert (
+            "https://download.mql5.com/cdn/web/metaquotes.software.corp/"
+            + installer
+        ) in workflow
+    assert "Get-AuthenticodeSignature" in workflow
+    assert '-notmatch "O=MetaQuotes Ltd"' in workflow
+    assert workflow.index("Install official MetaTrader compilers") < (
+        workflow.index("Discover MetaEditor executables")
+    )
+    for field in ("mt4_installer_sha256=", "mt5_compiler_sha256="):
+        assert field in workflow
+    assert workflow.index("git config --global core.autocrlf false") < (
+        workflow.index("uses: actions/checkout")
+    )
+
+
+def test_metaeditor_is_awaited_and_judged_by_log_not_exit_code() -> None:
+    workflow = (REPO_ROOT / ".github/workflows/ea-build.yml").read_text(
+        encoding="utf-8"
+    )
+
+    for platform in ("mt4", "mt5"):
+        assert (
+            f'/compile:"${platform}SourcePath" /log:"${platform}BuildLogPath"'
+            " | Out-Null"
+        ) in workflow
+    assert "compilation command failed. Exit code" not in workflow
+    assert workflow.count("$global:LASTEXITCODE = 0") == 2
+
+
+def test_dry_run_never_touches_a_release() -> None:
+    workflow = (REPO_ROOT / ".github/workflows/ea-build.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "dry_run:" in workflow
+    refuse_step = workflow.index("- name: Refuse an existing immutable release")
+    release_step = workflow.index("- name: Create immutable draft release")
+    dry_run_guard = "github.event.inputs.dry_run != 'true'"
+    assert dry_run_guard in workflow[refuse_step : refuse_step + 200]
+    assert dry_run_guard in workflow[release_step : release_step + 200]
