@@ -385,6 +385,9 @@ def test_release_build_runs_on_ephemeral_hosted_windows_runner() -> None:
     )
     for field in ("mt4_installer_sha256=", "mt5_compiler_sha256="):
         assert field in workflow
+    assert workflow.index("git config --global core.autocrlf false") < (
+        workflow.index("uses: actions/checkout")
+    )
 
 
 def test_metaeditor_is_awaited_and_judged_by_log_not_exit_code() -> None:

@@ -32,6 +32,12 @@ jobs:
       MT5_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt5/FinaticMT5ConnectorEA.mq5
       DIST_DIRECTORY: dist/ea
     steps:
+      # Hosted Windows images default to core.autocrlf=true; published sources must be
+      # byte-identical to the tag.
+      - name: Keep tagged line endings
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
