@@ -64,3 +64,27 @@ events. Server-side components retain semantic ownership.
 The current [UTC primitive checkpoint](mt4-utc-policy.md) is not yet integrated
 into EA serialization. No verified broker periods are provisioned. This exception
 does not approve guessed offsets, business normalization, or release acceptance.
+
+
+## Pending-command retention and identity hardening (implementation checkpoint)
+
+Sync-preview compaction retains every unresolved command marker; only completed
+commands age out of the 500-record completed replay window. At 500 unresolved
+commands, new execution is backpressured before dispatch, without evicting evidence.
+An existing empty/malformed outbox, duplicate/noncontiguous event sequences, or a
+missing outbox alongside seen/results state now stops startup instead of assigning
+a replacement epoch. Sequence exhaustion refuses enqueue. Preserve all files; do
+not reset identity, delete unresolved markers, rotate credentials, or relax signing
+to recover. Both platform core copies implement the same checks.
+
+This checkpoint does not establish the pending MT4 durable-fill/verified-UTC
+integration, native persistence guarantees, or release acceptance.
+
+
+The in-progress scoped MT4 recovery integration now adds checked OBSERVED /
+PREPARED / READY / ACKED transport state, a lifetime single-writer lock, and
+whole-snapshot withholding. See [integration boundaries](mt4-durable-recovery.md).
+History emission remains held on a concrete scan-identity/expiry-renewal contract
+prerequisite. No production UTC periods, native runtime acceptance or release is
+asserted. Preserve scoped state and unresolved command fences; never bypass this
+hold by deleting journals, resetting epochs, changing credentials or guessing UTC.

@@ -11,6 +11,7 @@ using ulong = unsigned long;
 constexpr int FILE_READ=1, FILE_WRITE=2, FILE_TXT=4, FILE_UNICODE=8,
  FILE_SHARE_READ=16, FILE_SHARE_WRITE=32, FILE_BIN=64, FILE_REWRITE=128,
  INVALID_HANDLE=-1;
+constexpr int FINATIC_STORAGE_FLAGS=0;
 // SEEK_END comes from the C runtime, as in the MQL API.
 constexpr int FINATIC_MAX_OUTBOX_EVENTS=5000, FINATIC_MAX_OUTBOX_BYTES=8000000;
 std::map<string, std::vector<unsigned char>> disk;
@@ -37,6 +38,11 @@ void MathSrand(int) {}
 int MathRand() {return 7;}
 long TimeGMT() {return 1;}
 long finaticServerNowMs() {return 1000;}
+// Lifecycle integration is exercised by separate durable/UTC suites.
+bool finaticMt4PolicyInit() {return false;}
+bool finaticObservationsInit() {return true;}
+bool finaticMt4HistoryInit() {return true;}
+void finaticMt4StorageClose() {}
 bool finaticSyncSelfTest() {return true;}
 bool finaticValidateConfiguration() {return true;}
 string finaticTrimBaseUrl(string s) {return s;}
@@ -75,11 +81,11 @@ void StringReplace(string &s,const string &from,const string &to) {
 }
 string IntegerToString(long n) {auto s=std::to_string(n); return string(s.begin(),s.end());}
 template<class... T> void Print(T...) {}
-template<class T> void ArrayResize(std::vector<T> &a,int n) {a.resize(n);}
+template<class T> int ArrayResize(std::vector<T> &a,int n) {a.resize(n);return n;}
 void ResetLastError() {error=0;}
 int GetLastError() {return error;}
 uint GetTickCount() {return 100;}
-bool FileIsExist(const string &n) {return disk.count(n);}
+bool FileIsExist(const string &n,int flags=0) {return disk.count(n);}
 int FileOpen(const string &n,int flags) {
  if(failOpen || (!(flags&FILE_WRITE) && !disk.count(n))) return INVALID_HANDLE;
  if((flags&FILE_WRITE) && !(flags&FILE_READ)) disk[n].clear();
@@ -233,6 +239,24 @@ int main(int argc,char **argv) {
   assert(dispatches==0 && g_journalAppendBlocked && g_seenCount==1);
   assert(g_seenState[0]==u"P" && g_resCount==0);
  }
+ else if(test=="seen_pending_capacity") {
+  for(int i=0;i<FINATIC_MAX_SEEN;i++) assert(finaticSeenMark(IntegerToString(i),u"P",u""));
+  auto before=disk;
+  finaticHandleCommand(u"overflow");
+  assert(dispatches==0 && disk==before && g_seenCount==FINATIC_MAX_SEEN);
+  assert(finaticSeenMark(u"0",u"S",u"resolved"));
+  assert(finaticSeenMark(u"new",u"P",u""));
+ }
+ else if(test=="seen_pending_retention") {
+  assert(finaticSeenMark(u"pending",u"P",u""));
+  for(int i=0;i<FINATIC_MAX_SEEN+10;i++)
+   assert(finaticSeenMark(IntegerToString(i),u"S",u"ok"));
+  assert(finaticSeenRewrite());
+  assert(g_seenCount==FINATIC_MAX_SEEN+1 && g_seenId[0]==u"pending" && g_seenState[0]==u"P");
+  finaticSeenLoad();
+  assert(g_seenCount==FINATIC_MAX_SEEN+1 && g_seenId[0]==u"pending" && g_seenState[0]==u"P");
+  finaticHandleCommand(u"pending");assert(dispatches==0);
+ }
  else if(test=="seen_compact_failure") {
   for(int i=0;i<FINATIC_MAX_SEEN+1;i++) {
    g_seenId.push_back(IntegerToString(i));g_seenState.push_back(u"S");g_seenResult.push_back(u"ok");
@@ -286,6 +310,17 @@ int main(int argc,char **argv) {
   assert(finaticSyncInit(u"https://fixture"));assert(g_resCount==0 && g_epoch==u"epoch");
   finaticResultAdd(u"c1",u"ok");finaticResultsLoad();
   assert(g_resCount==1 && g_resId[0]==u"c1");
+ }
+ else if(test=="identity_corrupt" || test=="identity_empty" || test=="identity_missing" || test=="identity_duplicate" || test=="identity_gap" || test=="sequence_exhausted") {
+  if(test=="identity_corrupt") seed(file,u"X|epoch|1|#\r\n");
+  if(test=="identity_empty") seed(file,u"");
+  if(test=="identity_missing") seed(g_filePrefix+u".seen",u"S|pending|P||#\r\n");
+  if(test=="identity_duplicate") seed(file,u"H|epoch|1|#\r\nE|1|one|#\r\nE|1|two|#\r\n");
+  if(test=="identity_gap") seed(file,u"H|epoch|1|#\r\nE|1|one|#\r\nE|3|three|#\r\n");
+  auto before=disk;
+  if(test=="sequence_exhausted") {g_nextSeq=FINATIC_MAX_JSON_INT;assert(!finaticOutboxEnqueue(u"{}"));}
+  else assert(!finaticSyncInit(u"https://fixture"));
+  assert(disk==before && writes==0);
  }
  else if(test=="startup_success") {
   assert(test_mt4_init()==INIT_SUCCEEDED);assert(timers==1 && !g_journalAppendBlocked);
