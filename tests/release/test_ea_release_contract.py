@@ -398,6 +398,7 @@ def test_metaeditor_is_awaited_and_judged_by_log_not_exit_code() -> None:
             " | Out-Null"
         ) in workflow
     assert "compilation command failed. Exit code" not in workflow
+    assert workflow.count("$global:LASTEXITCODE = 0") == 2
 
 
 def test_dry_run_never_touches_a_release() -> None:

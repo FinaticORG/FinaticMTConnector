@@ -181,6 +181,8 @@ jobs:
           # not an error signal (a clean compile exits 1), so the fresh artifact and the log decide.
           & "${{ steps.discover-metaeditors.outputs.mt4_metaeditor_path }}" /compile:"$mt4SourcePath" /log:"$mt4BuildLogPath" | Out-Null
           Write-Host "MT4 MetaEditor exit code: $LASTEXITCODE"
+          # The Actions pwsh wrapper exits with $LASTEXITCODE; clear it so the gates below decide.
+          $global:LASTEXITCODE = 0
 
           if (-not (Test-Path $mt4CompiledPath)) {
             if (Test-Path $mt4BuildLogPath) {
@@ -216,6 +218,7 @@ jobs:
 
           & "${{ steps.discover-metaeditors.outputs.mt5_metaeditor_path }}" /compile:"$mt5SourcePath" /log:"$mt5BuildLogPath" | Out-Null
           Write-Host "MT5 MetaEditor exit code: $LASTEXITCODE"
+          $global:LASTEXITCODE = 0
 
           if (-not (Test-Path $mt5CompiledPath)) {
             if (Test-Path $mt5BuildLogPath) {
