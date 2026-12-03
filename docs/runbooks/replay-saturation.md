@@ -15,3 +15,19 @@
   in-call retry loop.
 - Record only bounded version/sequence diagnostics. Never log secrets,
   signatures, or the full customer payload during replay triage.
+
+- Sync-preview failed appends do not advance next sequence or publish an in-memory
+  outbox event. Short/zero writes latch the journal fail-stop; later appends and
+  rewrites cannot concatenate onto or erase the uncertain tail. Subsequent sync
+  ticks stop until operator reconciliation and restart (see stale-connector).
+  Do not clear this backlog by deleting journals. Capacity refusal behavior is
+  unchanged. This is not exactly-once fill delivery or a durable obligation queue.
+
+- Checked temporary rewrite/replacement now precedes acknowledgment or compaction
+  publication. A failed rewrite retains the old in-memory and on-disk records.
+  The current response stops before further commands. P must persist before
+  dispatch; failed S/results writes must be reconciled, not retraded.
+
+The [verified UTC primitive checkpoint](../mt4-utc-policy.md) has synthetic arithmetic tests
+but is not wired into the EA yet. No broker offset coverage is asserted; do not
+change secrets, replay events, or relax signature checks to supply missing time evidence.

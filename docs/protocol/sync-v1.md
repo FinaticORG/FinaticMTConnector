@@ -175,3 +175,60 @@ history times are still trade-server wall clock.
 
 Trade-dependent behaviour (fills, modify/close events, run-once across a restart with a real order, outbox replay
 under a network drop) was not exercised while the FX market was closed; see the Phase 0 findings.
+
+## Checked append prerequisite (review repair)
+
+Shared MT4/MT5 sync journal appends validate FileSeek and require FileWriteString
+to return exactly 2 * StringLen(line + CRLF) bytes (FILE_UNICODE). Raw CR/LF in a
+record is rejected; existing percent escaping and wire shapes are unchanged.
+Outbox next sequence, arrays, count, and byte accounting advance only after a
+successful append. Native FileFlush is still called, but its void result cannot
+prove durable media persistence.
+
+Before append and before startup loaders, existing nonempty journal tails must
+have even byte length and end in the eight UTF-16 bytes for |# plus CRLF. A failed
+tail check or short/zero write sets a process-lifetime fail-stop: no subsequent
+sync tick, append, or rewrite. Partial tails are not automatically discarded on
+startup or concatenated with a retry. Recovery requires stopping the EA, preserving
+all journals, owner reconciliation, restoring a consistent journal without
+resetting epoch/sequence, and restarting; see the stale-connector runbook.
+Empty/missing files retain existing fresh-state behavior. The earlier truncated-line
+loader behavior now applies only after this startup tail gate.
+
+All append failures (including open and seek), load read failures, and rewrite
+failures now latch the stop. Temporary rewrites validate each record and exact
+UTF-16 byte count before FileMove; acknowledgments/compaction publish their
+in-memory changes only after replacement succeeds. P append success is required
+before dispatch; a failed S leaves P unchanged, while a failed result append
+leaves the persisted S available for re-reporting. The current response exits on
+storage failure before another command is handled. Both EA OnInit entrypoints
+honor initialization failure before enabling timers. No broker operation is
+rolled back if storage fails after it executes.
+
+This bounded change does not validate every loaded record's contents, provide
+concurrent writer locking, or prove FileFlush/FileMove power-loss guarantees.
+It does not solve durable
+MT4 fill obligations, atomic obligation completion, or the reviewed broker-clock
+and historical UTC defects described above. Those remain release blockers.
+
+### Shared persistence caller audit
+
+| Caller | Failure boundary |
+|---|---|
+| OutboxEnqueue | append success before next sequence/array/count publication |
+| ResultAdd / SeenMark | append success before result/state/counter publication |
+| RecordCommandResult | S must persist before attempting result append; durable S survives result failure |
+| HandleCommand | successful P and compaction before dispatch; immediate exit after latched executor/result failure |
+| OutboxRewrite / OutboxLoad | failed initial-header rewrite stops initialization |
+| OutboxAck / ResultsDrop | replacement succeeds before acknowledgment/removal in memory |
+| SeenRewrite / SeenLoad | replacement succeeds before trimming memory; startup checks the latch after load |
+| ProcessSyncResponse | failed acknowledgment or command persistence stops this response before more commands |
+| OnInit (both EAs) / SyncTick | no timer registration on failed init; no subsequent sync while latched |
+
+The void executor result wrapper and terminal branches of HandleCommand return
+to the response loop with the storage latch set on failure; they cannot bypass
+the next-command gate. Empty journals may be zero bytes or only a UTF-16 BOM.
+
+The [verified UTC primitive checkpoint](../mt4-utc-policy.md) has synthetic arithmetic tests
+but is not wired into the EA yet. No broker offset coverage is asserted; do not
+change secrets, replay events, or relax signature checks to supply missing time evidence.

@@ -16,3 +16,17 @@
   not reset it; reprovision the connector identity rather than reusing a value.
 - Do not log the connector secret, HMAC, full signed body, or customer payload
   when correlating release and rotation telemetry.
+
+- The sync-preview journal fail-stop is independent of secrets. Rotation neither
+  repairs an incomplete UTF-16 tail nor clears the running latch. Preserve the
+  existing connector epoch/sequence and journals through rotation; use the
+  stale-connector reconciliation procedure before restarting. Do not reprovision
+  a connector merely to bypass an append failure.
+
+- Both sync EAs now reject initialization before timer registration on storage
+  failure. Rotation is not a substitute for verifying the surviving P/S/result
+  records and resolving an indeterminate broker outcome.
+
+The [verified UTC primitive checkpoint](../mt4-utc-policy.md) has synthetic arithmetic tests
+but is not wired into the EA yet. No broker offset coverage is asserted; do not
+change secrets, replay events, or relax signature checks to supply missing time evidence.

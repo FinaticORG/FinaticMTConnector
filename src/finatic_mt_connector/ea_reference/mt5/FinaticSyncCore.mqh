@@ -62,6 +62,8 @@ int    g_failCount = 0;
 int    g_notFoundCount = 0;
 bool   g_syncBusy = false;
 bool   g_urlHintPrinted = false;
+// Fail-stop after uncertain append; preserve recovery evidence.
+bool   g_journalAppendBlocked = false;
 
 //--- small string helpers ---------------------------------------------------
 string finaticEscapeLine(string value)
@@ -128,13 +130,20 @@ int finaticReadLines(string fileName, string &lines[])
    int handle = FileOpen(fileName, FILE_READ | FILE_TXT | FILE_UNICODE | FILE_SHARE_READ | FILE_SHARE_WRITE);
    if(handle == INVALID_HANDLE)
      {
-      Print("Finatic: cannot read ", fileName, " err=", GetLastError());
-      return(0);
+      g_journalAppendBlocked = true;
+      return(-1);
      }
    int count = 0;
    while(!FileIsEnding(handle))
      {
+      ResetLastError();
       string line = FileReadString(handle);
+      if(GetLastError() != 0)
+        {
+         FileClose(handle);
+         g_journalAppendBlocked = true;
+         return(-1);
+        }
       if(StringLen(line) < 1)
          continue;
       ArrayResize(lines, count + 1);
@@ -145,38 +154,115 @@ int finaticReadLines(string fileName, string &lines[])
    return(count);
   }
 
+// Binary mode honors the four-character read length; TXT does not.
+bool finaticJournalTailComplete(string fileName)
+  {
+   if(!FileIsExist(fileName))
+      return(true);
+   int handle = FileOpen(fileName, FILE_READ | FILE_BIN | FILE_UNICODE | FILE_SHARE_READ);
+   if(handle == INVALID_HANDLE)
+      return(false);
+   ResetLastError();
+   ulong size = FileSize(handle);
+   bool sizeKnown = (GetLastError() == 0);
+   bool complete = (sizeKnown && size == 0);
+   // A BOM-only UTF-16 file is empty, not a partial journal record.
+   if(sizeKnown && size == 2 && FileSeek(handle, 0, SEEK_SET))
+     {
+      ResetLastError();
+      string marker = FileReadString(handle, 1);
+      complete = (GetLastError() == 0 && StringLen(marker) == 1 && StringGetCharacter(marker, 0) == 65279);
+     }
+   if(sizeKnown && size >= 8 && size % 2 == 0 && FileSeek(handle, -8, SEEK_END))
+     {
+      ResetLastError();
+      string tail = FileReadString(handle, 4);
+      complete = (GetLastError() == 0 && tail == "|#\r\n");
+     }
+   FileClose(handle);
+   return(complete);
+  }
+
 bool finaticAppendLine(string fileName, string line)
   {
+   if(g_journalAppendBlocked)
+      return(false);
+   // TXT expands bare LF; callers must escape embedded line breaks.
+   if(StringFind(line, "\r") >= 0 || StringFind(line, "\n") >= 0 || !finaticLineComplete(line))
+     {
+      g_journalAppendBlocked = true;
+      return(false);
+     }
+   if(!finaticJournalTailComplete(fileName))
+     {
+      g_journalAppendBlocked = true;
+      Print("{\"event\":\"journal_append_blocked\",\"reason\":\"unverified_tail\"}");
+      return(false);
+     }
    int handle = FileOpen(fileName, FILE_READ | FILE_WRITE | FILE_TXT | FILE_UNICODE | FILE_SHARE_READ);
    if(handle == INVALID_HANDLE)
      {
-      Print("Finatic: cannot append ", fileName, " err=", GetLastError());
+      g_journalAppendBlocked = true;
+      Print("{\"event\":\"journal_append_failed\",\"reason\":\"open\"}");
       return(false);
      }
-   FileSeek(handle, 0, SEEK_END);
-   FileWriteString(handle, line + "\r\n");
-   FileFlush(handle);
+   if(!FileSeek(handle, 0, SEEK_END))
+     {
+      g_journalAppendBlocked = true;
+      FileClose(handle);
+      Print("{\"event\":\"journal_append_failed\",\"reason\":\"seek\"}");
+      return(false);
+     }
+   string record = line + "\r\n";
+   // FileWriteString returns BYTES: FILE_UNICODE uses two per MQL character.
+   // https://docs.mql4.com/files/filewritestring
+   uint expectedBytes = (uint)StringLen(record) * 2;
+   uint writtenBytes = FileWriteString(handle, record);
+   FileFlush(handle); // void API, not an independently verifiable durability receipt.
    FileClose(handle);
+   if(writtenBytes != expectedBytes)
+     {
+      g_journalAppendBlocked = true;
+      Print("{\"event\":\"journal_append_blocked\",\"reason\":\"write_count\"}");
+      return(false);
+     }
    return(true);
   }
 
 // Write-to-temp then replace, so a crash leaves either the old or the new file.
 bool finaticRewriteLines(string fileName, string &lines[], int count)
   {
+   if(g_journalAppendBlocked)
+      return(false);
    string tempName = fileName + ".tmp";
    int handle = FileOpen(tempName, FILE_WRITE | FILE_TXT | FILE_UNICODE);
    if(handle == INVALID_HANDLE)
      {
-      Print("Finatic: cannot write ", tempName, " err=", GetLastError());
+      g_journalAppendBlocked = true;
       return(false);
      }
+   bool complete = true;
    for(int index = 0; index < count; index++)
-      FileWriteString(handle, lines[index] + "\r\n");
+     {
+      string line = lines[index];
+      if(!finaticLineComplete(line) || StringFind(line, "\r") >= 0 || StringFind(line, "\n") >= 0)
+        {
+         complete = false;
+         break;
+        }
+      string record = line + "\r\n";
+      if(FileWriteString(handle, record) != (uint)StringLen(record) * 2)
+        {
+         complete = false;
+         break;
+        }
+     }
    FileFlush(handle);
    FileClose(handle);
-   if(!FileMove(tempName, 0, fileName, FILE_REWRITE))
+   if(!complete || !FileMove(tempName, 0, fileName, FILE_REWRITE))
      {
-      Print("Finatic: cannot replace ", fileName, " err=", GetLastError());
+      g_journalAppendBlocked = true;
+      Print("{\"event\":\"journal_rewrite_blocked\"}");
       return(false);
      }
    return(true);
@@ -189,14 +275,14 @@ string finaticNewEpoch()
    return(IntegerToString((long)TimeGMT()) + "-" + IntegerToString((long)GetTickCount()) + "-" + IntegerToString(MathRand()));
   }
 
-void finaticOutboxRewrite()
+bool finaticOutboxRewrite()
   {
    string lines[];
    ArrayResize(lines, g_obCount + 1);
    lines[0] = "H|" + g_epoch + "|" + IntegerToString(g_nextSeq) + "|#";
    for(int index = 0; index < g_obCount; index++)
       lines[index + 1] = "E|" + IntegerToString(g_obSeq[index]) + "|" + finaticEscapeLine(g_obRec[index]) + "|#";
-   finaticRewriteLines(finaticFileName("outbox"), lines, g_obCount + 1);
+   return(finaticRewriteLines(finaticFileName("outbox"), lines, g_obCount + 1));
   }
 
 void finaticOutboxLoad()
@@ -208,6 +294,8 @@ void finaticOutboxLoad()
    long maxSeq = 0;
    string lines[];
    int lineCount = finaticReadLines(finaticFileName("outbox"), lines);
+   if(lineCount < 0)
+      return;
    for(int index = 0; index < lineCount; index++)
      {
       if(!finaticLineComplete(lines[index]))
@@ -244,7 +332,8 @@ void finaticOutboxLoad()
      {
       // No (valid) header: a fresh outbox identity. The server resets its ack baseline.
       g_epoch = finaticNewEpoch();
-      finaticOutboxRewrite();
+      if(!finaticOutboxRewrite())
+         return;
      }
    g_ackedSeq = (g_obCount > 0) ? g_obSeq[0] - 1 : g_nextSeq - 1;
   }
@@ -262,8 +351,9 @@ bool finaticOutboxEnqueue(string eventRecordJson)
       return(false);
      }
    long seq = g_nextSeq;
+   if(!finaticAppendLine(finaticFileName("outbox"), "E|" + IntegerToString(seq) + "|" + finaticEscapeLine(eventRecordJson) + "|#"))
+      return(false);
    g_nextSeq++;
-   finaticAppendLine(finaticFileName("outbox"), "E|" + IntegerToString(seq) + "|" + finaticEscapeLine(eventRecordJson) + "|#");
    ArrayResize(g_obSeq, g_obCount + 1);
    ArrayResize(g_obRec, g_obCount + 1);
    g_obSeq[g_obCount] = seq;
@@ -273,29 +363,43 @@ bool finaticOutboxEnqueue(string eventRecordJson)
    return(true);
   }
 
-void finaticOutboxAck(long ackedSeq)
+bool finaticOutboxAck(long ackedSeq)
   {
+   if(g_journalAppendBlocked)
+      return(false);
    if(ackedSeq <= g_ackedSeq)
-      return;
+      return(true);
    if(ackedSeq > g_nextSeq - 1)
       ackedSeq = g_nextSeq - 1;
+   string lines[];
+   ArrayResize(lines, g_obCount + 1);
+   lines[0] = "H|" + g_epoch + "|" + IntegerToString(g_nextSeq) + "|#";
    int keep = 0;
    for(int index = 0; index < g_obCount; index++)
-     {
-      if(g_obSeq[index] <= ackedSeq)
+      if(g_obSeq[index] > ackedSeq)
         {
-         g_obBytes -= StringLen(g_obRec[index]);
+         lines[keep + 1] = "E|" + IntegerToString(g_obSeq[index]) + "|" + finaticEscapeLine(g_obRec[index]) + "|#";
+         keep++;
+        }
+   if(!finaticRewriteLines(finaticFileName("outbox"), lines, keep + 1))
+      return(false);
+   keep = 0;
+   for(int memoryIndex = 0; memoryIndex < g_obCount; memoryIndex++)
+     {
+      if(g_obSeq[memoryIndex] <= ackedSeq)
+        {
+         g_obBytes -= StringLen(g_obRec[memoryIndex]);
          continue;
         }
-      g_obSeq[keep] = g_obSeq[index];
-      g_obRec[keep] = g_obRec[index];
+      g_obSeq[keep] = g_obSeq[memoryIndex];
+      g_obRec[keep] = g_obRec[memoryIndex];
       keep++;
      }
    g_obCount = keep;
    ArrayResize(g_obSeq, keep);
    ArrayResize(g_obRec, keep);
    g_ackedSeq = ackedSeq;
-   finaticOutboxRewrite();
+   return(true);
   }
 
 //--- pending results (written before the network call that carries them) ----
@@ -312,6 +416,8 @@ void finaticResultsLoad()
    g_resCount = 0;
    string lines[];
    int lineCount = finaticReadLines(finaticFileName("results"), lines);
+   if(lineCount < 0)
+      return;
    for(int index = 0; index < lineCount; index++)
      {
       if(!finaticLineComplete(lines[index]))
@@ -329,48 +435,58 @@ void finaticResultsLoad()
      }
   }
 
-void finaticResultAdd(string commandId, string resultJson)
+bool finaticResultAdd(string commandId, string resultJson)
   {
+   if(g_journalAppendBlocked)
+      return(false);
    if(finaticResultFind(commandId) >= 0)
-      return;
-   finaticAppendLine(finaticFileName("results"), "R|" + commandId + "|" + finaticEscapeLine(resultJson) + "|#");
+      return(true);
+   if(!finaticAppendLine(finaticFileName("results"), "R|" + commandId + "|" + finaticEscapeLine(resultJson) + "|#"))
+      return(false);
    ArrayResize(g_resId, g_resCount + 1);
    ArrayResize(g_resJson, g_resCount + 1);
    g_resId[g_resCount] = commandId;
    g_resJson[g_resCount] = resultJson;
    g_resCount++;
+   return(true);
   }
 
-void finaticResultsDrop(string &ackedIds[], int ackedCount)
+bool finaticResultsDrop(string &ackedIds[], int ackedCount)
   {
+   if(g_journalAppendBlocked)
+      return(false);
    if(ackedCount < 1)
-      return;
+      return(true);
+   int retained[];
+   string lines[];
+   ArrayResize(retained, g_resCount);
+   ArrayResize(lines, g_resCount);
    int keep = 0;
    for(int index = 0; index < g_resCount; index++)
      {
       bool acked = false;
       for(int a = 0; a < ackedCount; a++)
          if(ackedIds[a] == g_resId[index])
-           {
             acked = true;
-            break;
-           }
       if(acked)
          continue;
-      g_resId[keep] = g_resId[index];
-      g_resJson[keep] = g_resJson[index];
+      retained[keep] = index;
+      lines[keep] = "R|" + g_resId[index] + "|" + finaticEscapeLine(g_resJson[index]) + "|#";
       keep++;
      }
    if(keep == g_resCount)
-      return;
+      return(true);
+   if(!finaticRewriteLines(finaticFileName("results"), lines, keep))
+      return(false);
+   for(int memoryIndex = 0; memoryIndex < keep; memoryIndex++)
+     {
+      g_resId[memoryIndex] = g_resId[retained[memoryIndex]];
+      g_resJson[memoryIndex] = g_resJson[retained[memoryIndex]];
+     }
    g_resCount = keep;
    ArrayResize(g_resId, keep);
    ArrayResize(g_resJson, keep);
-   string lines[];
-   ArrayResize(lines, keep);
-   for(int lineIndex = 0; lineIndex < keep; lineIndex++)
-      lines[lineIndex] = "R|" + g_resId[lineIndex] + "|" + finaticEscapeLine(g_resJson[lineIndex]) + "|#";
-   finaticRewriteLines(finaticFileName("results"), lines, keep);
+   return(true);
   }
 
 //--- command dedupe store: id -> P (started, outcome unknown) | S (result stored) ---
@@ -382,28 +498,28 @@ int finaticSeenFind(string commandId)
    return(-1);
   }
 
-void finaticSeenRewrite()
+bool finaticSeenRewrite()
   {
-   // Keep the most recent FINATIC_MAX_SEEN entries.
    int skip = MathMax(0, g_seenCount - FINATIC_MAX_SEEN);
-   int keep = 0;
-   for(int index = skip; index < g_seenCount; index++)
+   int keep = g_seenCount - skip;
+   string lines[];
+   ArrayResize(lines, keep);
+   for(int index = 0; index < keep; index++)
+      lines[index] = "S|" + g_seenId[index + skip] + "|" + g_seenState[index + skip] + "|" + finaticEscapeLine(g_seenResult[index + skip]) + "|#";
+   if(!finaticRewriteLines(finaticFileName("seen"), lines, keep))
+      return(false);
+   for(int memoryIndex = 0; memoryIndex < keep; memoryIndex++)
      {
-      g_seenId[keep] = g_seenId[index];
-      g_seenState[keep] = g_seenState[index];
-      g_seenResult[keep] = g_seenResult[index];
-      keep++;
+      g_seenId[memoryIndex] = g_seenId[memoryIndex + skip];
+      g_seenState[memoryIndex] = g_seenState[memoryIndex + skip];
+      g_seenResult[memoryIndex] = g_seenResult[memoryIndex + skip];
      }
    g_seenCount = keep;
    ArrayResize(g_seenId, keep);
    ArrayResize(g_seenState, keep);
    ArrayResize(g_seenResult, keep);
-   string lines[];
-   ArrayResize(lines, keep);
-   for(int lineIndex = 0; lineIndex < keep; lineIndex++)
-      lines[lineIndex] = "S|" + g_seenId[lineIndex] + "|" + g_seenState[lineIndex] + "|" + finaticEscapeLine(g_seenResult[lineIndex]) + "|#";
-   if(finaticRewriteLines(finaticFileName("seen"), lines, keep))
-      g_seenFileLines = keep;
+   g_seenFileLines = keep;
+   return(true);
   }
 
 void finaticSeenLoad()
@@ -412,6 +528,8 @@ void finaticSeenLoad()
    g_seenFileLines = 0;
    string lines[];
    int lineCount = finaticReadLines(finaticFileName("seen"), lines);
+   if(lineCount < 0)
+      return;
    for(int index = 0; index < lineCount; index++)
      {
       if(!finaticLineComplete(lines[index]))
@@ -439,8 +557,10 @@ void finaticSeenLoad()
       finaticSeenRewrite();
   }
 
-void finaticSeenMark(string commandId, string state, string resultJson)
+bool finaticSeenMark(string commandId, string state, string resultJson)
   {
+   if(!finaticAppendLine(finaticFileName("seen"), "S|" + commandId + "|" + state + "|" + finaticEscapeLine(resultJson) + "|#"))
+      return(false);
    int existing = finaticSeenFind(commandId);
    if(existing >= 0)
      {
@@ -457,10 +577,10 @@ void finaticSeenMark(string commandId, string state, string resultJson)
       g_seenResult[g_seenCount] = resultJson;
       g_seenCount++;
      }
-   finaticAppendLine(finaticFileName("seen"), "S|" + commandId + "|" + state + "|" + finaticEscapeLine(resultJson) + "|#");
    g_seenFileLines++;
    if(g_seenFileLines > FINATIC_MAX_SEEN * 2)
-      finaticSeenRewrite();
+      return(finaticSeenRewrite());
+   return(true);
   }
 
 //--- command results --------------------------------------------------------
@@ -485,10 +605,11 @@ string finaticBuildCommandResult(string commandId, bool accepted, string status,
   }
 
 // Persist the final result for a command id (dedupe store + outbox of results).
-void finaticRecordCommandResult(string commandId, string resultJson)
+bool finaticRecordCommandResult(string commandId, string resultJson)
   {
-   finaticSeenMark(commandId, "S", resultJson);
-   finaticResultAdd(commandId, resultJson);
+   if(!finaticSeenMark(commandId, "S", resultJson))
+      return(false);
+   return(finaticResultAdd(commandId, resultJson));
   }
 
 // Name kept from the legacy EA: the executors call this with the broker-native retcode
@@ -611,6 +732,8 @@ void finaticDispatchCommand(string commandObject, string commandId)
 
 void finaticHandleCommand(string commandObject)
   {
+   if(g_journalAppendBlocked)
+      return;
    string commandId = finaticExtractJsonStringField(commandObject, "command_id");
    if(StringLen(commandId) < 1)
       commandId = finaticExtractJsonStringField(commandObject, "id");
@@ -656,8 +779,11 @@ void finaticHandleCommand(string commandObject)
       return;
      }
 
-   finaticSeenMark(commandId, "P", ""); // persisted BEFORE the trade call
+   if(!finaticSeenMark(commandId, "P", "")) // persisted BEFORE the trade call
+      return;
    finaticDispatchCommand(commandObject, commandId);
+   if(g_journalAppendBlocked)
+      return;
    int afterIndex = finaticSeenFind(commandId);
    if(afterIndex >= 0 && g_seenState[afterIndex] != "S")
       finaticRecordCommandResult(
@@ -768,6 +894,8 @@ void finaticFailureBackoff(int httpCode)
 
 bool finaticProcessSyncResponse(string responseText, bool sentSnapshot)
   {
+   if(g_journalAppendBlocked)
+      return(false);
    string body = responseText;
    StringTrimLeft(body);
    StringTrimRight(body);
@@ -786,12 +914,13 @@ bool finaticProcessSyncResponse(string responseText, bool sentSnapshot)
       Print("Finatic: server requires EA protocol ", minProto, " (this EA speaks ", FINATIC_PROTO, "); update the connector.");
 
    long ackedSeq = finaticDirectInteger(body, "acked_seq", -1);
-   if(ackedSeq >= 0)
-      finaticOutboxAck(ackedSeq);
+   if(ackedSeq >= 0 && !finaticOutboxAck(ackedSeq))
+      return(false);
 
    string ackedIds[];
    int ackedCount = finaticParseStringArray(finaticDirectValueText(body, "result_acks"), ackedIds);
-   finaticResultsDrop(ackedIds, ackedCount);
+   if(!finaticResultsDrop(ackedIds, ackedCount))
+      return(false);
 
    if(sentSnapshot && finaticDirectValueText(body, "snapshot_accepted") == "true")
       g_snapshotPending = false;
@@ -807,7 +936,11 @@ bool finaticProcessSyncResponse(string responseText, bool sentSnapshot)
    string commandObjects[];
    int commandCount = finaticParseObjectArray(finaticDirectValueText(body, "commands"), commandObjects);
    for(int index = 0; index < commandCount; index++)
+     {
       finaticHandleCommand(commandObjects[index]);
+      if(g_journalAppendBlocked)
+         return(false);
+     }
 
    // A command just executed -> its result is already queued; report it without waiting.
    finaticApplyNextDelay(commandCount > 0 ? 0 : g_nextMs);
@@ -857,7 +990,7 @@ void finaticSyncOnce()
 // Called from OnTimer. One request in flight; never re-entrant.
 void finaticSyncTick()
   {
-   if(g_syncBusy)
+   if(g_syncBusy || g_journalAppendBlocked)
       return;
    if((int)(GetTickCount() - g_nextDueTick) < 0)
       return;
@@ -872,9 +1005,25 @@ bool finaticSyncInit(string baseUrl)
    string idPrefix = StringSubstr(FinaticConnectorId, 0, 8);
    g_filePrefix = "finatic_" + idPrefix;
    g_syncUrl = baseUrl + "/sync";
+   // Validate before loaders discard partial lines or create an epoch.
+   // Never clear the latch in-process: reconcile on disk, then restart.
+   if(g_journalAppendBlocked || !finaticJournalTailComplete(finaticFileName("outbox")) ||
+      !finaticJournalTailComplete(finaticFileName("results")) ||
+      !finaticJournalTailComplete(finaticFileName("seen")))
+     {
+      g_journalAppendBlocked = true;
+      Print("{\"event\":\"journal_append_blocked\",\"reason\":\"startup_tail\"}");
+      return(false);
+     }
    finaticOutboxLoad();
+   if(g_journalAppendBlocked)
+      return(false);
    finaticResultsLoad();
+   if(g_journalAppendBlocked)
+      return(false);
    finaticSeenLoad();
+   if(g_journalAppendBlocked)
+      return(false);
    g_snapshotPending = true;
    g_nextDueTick = GetTickCount();
    return(true);
