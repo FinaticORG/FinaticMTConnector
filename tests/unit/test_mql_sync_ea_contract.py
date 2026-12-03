@@ -122,6 +122,17 @@ def test_brackets_balance_outside_strings(
             )
 
 
+def _without_utc_time_edits(body: str) -> str:
+    """Undo the documented UTC edits (time_open, finaticUtcIso) so the rest of a builder
+    can still be compared byte for byte with the legacy EA."""
+    body = re.sub(r"\n[^\n]*time_open[^\n]*finaticUtcIso[^\n]*", "", body)
+    return re.sub(
+        r"finaticUtcIso\(([^()]*(?:\(\))?)\)",
+        r"TimeToString(\1, TIME_DATE|TIME_SECONDS)",
+        body,
+    )
+
+
 @pytest.mark.parametrize(("platform", "ea", "core", "legacy"), EAS)
 def test_executors_and_json_helpers_are_unchanged_from_legacy(
     platform: str, ea: Path, core: Path, legacy: Path
@@ -129,6 +140,13 @@ def test_executors_and_json_helpers_are_unchanged_from_legacy(
     new, old = _functions(ea), _functions(legacy)
     for name in VERBATIM_COMMON:
         assert name in new, name
+        if name == "finaticBuildSnapshotInnerPayload":
+            # The MT4 sync EA sends snapshot times as UTC; the shipped legacy MT4 EA
+            # still sends trade-server wall clock.
+            assert _without_utc_time_edits(
+                new[name]
+            ) == _without_utc_time_edits(old[name]), name
+            continue
         assert new[name] == old[name], name
 
 
@@ -189,6 +207,7 @@ def test_mt4_sources_avoid_mql5_only_api() -> None:
         "HistoryDealGet",
         "GetTickCount64",
         "OnTradeTransaction",
+        "TimeTradeServer",
         "uchar",
     ):
         assert forbidden not in source, forbidden
@@ -234,3 +253,51 @@ def test_mt5_fill_side_status_and_times_follow_the_trade_server(
     assert '\\"time_open\\":\\"" + finaticUtcIso(openTime)' in source
     assert "TimeToString(" not in source
     assert "TimeTradeServer() - (long)TimeGMT()" in source
+
+
+def test_mt4_fill_time_side_and_utc_follow_the_trade_server() -> None:
+    """2026-12-03 staging demo run: MT4 Sync EA order.fill events had no time, so Core
+    raised FDX_ORDER_EXECUTION_EVIDENCE_MISSING and parked them (the "<ticket>-close" fill
+    was never stored), and the times that did arrive were trade-server wall clock (GMT+2
+    on MetaQuotes-Demo), stored as UTC two hours in the future."""
+    source = MT4_EA.read_text()
+    functions = _functions(MT4_EA)
+
+    fill = functions["finaticMt4FillEvent"]
+    assert "datetime fillServerTime" in fill
+    assert '\\"time\\":\\"" + finaticUtcIso(fillServerTime)' in fill
+    # Never an empty execution time.
+    assert "fillServerTime = TimeCurrent();" in fill
+    assert '\\"deal_type\\":" + dealType' in fill
+    assert '(side == "sell") ? "1" : "0"' in fill
+    assert '\\"position_id\\":\\"" + IntegerToString(ticket)' in fill
+
+    diff = functions["finaticMt4DiffOrderPool"]
+    assert "curOpenTime[curCount] = OrderOpenTime();" in diff
+    assert "side, curOpenTime[i], login)" in diff
+    assert "closeTime = OrderCloseTime();" in diff
+    assert '(g_poolType[m] == OP_BUY) ? "sell" : "buy"' in diff
+    assert '"-close", g_poolTicket[m]' in diff
+    assert "closeSide, closeTime, login)" in diff
+
+    # Every MQL datetime goes out as UTC ISO-8601.
+    assert "TimeToString(" not in source
+    assert "%04d-%02d-%02dT%02d:%02d:%02dZ" in functions["finaticUtcIso"]
+    assert "finaticServerUtcOffsetSeconds()" in functions["finaticUtcIso"]
+    assert '\\"time_open\\":\\"" + finaticUtcIso(OrderOpenTime())' in source
+    assert '\\"time_setup\\":\\"" + finaticUtcIso(OrderOpenTime())' in source
+    history = functions["finaticExecuteSyncHistoryCommand"]
+    assert history.count("finaticUtcIso(OrderCloseTime())") == 2
+    assert not re.search(r"\(int\)\w+ \* 1000", history)  # 32-bit ms overflow
+
+    # MQL4 has no TimeTradeServer(): the offset comes from the last quote's server time,
+    # learned when a fresh quote arrives, rounded to 15 minutes.
+    rounded = functions["finaticRoundedServerUtcOffset"]
+    assert "(long)TimeCurrent() - (long)TimeGMT()" in rounded
+    assert "MathRound((double)rawOffset / 900.0)" in rounded
+    observe = functions["finaticObserveTradeServerClock"]
+    assert "quoteTime != g_lastQuoteServerTime" in observe
+    timer = functions["OnTimer"]
+    assert timer.index("finaticObserveTradeServerClock") < timer.index(
+        "finaticMt4DiffOrderPool"
+    )

@@ -25,7 +25,14 @@ MQL4 does not have. v1 replaces that with enqueue-only handlers and one serializ
   reconcile snapshot, at most every 30 s.
 - Event shapes reuse the legacy types (`order.upsert`, `order.fill`, `position.upsert`, `history.batch`), so
   server normalizers need no change. MT4 close fills use `deal_id = "<ticket>-close"` and the opposite side.
-  Confirm the server mapping for these during Phase 1 acceptance.
+  Every MT4 `order.fill` carries `time` (open time for an opening fill, `OrderCloseTime()` for a close,
+  the last quote time if the terminal has neither), `deal_type` (0 buy, 1 sell, as on MT5) and
+  `position_id` (the ticket).
+- All times go out as UTC ISO-8601 (`2026-12-03T16:52:42Z`). MQL datetimes are trade-server wall clock. MT5
+  converts with `TimeTradeServer() - TimeGMT()`; MQL4 has no `TimeTradeServer()`, so the MT4 sync EA takes
+  `TimeCurrent() - TimeGMT()` (the last quote's server time) when a new quote arrives, rounds it to 15 minutes and
+  keeps it while the market is quiet. If it starts with the market closed it accepts the stale quote only when it
+  lands within 2 minutes of a quarter-hour offset; otherwise it uses the rounded value until the first quote.
 
 ### Files (terminal `MQL{4,5}\Files`, prefix `finatic_<first 8 of connector id>`)
 
@@ -145,6 +152,11 @@ v1.0.3 (unreleased) also fixes, in both the legacy and the sync MT5 EA:
   JSON repair. It now carries `time`, `deal_type` and `position_id`. Non-trade deals (balance, credit, fees) are no longer
   sent as fills; history sync reports them as transactions.
 - Snapshot positions now carry `time_open`.
+
+The MT4 sync EA got the same time fixes after the 2026-12-03 staging demo run, where its `order.fill` events had
+no `time` (Core parked them with `FDX_ORDER_EXECUTION_EVIDENCE_MISSING`, so the close fill was never stored) and
+the times that did arrive were two hours ahead. The legacy MT4 EA sends no live trade events; its snapshot and
+history times are still trade-server wall clock.
 
 
 ## Compile status and Phase 0 notes (MetaEditor 4 build 1492 / MetaEditor 5 build 6361, Windows Server 2022)

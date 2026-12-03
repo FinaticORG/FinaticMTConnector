@@ -6,7 +6,8 @@
 // MQL4 has no OnTrade() event handler (the legacy EA's OnTrade is never called), so trade
 // events come from diffing the order pool on the timer. Functions after the marker line are
 // copied unchanged from FinaticMT4ConnectorEA.mq4 v1.0.2, except sync_history queues its page
-// into the outbox and results are recorded instead of POSTed.
+// into the outbox and results are recorded instead of POSTed, and every datetime (snapshot,
+// history) goes out as UTC ISO-8601 instead of trade-server wall clock.
 
 #define FINATIC_CONNECTOR_VERSION "2.0.0-alpha.1"
 #define FINATIC_PLATFORM "mt4"
@@ -31,6 +32,13 @@ double g_poolTp[];
 int    g_poolCount = 0;
 bool   g_poolInitialized = false;
 uint   g_lastReconcileTick = 0;
+
+// Trade-server clock. MQL4 has no TimeTradeServer(): TimeCurrent() is the server time of the
+// last quote and stops while the market is closed. The offset is learned from a quote that has
+// just arrived and kept for quiet periods.
+datetime g_lastQuoteServerTime = 0;
+long     g_serverUtcOffsetSec = 0;
+bool     g_serverUtcOffsetKnown = false;
 
 int OnInit()
   {
@@ -66,6 +74,7 @@ void OnTick()
 // MQL4 has no trade event: detect order-pool changes here, enqueue, then run the sync loop.
 void OnTimer()
   {
+   finaticObserveTradeServerClock();
    finaticMt4DiffOrderPool();
    finaticSyncTick();
   }
@@ -113,16 +122,82 @@ void finaticWarnIfIngestUrlUsesCustomPort()
    Print("Finatic WARNING: MT4 WebRequest cannot use custom port :", portToken, " (err 5200).");
   }
 
-//--- MT4 order-pool diff -------------------------------------------------------
-string finaticMt4FillEvent(string dealId, int ticket, string symbol, double lots, double price, string side, string login)
+//--- trade-server time -> UTC --------------------------------------------------
+bool finaticRoundedServerUtcOffset(long &offsetSec, long &residualSec)
   {
+   // Trade-server time minus UTC, rounded to 15 minutes (server zones are whole quarters).
+   long rawOffset = (long)TimeCurrent() - (long)TimeGMT();
+   long quarters = (long)MathRound((double)rawOffset / 900.0);
+   offsetSec = quarters * 900;
+   residualSec = rawOffset - offsetSec;
+   if(residualSec < 0)
+      residualSec = -residualSec;
+   return(offsetSec >= -43200 && offsetSec <= 50400);
+  }
+
+// Called every timer tick. A changed TimeCurrent() means a quote has just arrived, so its
+// server time is current. Until then (EA started while the market is closed) accept the last
+// quote only if it lands within 2 minutes of a quarter-hour offset.
+void finaticObserveTradeServerClock()
+  {
+   datetime quoteTime = TimeCurrent();
+   bool freshQuote = (g_lastQuoteServerTime > 0 && quoteTime != g_lastQuoteServerTime);
+   g_lastQuoteServerTime = quoteTime;
+   long offsetSec = 0;
+   long residualSec = 0;
+   if(quoteTime <= 0 || !finaticRoundedServerUtcOffset(offsetSec, residualSec))
+      return;
+   if(freshQuote || (!g_serverUtcOffsetKnown && residualSec <= 120))
+     {
+      if(!g_serverUtcOffsetKnown || offsetSec != g_serverUtcOffsetSec)
+         Print("Finatic: trade server UTC offset ", offsetSec / 60, " min");
+      g_serverUtcOffsetSec = offsetSec;
+      g_serverUtcOffsetKnown = true;
+     }
+  }
+
+long finaticServerUtcOffsetSeconds()
+  {
+   finaticObserveTradeServerClock();
+   if(g_serverUtcOffsetKnown)
+      return(g_serverUtcOffsetSec);
+   long offsetSec = 0;
+   long residualSec = 0;
+   finaticRoundedServerUtcOffset(offsetSec, residualSec);
+   return(offsetSec);
+  }
+
+string finaticUtcIso(datetime serverTime)
+  {
+   // MQL datetimes are trade-server wall clock; ingest expects UTC.
+   if(serverTime <= 0)
+      return("");
+   MqlDateTime parts;
+   TimeToStruct((datetime)((long)serverTime - finaticServerUtcOffsetSeconds()), parts);
+   return(StringFormat("%04d-%02d-%02dT%02d:%02d:%02dZ",
+                       parts.year, parts.mon, parts.day, parts.hour, parts.min, parts.sec));
+  }
+
+//--- MT4 order-pool diff -------------------------------------------------------
+string finaticMt4FillEvent(string dealId, int ticket, string symbol, double lots, double price, string side, datetime fillServerTime, string login)
+  {
+   // Core rejects a fill without an execution time (FDX_ORDER_EXECUTION_EVIDENCE_MISSING).
+   // The pool diff runs right after the trade, so the last quote time stands in when the
+   // terminal has no open/close time for the ticket.
+   if(fillServerTime <= 0)
+      fillServerTime = TimeCurrent();
+   // deal_type uses the MT5 DEAL_TYPE values (0 buy, 1 sell) shared by the Core mapper.
+   string dealType = (side == "sell") ? "1" : "0";
    return(
       "{\"event_type\":\"order.fill\",\"payload\":{\"deal_id\":\"" + dealId +
       "\",\"order_id\":\"" + IntegerToString(ticket) +
+      "\",\"position_id\":\"" + IntegerToString(ticket) +
       "\",\"symbol\":\"" + finaticJsonEscape(symbol) +
       "\",\"volume\":" + DoubleToString(lots, 4) +
       ",\"price\":" + DoubleToString(price, 5) +
       ",\"side\":\"" + side +
+      "\",\"deal_type\":" + dealType +
+      ",\"time\":\"" + finaticUtcIso(fillServerTime) +
       "\",\"login\":\"" + login + "\"}}"
    );
   }
@@ -165,6 +240,7 @@ void finaticMt4DiffOrderPool()
    double curSl[];
    double curTp[];
    string curSymbol[];
+   datetime curOpenTime[];
    ArrayResize(curTicket, total);
    ArrayResize(curType, total);
    ArrayResize(curLots, total);
@@ -172,6 +248,7 @@ void finaticMt4DiffOrderPool()
    ArrayResize(curSl, total);
    ArrayResize(curTp, total);
    ArrayResize(curSymbol, total);
+   ArrayResize(curOpenTime, total);
    int curCount = 0;
    for(int j = 0; j < total; j++)
      {
@@ -187,6 +264,8 @@ void finaticMt4DiffOrderPool()
       curSl[curCount] = OrderStopLoss();
       curTp[curCount] = OrderTakeProfit();
       curSymbol[curCount] = OrderSymbol();
+      // A triggered pending order takes its activation time as the open time.
+      curOpenTime[curCount] = OrderOpenTime();
       curCount++;
      }
 
@@ -210,7 +289,7 @@ void finaticMt4DiffOrderPool()
            {
             if(nowMarket)
               {
-               finaticOutboxEnqueue(finaticMt4FillEvent(IntegerToString(curTicket[i]), curTicket[i], curSymbol[i], curLots[i], curPrice[i], side, login));
+               finaticOutboxEnqueue(finaticMt4FillEvent(IntegerToString(curTicket[i]), curTicket[i], curSymbol[i], curLots[i], curPrice[i], side, curOpenTime[i], login));
                finaticOutboxEnqueue(finaticMt4PositionEvent(curTicket[i], curSymbol[i], curLots[i], curPrice[i], curSl[i], curTp[i], side, login));
               }
             else
@@ -239,16 +318,21 @@ void finaticMt4DiffOrderPool()
             continue;
          string symbolText = "";
          double closePrice = g_poolPrice[m];
+         datetime closeTime = 0;
          if(OrderSelect(g_poolTicket[m], SELECT_BY_TICKET))
            {
             symbolText = OrderSymbol();
             if(OrderCloseTime() > 0)
+              {
                closePrice = OrderClosePrice();
+               closeTime = OrderCloseTime();
+              }
            }
          if(finaticIsMarketPositionOrderType(g_poolType[m]))
            {
+            // The close is the opposite deal on the same ticket: a BUY closes with a SELL.
             string closeSide = (g_poolType[m] == OP_BUY) ? "sell" : "buy";
-            finaticOutboxEnqueue(finaticMt4FillEvent(IntegerToString(g_poolTicket[m]) + "-close", g_poolTicket[m], symbolText, g_poolLots[m], closePrice, closeSide, login));
+            finaticOutboxEnqueue(finaticMt4FillEvent(IntegerToString(g_poolTicket[m]) + "-close", g_poolTicket[m], symbolText, g_poolLots[m], closePrice, closeSide, closeTime, login));
             reconcile = true;
            }
          else
@@ -359,6 +443,7 @@ string finaticBuildSnapshotInnerPayload()
          string side = (orderType == OP_SELL) ? "sell" : "buy";
          positionsJson +=
             "{\"position_id\":\"" + IntegerToString(orderTicket) +
+            "\",\"time_open\":\"" + finaticUtcIso(OrderOpenTime()) +
             "\",\"symbol\":\"" + orderSymbol +
             "\",\"volume\":" + DoubleToString(orderVolume, 4) +
             ",\"price_open\":" + DoubleToString(OrderOpenPrice(), 5) +
@@ -388,7 +473,7 @@ string finaticBuildSnapshotInnerPayload()
             "\",\"side\":\"" + finaticMt4OrderSide(orderType) +
             "\",\"status\":\"new\",\"limit_price\":" + DoubleToString(OrderOpenPrice(), 5) +
             ",\"stop_price\":" + DoubleToString(OrderStopLoss(), 5) +
-            ",\"time_setup\":\"" + TimeToString(OrderOpenTime(), TIME_DATE|TIME_SECONDS) +
+            ",\"time_setup\":\"" + finaticUtcIso(OrderOpenTime()) +
             "\",\"login\":\"" + login + "\"}";
         }
      }
@@ -493,8 +578,8 @@ void finaticExecuteSyncHistoryCommand(string commandObject)
             // comment MUST close its quote before the next key or /events 422s
             // (orjson \"Extra data\") and transactions_synced_at never stamps → Syncing forever.
             ",\"comment\":\"" + finaticJsonEscape(OrderComment()) + "\"" +
-            ",\"open_time\":\"" + TimeToString(OrderOpenTime(), TIME_DATE|TIME_SECONDS) + "\"" +
-            ",\"close_time\":\"" + TimeToString(OrderCloseTime(), TIME_DATE|TIME_SECONDS) + "\"" +
+            ",\"open_time\":\"" + finaticUtcIso(OrderOpenTime()) + "\"" +
+            ",\"close_time\":\"" + finaticUtcIso(OrderCloseTime()) + "\"" +
             ",\"login\":\"" + login + "\"}";
          orderRows++;
         }
@@ -526,8 +611,8 @@ void finaticExecuteSyncHistoryCommand(string commandObject)
             ",\"close_price\":" + DoubleToString(OrderClosePrice(), 5) +
             ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
             ",\"comment\":\"" + finaticJsonEscape(OrderComment()) + "\"" +
-            ",\"open_time\":\"" + TimeToString(OrderOpenTime(), TIME_DATE|TIME_SECONDS) + "\"" +
-            ",\"close_time\":\"" + TimeToString(OrderCloseTime(), TIME_DATE|TIME_SECONDS) + "\"" +
+            ",\"open_time\":\"" + finaticUtcIso(OrderOpenTime()) + "\"" +
+            ",\"close_time\":\"" + finaticUtcIso(OrderCloseTime()) + "\"" +
             ",\"login\":\"" + login + "\"}";
          orderRows++;
         }
@@ -536,8 +621,8 @@ void finaticExecuteSyncHistoryCommand(string commandObject)
    string historyPayload =
       "{\"login\":\"" + login +
       "\",\"initial\":" + (initialSync ? "true" : "false") +
-      ",\"from_timestamp_ms\":" + IntegerToString((int)fromTime * 1000) +
-      ",\"earliest_available_ms\":" + IntegerToString((int)earliestHistoryAt * 1000) +
+      ",\"from_timestamp_ms\":" + IntegerToString((long)fromTime * 1000) +
+      ",\"earliest_available_ms\":" + IntegerToString((long)earliestHistoryAt * 1000) +
       ",\"history_phase\":\"" + historyPhase +
       "\",\"deal_offset\":" + IntegerToString(dealOffset) +
       ",\"deal_page_rows\":0" +
