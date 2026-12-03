@@ -404,6 +404,58 @@ def test_metaeditor_is_awaited_and_judged_by_log_not_exit_code() -> None:
     assert workflow.count("$global:LASTEXITCODE = 0") == 2
 
 
+def test_local_metaeditor_is_awaited_and_judged_by_outputs_not_exit_code() -> (
+    None
+):
+    local_release = (REPO_ROOT / "scripts/release/local_release.ps1").read_text(
+        encoding="utf-8"
+    )
+
+    for platform in ("mt4", "mt5"):
+        label = platform.upper()
+        compile_command = (
+            f'& ${platform}EditorPath /compile:"${platform}CompilePath" '
+            f'/log:"${platform}BuildLogPath" | Out-Null'
+        )
+        exit_code_log = (
+            f'Write-Host "{label} MetaEditor exit code: $LASTEXITCODE"'
+        )
+        log_gate = (
+            f"Assert-MetaEditorCompileLog -LogPath ${platform}BuildLogPath "
+            f'-Platform "{label}"'
+        )
+        binary_gate = (
+            f"Assert-FreshCompiledBinary -ExpectedPath ${platform}BinaryPath "
+            f'-Platform "{label}" '
+            f"-CompileStartedAtUtc ${platform}CompileStartedAtUtc"
+        )
+
+        compile_position = local_release.index(compile_command)
+        exit_code_position = local_release.index(
+            exit_code_log, compile_position
+        )
+        reset_position = local_release.index(
+            "$global:LASTEXITCODE = 0", exit_code_position
+        )
+        log_gate_position = local_release.index(log_gate, reset_position)
+        binary_gate_position = local_release.index(binary_gate, reset_position)
+        assert compile_position < exit_code_position < reset_position
+        assert reset_position < min(log_gate_position, binary_gate_position)
+
+    assert local_release.count("$global:LASTEXITCODE = 0") == 2
+    assert "$LASTEXITCODE -ne 0" not in local_release
+    assert "compilation failed." not in local_release
+    assert "$compiledFile.Length -le 0" in local_release
+    assert (
+        "$compiledFile.LastWriteTimeUtc -lt $CompileStartedAtUtc"
+        in local_release
+    )
+    assert (
+        "'(?i)0\\s+error(?:s|\\(s\\))?,\\s*0\\s+warning(?:s|\\(s\\))?'"
+        in local_release
+    )
+
+
 def test_dry_run_never_touches_a_release() -> None:
     workflow = (REPO_ROOT / ".github/workflows/ea-build.yml").read_text(
         encoding="utf-8"
