@@ -114,6 +114,63 @@ Command ops (`kind`, legacy names): `sync_history`, `place_order`, `modify_order
 JSON helpers are byte-identical to the legacy EA (enforced by `tests/unit/test_mql_sync_ea_contract.py`); only
 the transport changed (`sync_history` queues its page into the outbox; results are recorded, not POSTed).
 
+## History scan identity (server implemented, EA pending)
+
+A delayed `sync_history` page from one scan can carry byte-identical phase, offsets and totals to a page from a newer
+scan, so the cursor fields alone cannot say which scan a page belongs to. Scan identity v1 fixes that. It is additive
+within proto 1 and needs no new cap: the server signals support by sending the fields, and both sides ignore fields
+they do not know. FinaticCore and FinaticBackground implement the server side; the EA side (echo, generation
+persistence, deferral) is not in the reference EAs yet.
+
+**Fields.** Server-generated, in the `sync_history` payload. The EA never invents them.
+
+| field | meaning |
+|---|---|
+| `scan_id` | uuid per scan (initial backfill, forced restart or incremental run) |
+| `scan_generation` | int, monotonic per connection; a new scan is +1 and supersedes every older scan |
+| `page_seq` | int, 0-based logical page within the scan |
+| `page_attempt` | int from 1; each renewal of the same page is +1 |
+
+Phase, offsets, totals, `command_id` and `expires_at_ms` are unchanged. `command_id` is still fresh per attempt,
+so the idempotency rules above are untouched.
+
+**Echo (EA).** The `history.batch` pagination block and every deferred or expired result carry `scan_id`,
+`scan_generation`, `page_seq`, `page_attempt` and `command_id`.
+
+**Accept rule (server).** The cursor advances only when the echoed `scan_id`, `scan_generation` and `page_seq` match
+the active scan, checked inside a locked compare-and-set on the connection. Otherwise:
+
+- `page_seq` already accepted: duplicate, no-op (covers outbox replay after an ingest outage).
+- Older generation: superseded. Other scan, newer generation, malformed echo, out-of-order page or a scan that is no
+  longer open: stale (`STATUS:MT_HISTORY_PAGE_STALE`). Neither writes cursor, progress or completion, and neither
+  enqueues anything.
+- No scan fields echoed (legacy EA): the pre-v1 path, unchanged.
+
+**Deferral (EA).** If a page cannot be serialized safely, the EA withholds the whole page, keeps a local obligation
+keyed by (`scan_id`, `scan_generation`, `page_seq`) and records a terminal result for that `command_id`:
+`status: "deferred"`, `executed: false`, a `reason_code` from the closed set `utc_policy_unresolved`,
+`utc_policy_scope_mismatch`, `journal_unavailable`, plus the echo fields. The command is never re-executed and the
+EA does not move its own cursor.
+
+**Renewal and expiry (server only).** A deferred or expired result (EA-reported, or `expired_before_delivery`) is
+acted on only when it matches the current scan, page and attempt; results for an older attempt or generation are
+ignored. The cursor stays where it is and deferral diagnostics are recorded. After a backoff (5 min, doubling, capped
+at 60 min) the server issues a renewal: new `command_id`, same `scan_id`, `scan_generation` and `page_seq`,
+`page_attempt` + 1, fresh `expires_at_ms`. After `FINATIC_MT_HISTORY_MAX_PAGE_ATTEMPTS` attempts (default 12)
+the scan is `stalled`, `WARN:MT_HISTORY_SCAN_STALLED` is logged and the `history_incomplete` health code is set.
+The EA never resurrects an expired command; a renewal is always a new, server-stamped command.
+
+**Supersession (EA).** A command whose generation is below the highest generation the EA has persisted gets
+`status: "superseded"` and is not executed. On a higher generation the EA drops older obligations (with a
+diagnostic) and never emits them.
+
+**Scheduling (server).** No second page is issued while the active scan has an outstanding attempt; a forced initial
+sync opens generation + 1.
+
+**Compatibility.** A legacy EA never echoes, so the server keeps the legacy path for it and keeps writing the legacy
+pagination state. A scan-aware EA that receives `sync_history` without scan fields must not defer: it fails closed
+with a terminal error and no page. Rollout is server first, then EA.
+
 ## Versioning
 
 `proto` is the wire version (1). Additive fields only within a major; unknown fields are ignored by both sides.
