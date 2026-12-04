@@ -64,6 +64,9 @@ std::map<string,std::vector<unsigned char>> disk;
 struct Handle{string name;int flags;long pos;};std::map<int,Handle> handles;
 int nextHandle=1,error=0,writes=0,moves=0;
 bool failOpen=false,failMove=false,failRead=false,failSeek=false,failSize=false,tornAppend=false;long shortWrite=-1;
+// Sync-loop scope fixture: change one scope component at a chosen protocol point.
+std::string flipAtSend,flipAtFence;
+void flipScope(const std::string&what){if(what=="account")account++;else if(what=="server")server=u"broker-B";else if(what=="connector")FinaticConnectorId=u"connector-B";else assert(what.empty());}
 std::string image,crashAt;int boundary=0;
 void saveImage(){if(image.empty())return;std::ofstream out(image,std::ios::binary|std::ios::trunc);uint64_t n=disk.size();out.write((char*)&n,8);for(auto &entry:disk){uint64_t k=entry.first.size(),v=entry.second.size();out.write((char*)&k,8);out.write((char*)entry.first.data(),k*2);out.write((char*)&v,8);out.write((char*)entry.second.data(),v);}out.close();assert(out);}
 void loadImage(){std::ifstream in(image,std::ios::binary);if(!in)return;uint64_t n;in.read((char*)&n,8);assert(n<10000);while(n--){uint64_t k,v;in.read((char*)&k,8);assert(k<10000);string key(k,0);in.read((char*)key.data(),k*2);in.read((char*)&v,8);assert(v<100000000);auto &b=disk[key];b.resize(v);in.read((char*)b.data(),v);}assert(in);}
@@ -78,7 +81,10 @@ ulong FileSize(int h){if(failSize){error=1;return 0;}return disk[handles.at(h).n
 bool FileSeek(int h,long offset,int origin){if(failSeek)return false;auto &v=handles.at(h);long p=(origin==SEEK_END?disk[v.name].size():0)+offset;if(p<0)return false;v.pos=p;return true;}
 bool FileIsEnding(int h){return handles.at(h).pos>=(long)disk[handles.at(h).name].size();}
 string FileReadString(int h,int count=0){auto &v=handles.at(h);auto &b=disk[v.name];if(failRead){error=1;v.pos=b.size();return u"";}string result;if(v.flags&FILE_TXT){while(v.pos+1<(long)b.size()){char16_t c=b[v.pos]|(b[v.pos+1]<<8);v.pos+=2;if(c==10)break;if(c!=13)result+=c;}if(v.pos<(long)b.size()&&v.pos+1==(long)b.size()){v.pos++;error=1;}return result;}for(int i=0;i<count&&v.pos+1<(long)b.size();i++,v.pos+=2)result+=char16_t(b[v.pos]|(b[v.pos+1]<<8));return result;}
-uint FileWriteString(int h,const string&s){auto &v=handles.at(h);fault("before-write",v.name);writes++;auto &b=disk[v.name];std::vector<unsigned char> bytes;for(char16_t c:s){bytes.push_back(c&255);bytes.push_back(c>>8);}long limit=tornAppend&&v.name.size()>=7&&v.name.substr(v.name.size()-7)==u".outbox"?7:shortWrite;size_t n=limit<0?bytes.size():std::min(bytes.size(),size_t(limit));if(v.pos+(long)n>(long)b.size())b.resize(v.pos+n);std::copy(bytes.begin(),bytes.begin()+n,b.begin()+v.pos);v.pos+=n;fault("after-write",v.name);return n;}
+uint FileWriteString(int h,const string&s){auto &v=handles.at(h);fault("before-write",v.name);writes++;auto &b=disk[v.name];std::vector<unsigned char> bytes;for(char16_t c:s){bytes.push_back(c&255);bytes.push_back(c>>8);}long limit=tornAppend&&v.name.size()>=7&&v.name.substr(v.name.size()-7)==u".outbox"?7:shortWrite;size_t n=limit<0?bytes.size():std::min(bytes.size(),size_t(limit));if(v.pos+(long)n>(long)b.size())b.resize(v.pos+n);std::copy(bytes.begin(),bytes.begin()+n,b.begin()+v.pos);v.pos+=n;fault("after-write",v.name);
+ // The P fence is on disk; the account/server/connector changes before broker dispatch.
+ if(!flipAtFence.empty()&&v.name.size()>=5&&v.name.substr(v.name.size()-5)==u".seen"&&s.find(u"|P||#")!=string::npos){flipScope(flipAtFence);flipAtFence.clear();}
+ return n;}
 void FileFlush(int){}void FileClose(int h){assert(handles.erase(h)==1);}
 bool FileMove(string a,int flags,string b,int destFlags){assert((flags&FILE_COMMON)&&(destFlags&FILE_COMMON));a=fileKey(a,flags);b=fileKey(b,destFlags);fault("before-replace",b);if(failMove)return false;assert(disk.count(a));disk[b]=disk[a];disk.erase(a);moves++;fault("after-replace",b);return true;}
 bool finaticDurableEnqueue(string,string,string,string);bool finaticDurableAck(long);bool finaticDurableReady(long);
@@ -96,7 +102,47 @@ string StringFormat(const string &format,int value){
  std::ostringstream out;out<<std::hex<<std::setw(format==u"%04x"?4:2)<<std::setfill('0')<<value;
  return wide(out.str());
 }
+// Core sync-loop globals and protocol boundaries (JSON parsing, WebRequest and
+// broker executors are fixtures; scope, journals and durable transport are production).
+constexpr int FINATIC_MAX_SEEN=500,FINATIC_MIN_NEXT_MS=0,FINATIC_MAX_NEXT_MS=30000,FINATIC_MAX_BACKOFF_MS=30000;
+std::vector<string> g_resId,g_seenId,g_seenState,g_seenResult;
+int g_seenCount=0,g_seenFileLines=0,g_holdMs=1000,g_nextMs=250,g_failCount=0,g_notFoundCount=0;
+long g_serverOffsetMs=0;uint g_nextDueTick=0;bool g_syncBusy=false,g_urlHintPrinted=false;string g_syncUrl=u"https://fixture/sync";
+int brokerCalls=0,httpCalls=0;long responseAck=-1;std::vector<string> responseCommands,responseResultAcks;
+bool checkWatermarkAtSend=false,crashAtSend=false;std::map<string,std::vector<unsigned char>> diskAtSend;
+string finaticJsonEscape(string s){return s;}
+string finaticExtractJsonStringField(string object,string field){return field==u"kind"?u"place_order":object;}
+bool finaticExtractJsonNonnegativeIntegerField(string,string field,long,long &value){
+ if(field==u"expires_at_ms"){value=FINATIC_MAX_JSON_INT;return true;}
+ if(field==u"server_time_ms"){value=1700000000500;return true;}
+ if(field==u"acked_seq"&&responseAck>=0){value=responseAck;return true;}
+ return false;}
+bool finaticIsExactJsonObject(string){return true;}
+void StringTrimLeft(string&){} void StringTrimRight(string&){}
+string finaticDirectValueText(string,string key){return key;}
+int finaticParseStringArray(string,std::vector<string>&a){a=responseResultAcks;return a.size();}
+int finaticParseObjectArray(string,std::vector<string>&a){a=responseCommands;return a.size();}
+bool finaticMt4HandleHistoryCommand(string,string){return false;}
+void finaticExecuteSyncHistoryCommand(string){brokerCalls++;}
+void finaticExecutePlaceOrderCommand(string){brokerCalls++;}
+void finaticExecuteCancelOrderCommand(string){brokerCalls++;}
+void finaticExecuteModifyOrderCommand(string){brokerCalls++;}
+void finaticWebRequestFailureHint(int){}
+int finaticHttpPostSync(string body,int timeoutMs,string &responseText,int &errorCode);
 // INSERT_PRODUCTION_FUNCTIONS
+
+int finaticHttpPostSync(string body,int,string &responseText,int &){
+ httpCalls++;
+ if(checkWatermarkAtSend){
+  // An independent read of the durable file must already cover every sent sequence.
+  std::vector<string> lines;assert(finaticReadLines(finaticFileName(u"durable"),lines)>0);
+  string header;assert(finaticCheckedBody(lines[0],header));
+  assert(g_lastSentSeq>=1&&body.find(u"\"seq\":"+IntegerToString(g_lastSentSeq))!=string::npos);
+  assert(header==u"V2|"+g_epoch+u"|"+IntegerToString(g_lastSentSeq));
+ }
+ if(crashAtSend){saveImage();std::_Exit(77);} // delivered; process lost before the response
+ flipScope(flipAtSend);diskAtSend=disk;responseText=u"{}";return 200;
+}
 
 void boot(){assert(finaticMt4StorageInit());assert(finaticJournalTailComplete(finaticFileName(u"outbox")));finaticOutboxLoad();assert(!g_journalAppendBlocked);assert(finaticDurableLoad());assert(finaticObservationsInit());}
 void resetStream(){g_nextSeq=1;g_ackedSeq=0;g_obBytes=0;g_obCount=0;g_obSeq.clear();g_obRec.clear();g_durableCount=0;g_durable.clear();g_durablePending=-1;g_checkpointCount=0;g_observedCount=0;g_journalAppendBlocked=false;}
@@ -124,6 +170,33 @@ int main(int argc,char **argv){assert(argc>=2);std::cout.setf(std::ios::unitbuf)
  else if(mode=="delayed-history"){openObservation();assert(finaticResolveFill(0));trades.clear();assert(finaticObservePool());assert(g_observedCount==2);assert(!finaticResolveFill(1));assert(g_obCount==1);Order closed;closed.closeTime=1700000010;history={closed};assert(finaticResolveFill(1));assert(g_obCount==2&&g_observed[1].ready);}
  else if(mode=="policy-held"){openObservation();validPolicy=false;assert(!finaticResolveFill(0));validPolicy=true;assert(!finaticResolveFill(0));assert(fillBuilds==1&&g_obCount==0);}
  else if(mode=="wrong-ticket"||mode=="wrong-type"||mode=="wrong-symbol"||mode=="wrong-qty"||mode=="zero-price"||mode=="nan-price"||mode=="zero-time"||mode=="selection-missing"||mode=="partial-comment"){openObservation();if(mode=="wrong-ticket")wrongSelectedTicket=true;if(mode=="wrong-type")trades[0].type=OP_SELL;if(mode=="wrong-symbol")trades[0].symbol=u"GBPUSD";if(mode=="wrong-qty")trades[0].lots=0.5;if(mode=="zero-price")trades[0].openPrice=0;if(mode=="nan-price")trades[0].openPrice=NAN;if(mode=="zero-time")trades[0].openTime=0;if(mode=="selection-missing")selectionMissing=true;if(mode=="partial-comment")trades[0].comment=u"from #76";auto before=disk;assert(!finaticResolveFill(0));assert(!g_observed[0].ready&&g_obCount==0&&g_durableCount==0&&disk==before&&fillBuilds==0);}
+ else if(mode.rfind("response-scope-",0)==0){
+  // Request built and sent under scope A; the response arrives after a scope change.
+  openObservation();assert(finaticResolveFill(0));assert(finaticResultAdd(u"r1",u"{}"));
+  responseAck=1;responseResultAcks={u"r1"};responseCommands={u"c1"};flipAtSend=mode.substr(15);
+  finaticSyncOnce();assert(httpCalls==1&&g_lastSentSeq==1);
+  assert(g_journalAppendBlocked&&disk==diskAtSend);
+  assert(g_ackedSeq==0&&g_obCount==1&&g_durable[0].state==u"R"&&g_resCount==1);
+  assert(g_serverOffsetMs==0&&g_seenCount==0&&brokerCalls==0);}
+ else if(mode.rfind("dispatch-scope-",0)==0){
+  responseCommands={u"c1"};flipAtFence=mode.substr(15);
+  finaticSyncOnce();assert(httpCalls==1&&flipAtFence.empty());
+  assert(brokerCalls==0&&g_journalAppendBlocked);
+  assert(g_seenCount==1&&g_seenState[0]==u"P"&&g_resCount==0);
+  saveImage();}
+ else if(mode=="dispatch-restart"){
+  // Fresh process under the original scope: the retained fence is never executed.
+  finaticResultsLoad();finaticSeenLoad();assert(!g_journalAppendBlocked);
+  assert(g_seenCount==1&&g_seenState[0]==u"P");
+  responseCommands={u"c1"};finaticSyncOnce();
+  assert(brokerCalls==0&&g_seenState[0]==u"I"&&g_resCount==1&&!g_journalAppendBlocked);}
+ else if(mode=="send-crash"){openObservation();assert(finaticResolveFill(0));checkWatermarkAtSend=crashAtSend=true;finaticSyncOnce();return 3;}
+ else if(mode=="send-restart"){
+  assertOne();assert(g_durable[0].state==u"R"&&g_obCount==1);
+  assert(g_lastSentSeq==1&&g_savedSentSeq==1);
+  // A late ACK for the delivered batch is valid before any resend.
+  responseAck=1;assert(finaticProcessSyncResponse(u"{}",false));
+  assert(g_ackedSeq==1&&g_obCount==0&&g_durable[0].state==u"A"&&!g_journalAppendBlocked);}
  else {std::cerr<<"unknown case "<<mode;return 2;}
  return 0;
 }
