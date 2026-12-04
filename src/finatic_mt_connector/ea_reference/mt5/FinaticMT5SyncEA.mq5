@@ -32,7 +32,8 @@ int OnInit()
       return(INIT_FAILED);
    string baseUrl = finaticTrimBaseUrl(FinaticIngestUrl);
    g_webRequestAllowlistOrigin = finaticExtractWebRequestAllowlistOrigin(baseUrl);
-   finaticSyncInit(baseUrl);
+   if(!finaticSyncInit(baseUrl))
+      return(INIT_FAILED);
    if(!EventSetMillisecondTimer(FINATIC_TIMER_MS))
      {
       Print("Finatic: EventSetMillisecondTimer failed (err=", GetLastError(), "); falling back to a 1 s timer.");

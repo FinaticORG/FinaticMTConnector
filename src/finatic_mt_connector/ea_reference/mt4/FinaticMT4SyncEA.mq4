@@ -6,10 +6,13 @@
 // MQL4 has no OnTrade() event handler (the legacy EA's OnTrade is never called), so trade
 // events come from diffing the order pool on the timer. Functions after the marker line are
 // copied unchanged from FinaticMT4ConnectorEA.mq4 v1.0.2, except sync_history queues its page
-// into the outbox and results are recorded instead of POSTed.
+// into the outbox and results are recorded instead of POSTed, and every datetime (snapshot,
+// history) goes out as UTC ISO-8601 instead of trade-server wall clock.
 
 #define FINATIC_CONNECTOR_VERSION "2.0.0-alpha.1"
 #define FINATIC_PLATFORM "mt4"
+#define FINATIC_DURABLE_MT4
+#define FINATIC_STORAGE_FLAGS FILE_COMMON
 #define FINATIC_BYTE char
 #define FINATIC_HISTORY_MAX_ROWS 80
 #define FINATIC_EA_MAGIC 26071201
@@ -20,17 +23,11 @@ input string FinaticIngestUrl = "";
 
 string g_webRequestAllowlistOrigin = "";
 
+#include "FinaticVerifiedPolicy.mqh"
 #include "FinaticSyncCore.mqh"
-
-int    g_poolTicket[];
-int    g_poolType[];
-double g_poolLots[];
-double g_poolPrice[];
-double g_poolSl[];
-double g_poolTp[];
-int    g_poolCount = 0;
-bool   g_poolInitialized = false;
-uint   g_lastReconcileTick = 0;
+#include "FinaticDurableTransport.mqh"
+#include "FinaticMt4Obligations.mqh"
+#include "FinaticDeferredHistory.mqh"
 
 int OnInit()
   {
@@ -44,7 +41,12 @@ int OnInit()
    string baseUrl = finaticTrimBaseUrl(FinaticIngestUrl);
    g_webRequestAllowlistOrigin = finaticExtractWebRequestAllowlistOrigin(baseUrl);
    finaticWarnIfIngestUrlUsesCustomPort();
-   finaticSyncInit(baseUrl);
+   finaticMt4PolicyInit(); // Missing policy withholds timestamps, not durable observation.
+   if(!finaticSyncInit(baseUrl) || !finaticObservationsInit() || !finaticMt4HistoryInit())
+     {
+      finaticMt4StorageClose();
+      return(INIT_FAILED);
+     }
    if(!EventSetMillisecondTimer(FINATIC_TIMER_MS))
      {
       Print("Finatic: EventSetMillisecondTimer failed (err=", GetLastError(), "); falling back to a 1 s timer.");
@@ -57,6 +59,7 @@ int OnInit()
 void OnDeinit(const int reason)
   {
    EventKillTimer();
+   finaticMt4StorageClose();
   }
 
 void OnTick()
@@ -67,6 +70,7 @@ void OnTick()
 void OnTimer()
   {
    finaticMt4DiffOrderPool();
+   finaticMt4HistoryTick();
    finaticSyncTick();
   }
 
@@ -113,16 +117,44 @@ void finaticWarnIfIngestUrlUsesCustomPort()
    Print("Finatic WARNING: MT4 WebRequest cannot use custom port :", portToken, " (err 5200).");
   }
 
-//--- MT4 order-pool diff -------------------------------------------------------
-string finaticMt4FillEvent(string dealId, int ticket, string symbol, double lots, double price, string side, string login)
+//--- trade-server time -> UTC (verified event-date policy only) ----------------
+string finaticUtcIso(datetime serverTime)
   {
+   long milliseconds = 0;
+   if(!finaticMt4UtcMilliseconds(serverTime, false, milliseconds))
+      return("");
+   MqlDateTime parts;
+   if(!TimeToStruct((datetime)(milliseconds / 1000), parts))
+      return("");
+   return(StringFormat("%04d-%02d-%02dT%02d:%02d:%02dZ", parts.year, parts.mon,
+                       parts.day, parts.hour, parts.min, parts.sec));
+  }
+
+//--- MT4 order-pool diff -------------------------------------------------------
+string finaticMt4FillEvent(string dealId, int ticket, string symbol, double lots, double price, string side, datetime fillServerTime, string login)
+  {
+   if(fillServerTime <= 0 || ticket <= 0 || StringLen(symbol) == 0 ||
+      lots <= 0 || price <= 0 || !MathIsValidNumber(lots) || !MathIsValidNumber(price) ||
+      (side != "buy" && side != "sell"))
+      return("");
+   string fillUtc = finaticUtcIso(fillServerTime);
+   if(StringLen(fillUtc) == 0)
+     {
+      Print("{\"event\":\"fill_unresolved\",\"reason\":\"" + g_policyDiagnostic + "\"}");
+      return("");
+     }
+   // deal_type uses the MT5 DEAL_TYPE values (0 buy, 1 sell) shared by the Core mapper.
+   string dealType = (side == "sell") ? "1" : "0";
    return(
       "{\"event_type\":\"order.fill\",\"payload\":{\"deal_id\":\"" + dealId +
       "\",\"order_id\":\"" + IntegerToString(ticket) +
+      "\",\"position_id\":\"" + IntegerToString(ticket) +
       "\",\"symbol\":\"" + finaticJsonEscape(symbol) +
-      "\",\"volume\":" + DoubleToString(lots, 4) +
-      ",\"price\":" + DoubleToString(price, 5) +
+      "\",\"volume\":" + DoubleToString(lots, 8) +
+      ",\"price\":" + DoubleToString(price, 8) +
       ",\"side\":\"" + side +
+      "\",\"deal_type\":" + dealType +
+      ",\"time\":\"" + fillUtc +
       "\",\"login\":\"" + login + "\"}}"
    );
   }
@@ -157,129 +189,7 @@ string finaticMt4OrderEvent(int ticket, string symbol, int orderType, double lot
 
 void finaticMt4DiffOrderPool()
   {
-   int total = OrdersTotal();
-   int curTicket[];
-   int curType[];
-   double curLots[];
-   double curPrice[];
-   double curSl[];
-   double curTp[];
-   string curSymbol[];
-   ArrayResize(curTicket, total);
-   ArrayResize(curType, total);
-   ArrayResize(curLots, total);
-   ArrayResize(curPrice, total);
-   ArrayResize(curSl, total);
-   ArrayResize(curTp, total);
-   ArrayResize(curSymbol, total);
-   int curCount = 0;
-   for(int j = 0; j < total; j++)
-     {
-      if(!OrderSelect(j, SELECT_BY_POS, MODE_TRADES))
-         continue;
-      int orderType = OrderType();
-      if(!finaticIsTradeHistoryOrderType(orderType))
-         continue;
-      curTicket[curCount] = OrderTicket();
-      curType[curCount] = orderType;
-      curLots[curCount] = OrderLots();
-      curPrice[curCount] = OrderOpenPrice();
-      curSl[curCount] = OrderStopLoss();
-      curTp[curCount] = OrderTakeProfit();
-      curSymbol[curCount] = OrderSymbol();
-      curCount++;
-     }
-
-   if(g_poolInitialized)
-     {
-      string login = IntegerToString(AccountNumber());
-      bool reconcile = false;
-      // Opened or changed.
-      for(int i = 0; i < curCount; i++)
-        {
-         int previous = -1;
-         for(int k = 0; k < g_poolCount; k++)
-            if(g_poolTicket[k] == curTicket[i])
-              {
-               previous = k;
-               break;
-              }
-         bool nowMarket = finaticIsMarketPositionOrderType(curType[i]);
-         string side = finaticMt4OrderSide(curType[i]);
-         if(previous < 0 || (nowMarket && !finaticIsMarketPositionOrderType(g_poolType[previous])))
-           {
-            if(nowMarket)
-              {
-               finaticOutboxEnqueue(finaticMt4FillEvent(IntegerToString(curTicket[i]), curTicket[i], curSymbol[i], curLots[i], curPrice[i], side, login));
-               finaticOutboxEnqueue(finaticMt4PositionEvent(curTicket[i], curSymbol[i], curLots[i], curPrice[i], curSl[i], curTp[i], side, login));
-              }
-            else
-               finaticOutboxEnqueue(finaticMt4OrderEvent(curTicket[i], curSymbol[i], curType[i], curLots[i], curPrice[i], "new", login));
-           }
-         else if(g_poolSl[previous] != curSl[i] || g_poolTp[previous] != curTp[i] ||
-                 g_poolLots[previous] != curLots[i] || g_poolPrice[previous] != curPrice[i])
-           {
-            if(nowMarket)
-               finaticOutboxEnqueue(finaticMt4PositionEvent(curTicket[i], curSymbol[i], curLots[i], curPrice[i], curSl[i], curTp[i], side, login));
-            else
-               finaticOutboxEnqueue(finaticMt4OrderEvent(curTicket[i], curSymbol[i], curType[i], curLots[i], curPrice[i], "new", login));
-           }
-        }
-      // Closed or deleted: in the old pool, gone from the new one.
-      for(int m = 0; m < g_poolCount; m++)
-        {
-         bool stillOpen = false;
-         for(int n = 0; n < curCount; n++)
-            if(curTicket[n] == g_poolTicket[m])
-              {
-               stillOpen = true;
-               break;
-              }
-         if(stillOpen)
-            continue;
-         string symbolText = "";
-         double closePrice = g_poolPrice[m];
-         if(OrderSelect(g_poolTicket[m], SELECT_BY_TICKET))
-           {
-            symbolText = OrderSymbol();
-            if(OrderCloseTime() > 0)
-               closePrice = OrderClosePrice();
-           }
-         if(finaticIsMarketPositionOrderType(g_poolType[m]))
-           {
-            string closeSide = (g_poolType[m] == OP_BUY) ? "sell" : "buy";
-            finaticOutboxEnqueue(finaticMt4FillEvent(IntegerToString(g_poolTicket[m]) + "-close", g_poolTicket[m], symbolText, g_poolLots[m], closePrice, closeSide, login));
-            reconcile = true;
-           }
-         else
-            finaticOutboxEnqueue(finaticMt4OrderEvent(g_poolTicket[m], symbolText, g_poolType[m], g_poolLots[m], g_poolPrice[m], "cancelled", login));
-        }
-      // A closed position changes account state the event stream does not describe in full:
-      // ask for a reconcile snapshot, at most every 30 s.
-      if(reconcile && (int)(GetTickCount() - g_lastReconcileTick) >= 30000)
-        {
-         g_snapshotPending = true;
-         g_lastReconcileTick = GetTickCount();
-        }
-     }
-
-   ArrayResize(g_poolTicket, curCount);
-   ArrayResize(g_poolType, curCount);
-   ArrayResize(g_poolLots, curCount);
-   ArrayResize(g_poolPrice, curCount);
-   ArrayResize(g_poolSl, curCount);
-   ArrayResize(g_poolTp, curCount);
-   for(int c = 0; c < curCount; c++)
-     {
-      g_poolTicket[c] = curTicket[c];
-      g_poolType[c] = curType[c];
-      g_poolLots[c] = curLots[c];
-      g_poolPrice[c] = curPrice[c];
-      g_poolSl[c] = curSl[c];
-      g_poolTp[c] = curTp[c];
-     }
-   g_poolCount = curCount;
-   g_poolInitialized = true;
+   finaticObligationsTick();
   }
 
 // ---- copied from FinaticMT4ConnectorEA.mq4 v1.0.2 (see header for the edits) ----
@@ -326,6 +236,8 @@ string finaticMt4OrderSide(int orderType)
 
 string finaticBuildSnapshotInnerPayload()
   {
+   if(!finaticMt4PolicyScopeValid())
+      return("");
    string login = IntegerToString(AccountNumber());
    string currency = finaticJsonEscape(AccountCurrency());
    double balance = AccountBalance();
@@ -344,10 +256,15 @@ string finaticBuildSnapshotInnerPayload()
    string positionsJson = "[";
    string ordersJson = "[";
    int orderCount = OrdersTotal();
+   if(orderCount < 0)
+      return("");
    for(int j = orderCount - 1; j >= 0; j--)
      {
       if(!OrderSelect(j, SELECT_BY_POS, MODE_TRADES))
-         continue;
+         return("");
+      string openUtc = finaticUtcIso(OrderOpenTime());
+      if(openUtc == "")
+         return("");
       string orderSymbol = finaticJsonEscape(OrderSymbol());
       double orderVolume = OrderLots();
       int orderTicket = OrderTicket();
@@ -359,6 +276,7 @@ string finaticBuildSnapshotInnerPayload()
          string side = (orderType == OP_SELL) ? "sell" : "buy";
          positionsJson +=
             "{\"position_id\":\"" + IntegerToString(orderTicket) +
+            "\",\"time_open\":\"" + openUtc +
             "\",\"symbol\":\"" + orderSymbol +
             "\",\"volume\":" + DoubleToString(orderVolume, 4) +
             ",\"price_open\":" + DoubleToString(OrderOpenPrice(), 5) +
@@ -388,10 +306,12 @@ string finaticBuildSnapshotInnerPayload()
             "\",\"side\":\"" + finaticMt4OrderSide(orderType) +
             "\",\"status\":\"new\",\"limit_price\":" + DoubleToString(OrderOpenPrice(), 5) +
             ",\"stop_price\":" + DoubleToString(OrderStopLoss(), 5) +
-            ",\"time_setup\":\"" + TimeToString(OrderOpenTime(), TIME_DATE|TIME_SECONDS) +
+            ",\"time_setup\":\"" + openUtc +
             "\",\"login\":\"" + login + "\"}";
         }
      }
+   if(OrdersTotal() != orderCount || !finaticMt4PolicyScopeValid())
+      return("");
    positionsJson += "]";
    ordersJson += "]";
 
@@ -416,161 +336,9 @@ int finaticExtractJsonIntField(string jsonObjectText, string fieldName, int defa
 
 void finaticExecuteSyncHistoryCommand(string commandObject)
   {
-   bool initialSync = (StringFind(commandObject, "\"initial\":true", 0) >= 0);
-   int maxRows = finaticExtractJsonIntField(commandObject, "max_rows", FINATIC_HISTORY_MAX_ROWS);
-   if(maxRows < 20)
-      maxRows = 20;
-   if(maxRows > 3000)
-      maxRows = 3000;
-   int lookbackDays = finaticExtractJsonIntField(commandObject, "lookback_days", 3);
-   if(lookbackDays < 1)
-      lookbackDays = 1;
-   if(lookbackDays > 365)
-      lookbackDays = 365;
-   string historyPhase = finaticExtractJsonStringField(commandObject, "history_phase");
-   if(StringLen(historyPhase) < 1)
-      historyPhase = "orders";
-   int dealOffset = finaticExtractJsonIntField(commandObject, "deal_offset", 0);
-   int orderOffset = finaticExtractJsonIntField(commandObject, "order_offset", 0);
-   datetime toTime = TimeCurrent();
-   datetime fromTime = initialSync ? (datetime)0 : (toTime - lookbackDays * 86400);
-   string login = IntegerToString(AccountNumber());
-   string ordersJson = "[";
-   int orderRows = 0;
-   int historyTotal = OrdersHistoryTotal();
-   int dealTotal = 0;
-   datetime earliestHistoryAt = 0;
-   bool hasMoreDeals = false;
-   bool hasMoreOrders = false;
-   int j;
-   int orderEnd;
-   int historyStart;
-   string orderSymbol;
-   int orderType;
-   if(orderOffset == 0)
-     {
-      for(j = 0; j < historyTotal; j++)
-        {
-         if(!OrderSelect(j, SELECT_BY_POS, MODE_HISTORY))
-            continue;
-         datetime rowTime = OrderCloseTime();
-         if(rowTime <= 0)
-            rowTime = OrderOpenTime();
-         if(earliestHistoryAt == 0 || (rowTime > 0 && rowTime < earliestHistoryAt))
-            earliestHistoryAt = rowTime;
-        }
-     }
-   if(initialSync && historyPhase == "deals")
-     {
-      dealTotal = 0;
-      hasMoreDeals = false;
-     }
-   else if(initialSync && historyPhase == "orders")
-     {
-      orderEnd = historyTotal;
-      if(orderEnd > orderOffset + maxRows)
-         orderEnd = orderOffset + maxRows;
-      for(j = orderOffset; j < orderEnd; j++)
-        {
-         if(!OrderSelect(j, SELECT_BY_POS, MODE_HISTORY))
-            continue;
-         orderType = OrderType();
-         if(!finaticIsTradeHistoryOrderType(orderType))
-            continue;
-         orderSymbol = finaticJsonEscape(OrderSymbol());
-         if(StringLen(orderSymbol) < 1)
-            continue;
-         if(orderRows > 0)
-            ordersJson += ",";
-         ordersJson +=
-            "{\"order_id\":\"" + IntegerToString(OrderTicket()) +
-            "\",\"symbol\":\"" + orderSymbol +
-            "\",\"side\":\"" + finaticMt4OrderSide(orderType) +
-            "\",\"status\":\"filled\",\"order_type\":\"" + finaticMt4OrderTypeName(orderType) +
-            "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
-            ",\"close_price\":" + DoubleToString(OrderClosePrice(), 5) +
-            ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
-            // comment MUST close its quote before the next key or /events 422s
-            // (orjson \"Extra data\") and transactions_synced_at never stamps → Syncing forever.
-            ",\"comment\":\"" + finaticJsonEscape(OrderComment()) + "\"" +
-            ",\"open_time\":\"" + TimeToString(OrderOpenTime(), TIME_DATE|TIME_SECONDS) + "\"" +
-            ",\"close_time\":\"" + TimeToString(OrderCloseTime(), TIME_DATE|TIME_SECONDS) + "\"" +
-            ",\"login\":\"" + login + "\"}";
-         orderRows++;
-        }
-      hasMoreOrders = (orderOffset + orderRows) < historyTotal;
-     }
-   else if(!initialSync)
-     {
-      historyStart = MathMax(0, historyTotal - maxRows);
-      for(j = historyStart; j < historyTotal; j++)
-        {
-         if(!OrderSelect(j, SELECT_BY_POS, MODE_HISTORY))
-            continue;
-         if(OrderCloseTime() < fromTime && OrderOpenTime() < fromTime)
-            continue;
-         orderType = OrderType();
-         if(!finaticIsTradeHistoryOrderType(orderType))
-            continue;
-         orderSymbol = finaticJsonEscape(OrderSymbol());
-         if(StringLen(orderSymbol) < 1)
-            continue;
-         if(orderRows > 0)
-            ordersJson += ",";
-         ordersJson +=
-            "{\"order_id\":\"" + IntegerToString(OrderTicket()) +
-            "\",\"symbol\":\"" + orderSymbol +
-            "\",\"side\":\"" + finaticMt4OrderSide(orderType) +
-            "\",\"status\":\"filled\",\"order_type\":\"" + finaticMt4OrderTypeName(orderType) +
-            "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
-            ",\"close_price\":" + DoubleToString(OrderClosePrice(), 5) +
-            ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
-            ",\"comment\":\"" + finaticJsonEscape(OrderComment()) + "\"" +
-            ",\"open_time\":\"" + TimeToString(OrderOpenTime(), TIME_DATE|TIME_SECONDS) + "\"" +
-            ",\"close_time\":\"" + TimeToString(OrderCloseTime(), TIME_DATE|TIME_SECONDS) + "\"" +
-            ",\"login\":\"" + login + "\"}";
-         orderRows++;
-        }
-     }
-   ordersJson += "]";
-   string historyPayload =
-      "{\"login\":\"" + login +
-      "\",\"initial\":" + (initialSync ? "true" : "false") +
-      ",\"from_timestamp_ms\":" + IntegerToString((int)fromTime * 1000) +
-      ",\"earliest_available_ms\":" + IntegerToString((int)earliestHistoryAt * 1000) +
-      ",\"history_phase\":\"" + historyPhase +
-      "\",\"deal_offset\":" + IntegerToString(dealOffset) +
-      ",\"deal_page_rows\":0" +
-      ",\"history_total_deals\":" + IntegerToString(dealTotal) +
-      ",\"has_more_deals\":" + (hasMoreDeals ? "true" : "false") +
-      ",\"order_offset\":" + IntegerToString(orderOffset) +
-      ",\"order_page_rows\":" + IntegerToString(orderRows) +
-      ",\"history_total_orders\":" + IntegerToString(historyTotal) +
-      ",\"has_more_orders\":" + (hasMoreOrders ? "true" : "false") +
-      ",\"pagination\":{\"phase\":\"" + historyPhase +
-      "\",\"deal_offset\":" + IntegerToString(dealOffset) +
-      ",\"deal_page_rows\":0,\"deal_total\":" + IntegerToString(dealTotal) +
-      ",\"has_more_deals\":" + (hasMoreDeals ? "true" : "false") +
-      ",\"order_offset\":" + IntegerToString(orderOffset) +
-      ",\"order_page_rows\":" + IntegerToString(orderRows) +
-      ",\"order_total\":" + IntegerToString(historyTotal) +
-      ",\"has_more_orders\":" + (hasMoreOrders ? "true" : "false") + "}" +
-      ",\"deals\":[],\"orders\":" + ordersJson + "}";
-   // Sync protocol: the history page rides the outbox (ordered, acked, retried).
-   string historyEventRecord =
-      "{\"event_type\":\"history.batch\",\"payload\":{\"history\":" + historyPayload + "}}";
-   bool historyQueued = finaticOutboxEnqueue(historyEventRecord);
-   string commandIdentifier = finaticExtractJsonStringField(commandObject, "command_id");
-   if(StringLen(commandIdentifier) > 0)
-     {
-      string resultPayload =
-         "{\"command_id\":\"" + commandIdentifier +
-         "\",\"accepted\":" + (historyQueued ? "true" : "false") +
-         ",\"executed\":" + (historyQueued ? "true" : "false") +
-         ",\"status\":\"" + (historyQueued ? "ok" : "error") +
-         "\",\"retcode\":0,\"ea_result\":{\"order_rows\":" + IntegerToString(orderRows) + "}}";
-      finaticRecordCommandResult(commandIdentifier, resultPayload);
-     }
+   string commandId = finaticExtractJsonStringField(commandObject, "command_id");
+   if(commandId == "") commandId = finaticExtractJsonStringField(commandObject, "id");
+   finaticMt4HandleHistoryCommand(commandObject, commandId);
   }
 
 string finaticExtractBalancedJsonObject(string text, int startPosition)

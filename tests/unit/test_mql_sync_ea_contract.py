@@ -105,6 +105,14 @@ def test_every_called_helper_is_defined(
         ea.read_text() + "\n" + core.read_text()
     )
     defined = set(_functions(ea)) | set(_functions(core))
+    if platform == "mt4":
+        for header in ea.parent.glob("*.mqh"):
+            defined |= set(_functions(header))
+    else:
+        # Conditional MT4 hooks are not compiled by MT5.
+        source = re.sub(
+            r"#ifdef FINATIC_DURABLE_MT4.*?#endif", "", source, flags=re.S
+        )
     called = set(re.findall(r"\b(finatic\w+)\s*\(", source))
     assert called - defined == set()
 
@@ -122,6 +130,17 @@ def test_brackets_balance_outside_strings(
             )
 
 
+def _without_utc_time_edits(body: str) -> str:
+    """Undo the documented UTC edits (time_open, finaticUtcIso) so the rest of a builder
+    can still be compared byte for byte with the legacy EA."""
+    body = re.sub(r"\n[^\n]*time_open[^\n]*finaticUtcIso[^\n]*", "", body)
+    return re.sub(
+        r"finaticUtcIso\(([^()]*(?:\(\))?)\)",
+        r"TimeToString(\1, TIME_DATE|TIME_SECONDS)",
+        body,
+    )
+
+
 @pytest.mark.parametrize(("platform", "ea", "core", "legacy"), EAS)
 def test_executors_and_json_helpers_are_unchanged_from_legacy(
     platform: str, ea: Path, core: Path, legacy: Path
@@ -129,6 +148,18 @@ def test_executors_and_json_helpers_are_unchanged_from_legacy(
     new, old = _functions(ea), _functions(legacy)
     for name in VERBATIM_COMMON:
         assert name in new, name
+        if name == "finaticBuildSnapshotInnerPayload" and platform == "mt4":
+            # Whole-snapshot withholding is behavior-tested by the source harness.
+            assert "finaticMt4PolicyScopeValid" in new[name]
+            assert 'return("")' in new[name]
+            continue
+        if name == "finaticBuildSnapshotInnerPayload":
+            # The MT4 sync EA sends snapshot times as UTC; the shipped legacy MT4 EA
+            # still sends trade-server wall clock.
+            assert _without_utc_time_edits(
+                new[name]
+            ) == _without_utc_time_edits(old[name]), name
+            continue
         assert new[name] == old[name], name
 
 
@@ -138,8 +169,13 @@ def test_sync_history_only_changes_transport(
 ) -> None:
     body = _functions(ea)["finaticExecuteSyncHistoryCommand"]
     assert "finaticPostMinimalRoute" not in body
-    assert "finaticOutboxEnqueue" in body
-    assert "finaticRecordCommandResult" in body
+    if platform == "mt4":
+        assert "finaticMt4HandleHistoryCommand" in body
+        assert "finaticRecordCommandResult" not in body
+        assert "finaticOutboxEnqueue" not in body
+    else:
+        assert "finaticOutboxEnqueue" in body
+        assert "finaticRecordCommandResult" in body
 
 
 @pytest.mark.parametrize(("platform", "ea", "core", "legacy"), EAS)
@@ -189,6 +225,7 @@ def test_mt4_sources_avoid_mql5_only_api() -> None:
         "HistoryDealGet",
         "GetTickCount64",
         "OnTradeTransaction",
+        "TimeTradeServer",
         "uchar",
     ):
         assert forbidden not in source, forbidden
@@ -234,3 +271,40 @@ def test_mt5_fill_side_status_and_times_follow_the_trade_server(
     assert '\\"time_open\\":\\"" + finaticUtcIso(openTime)' in source
     assert "TimeToString(" not in source
     assert "TimeTradeServer() - (long)TimeGMT()" in source
+
+
+def test_mt4_fill_requires_verified_selected_execution_evidence() -> None:
+    functions = _functions(MT4_EA)
+    fill = functions["finaticMt4FillEvent"]
+    assert "fillServerTime <= 0" in fill
+    assert "TimeCurrent" not in fill
+    assert "finaticUtcIso(fillServerTime)" in fill
+    assert 'return("")' in fill
+    assert '(side == "sell") ? "1" : "0"' in fill
+    assert "finaticObligationsTick" in functions["finaticMt4DiffOrderPool"]
+    source = MT4_EA.read_text()
+    for forbidden in (
+        "finaticRoundedServerUtcOffset",
+        "finaticObserveTradeServerClock",
+        "finaticServerUtcOffsetSeconds",
+    ):
+        assert forbidden not in source
+    assert "finaticMt4UtcMilliseconds" in functions["finaticUtcIso"]
+    history = functions["finaticExecuteSyncHistoryCommand"]
+    assert "finaticMt4HandleHistoryCommand" in history
+    assert "finaticRecordCommandResult" not in history
+
+
+def test_new_headers_avoid_duplicate_mql4_local_declarations() -> None:
+    # Native MQL4 non-strict locals are function-scoped, unlike C++ fixture locals.
+    for header in MT4_EA.parent.glob("*.mqh"):
+        for name, body in _functions(header).items():
+            declarations = re.findall(
+                r"(?:^|[;{}]\s*|for\s*\()\s*(?:bool|int|long|double|string|datetime)\s+(\w+)\s*(?:=|;|\[)",
+                body,
+                re.M,
+            )
+            assert len(declarations) == len(set(declarations)), (
+                header.name,
+                name,
+            )

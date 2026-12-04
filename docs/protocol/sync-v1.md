@@ -25,7 +25,14 @@ MQL4 does not have. v1 replaces that with enqueue-only handlers and one serializ
   reconcile snapshot, at most every 30 s.
 - Event shapes reuse the legacy types (`order.upsert`, `order.fill`, `position.upsert`, `history.batch`), so
   server normalizers need no change. MT4 close fills use `deal_id = "<ticket>-close"` and the opposite side.
-  Confirm the server mapping for these during Phase 1 acceptance.
+  Every MT4 `order.fill` carries `time` (open time for an opening fill, `OrderCloseTime()` for a close,
+  the last quote time if the terminal has neither), `deal_type` (0 buy, 1 sell, as on MT5) and
+  `position_id` (the ticket).
+- All times go out as UTC ISO-8601 (`2026-12-03T16:52:42Z`). MQL datetimes are trade-server wall clock. MT5
+  converts with `TimeTradeServer() - TimeGMT()`; MQL4 has no `TimeTradeServer()`, so the MT4 sync EA takes
+  `TimeCurrent() - TimeGMT()` (the last quote's server time) when a new quote arrives, rounds it to 15 minutes and
+  keeps it while the market is quiet. If it starts with the market closed it accepts the stale quote only when it
+  lands within 2 minutes of a quarter-hour offset; otherwise it uses the rounded value until the first quote.
 
 ### Files (terminal `MQL{4,5}\Files`, prefix `finatic_<first 8 of connector id>`)
 
@@ -203,6 +210,19 @@ v1.0.3 (unreleased) also fixes, in both the legacy and the sync MT5 EA:
   sent as fills; history sync reports them as transactions.
 - Snapshot positions now carry `time_open`.
 
+The MT4 sync EA got the same time fixes after the 2026-12-03 staging demo run, where its `order.fill` events had
+no `time` (Core parked them with `FDX_ORDER_EXECUTION_EVIDENCE_MISSING`, so the close fill was never stored) and
+the times that did arrive were two hours ahead. The legacy MT4 EA sends no live trade events; its snapshot and
+history times are still trade-server wall clock.
+
+MT4 sync EA history (scan identity v1): the EA never emits a `history.batch` page yet. For a `sync_history`
+command carrying the server-issued `scan_id`, `scan_generation`, `page_seq` and `page_attempt`, it records one
+durable result echoing exactly those fields: `status: "deferred"` with `reason_code` `utc_policy_unresolved` or
+`utc_policy_scope_mismatch` while no verified UTC policy covers this server/account/connector, `expired` past
+`expires_at_ms`, or `rejected` without one. The server keeps its cursor, renews the page after backoff and marks
+the scan stalled after its attempt limit. Commands without a complete echo, and scan commands under a verified
+policy (page emission from a per-scan frozen inventory is not implemented), stay durably held with no result.
+
 
 ## Compile status and Phase 0 notes (MetaEditor 4 build 1492 / MetaEditor 5 build 6361, Windows Server 2022)
 
@@ -220,3 +240,60 @@ v1.0.3 (unreleased) also fixes, in both the legacy and the sync MT5 EA:
 
 Trade-dependent behaviour (fills, modify/close events, run-once across a restart with a real order, outbox replay
 under a network drop) was not exercised while the FX market was closed; see the Phase 0 findings.
+
+## Checked append prerequisite (review repair)
+
+Shared MT4/MT5 sync journal appends validate FileSeek and require FileWriteString
+to return exactly 2 * StringLen(line + CRLF) bytes (FILE_UNICODE). Raw CR/LF in a
+record is rejected; existing percent escaping and wire shapes are unchanged.
+Outbox next sequence, arrays, count, and byte accounting advance only after a
+successful append. Native FileFlush is still called, but its void result cannot
+prove durable media persistence.
+
+Before append and before startup loaders, existing nonempty journal tails must
+have even byte length and end in the eight UTF-16 bytes for |# plus CRLF. A failed
+tail check or short/zero write sets a process-lifetime fail-stop: no subsequent
+sync tick, append, or rewrite. Partial tails are not automatically discarded on
+startup or concatenated with a retry. Recovery requires stopping the EA, preserving
+all journals, owner reconciliation, restoring a consistent journal without
+resetting epoch/sequence, and restarting; see the stale-connector runbook.
+Empty/missing files retain existing fresh-state behavior. The earlier truncated-line
+loader behavior now applies only after this startup tail gate.
+
+All append failures (including open and seek), load read failures, and rewrite
+failures now latch the stop. Temporary rewrites validate each record and exact
+UTF-16 byte count before FileMove; acknowledgments/compaction publish their
+in-memory changes only after replacement succeeds. P append success is required
+before dispatch; a failed S leaves P unchanged, while a failed result append
+leaves the persisted S available for re-reporting. The current response exits on
+storage failure before another command is handled. Both EA OnInit entrypoints
+honor initialization failure before enabling timers. No broker operation is
+rolled back if storage fails after it executes.
+
+This bounded change does not validate every loaded record's contents, provide
+concurrent writer locking, or prove FileFlush/FileMove power-loss guarantees.
+It does not solve durable
+MT4 fill obligations, atomic obligation completion, or the reviewed broker-clock
+and historical UTC defects described above. Those remain release blockers.
+
+### Shared persistence caller audit
+
+| Caller | Failure boundary |
+|---|---|
+| OutboxEnqueue | append success before next sequence/array/count publication |
+| ResultAdd / SeenMark | append success before result/state/counter publication |
+| RecordCommandResult | S must persist before attempting result append; durable S survives result failure |
+| HandleCommand | successful P and compaction before dispatch; immediate exit after latched executor/result failure |
+| OutboxRewrite / OutboxLoad | failed initial-header rewrite stops initialization |
+| OutboxAck / ResultsDrop | replacement succeeds before acknowledgment/removal in memory |
+| SeenRewrite / SeenLoad | replacement succeeds before trimming memory; startup checks the latch after load |
+| ProcessSyncResponse | failed acknowledgment or command persistence stops this response before more commands |
+| OnInit (both EAs) / SyncTick | no timer registration on failed init; no subsequent sync while latched |
+
+The void executor result wrapper and terminal branches of HandleCommand return
+to the response loop with the storage latch set on failure; they cannot bypass
+the next-command gate. Empty journals may be zero bytes or only a UTF-16 BOM.
+
+The [verified UTC primitive checkpoint](../mt4-utc-policy.md) has synthetic arithmetic tests
+but is not wired into the EA yet. No broker offset coverage is asserted; do not
+change secrets, replay events, or relax signature checks to supply missing time evidence.
