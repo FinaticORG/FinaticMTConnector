@@ -273,6 +273,32 @@ def test_unanswerable_scan_command_keeps_durable_hold(
     assert run(serialization_binary, mode) == ["1 1 1 1 1 1 0 0 0 1", ""]
 
 
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "scan-redeliver-expired",
+        "scan-redeliver-verified",
+        "scan-redeliver-both",
+    ],
+)
+def test_scan_redelivery_after_state_change_reports_stored_answer(
+    serialization_binary: Path, mode: str
+) -> None:
+    # Answered as deferred, then the clock passes expires_at_ms and/or the
+    # policy becomes verified before redelivery. The seen-store fence must
+    # re-report the byte-identical stored deferral: no new seen row, no hold
+    # obligation, no history-deferred journal line, no event.
+    counters, first, redelivery = run(serialization_binary, mode)
+    assert counters == "1 1 1 1 0 0 2 0 0 1"
+    seen_rows, second = redelivery.split(" ", 1)
+    assert seen_rows == "1"
+    assert second == first
+    result = json.loads(first)
+    assert result["status"] == "deferred"
+    assert result["reason_code"] == "utc_policy_unresolved"
+    assert {key: result[key] for key in SCAN_ECHO} == SCAN_ECHO
+
+
 def test_scan_answer_journal_failure_latches(
     serialization_binary: Path,
 ) -> None:

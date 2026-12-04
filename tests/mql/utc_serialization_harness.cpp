@@ -112,10 +112,15 @@ int main(int argc,char **argv){
   results.erase("c1");
   g_historyInitialized=false;g_historyObligationCount=0;g_historyObligationIds.clear();g_historyObligationCommands.clear();
   bool reinit=finaticMt4HistoryInit();
+  // State changes between answer and redelivery: only the seen-store fence can
+  // keep the answer byte-identical (a fresh decision would differ or hold).
+  if(mode=="scan-redeliver-expired"||mode=="scan-redeliver-both")currentMs=10000;
+  if(mode=="scan-redeliver-verified"||mode=="scan-redeliver-both")finaticMt4SyntheticPolicyInit(server,account,FinaticConnectorId,"synthetic-v1",string(64,'a'),"synthetic-fixture","2026-12-03",scanPeriods);
   bool again=finaticMt4HandleHistoryCommand(cmd,"c1");
   finaticMt4HistoryTick();
   string second=results.count("c1")?results["c1"]:"";
   std::cout<<initialized<<" "<<handled<<" "<<reinit<<" "<<again<<" "<<disk.size()<<" "<<g_historyObligationCount<<" "<<resultCount<<" "<<eventCount<<" "<<g_journalAppendBlocked<<" "<<(first==second)<<"\n"<<first<<"\n";
+  if(mode.rfind("scan-redeliver",0)==0)std::cout<<g_seenId.size()<<" "<<second<<"\n";
   return 0;
  }
  if(mode.rfind("history",0)==0){
