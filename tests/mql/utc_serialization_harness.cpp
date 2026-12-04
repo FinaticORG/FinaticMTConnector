@@ -87,9 +87,37 @@ bool finaticJournalTailComplete(string){return tailComplete;}
 int finaticReadLines(string name,std::vector<string>& lines){lines=name=="scoped.history-deferred"?disk:frozenDisk[name];return lines.size();}
 bool finaticAppendLine(string,string line){if(appendFail)return false;disk.push_back(line);return true;}
 string finaticExtractJsonStringField(string s,string key){string token="\""+key+"\":\"";auto p=s.find(token);if(p==s.npos)return "";p+=token.size();return s.substr(p,s.find('"',p)-p);}
+string finaticExtractJsonObjectField(string s,string key){string token="\""+key+"\":{";auto p=s.find(token);if(p==s.npos)return "";p+=token.size()-1;int depth=0;for(size_t i=p;i<s.size();i++){if(s[i]=='{')depth++;else if(s[i]=='}'&&--depth==0)return s.substr(p,i-p+1);}return "";}
+std::vector<string> g_seenId,g_seenState,g_seenResult;std::map<string,string> results;bool recordFail=false;
+int finaticSeenFind(string id){for(int i=0;i<(int)g_seenId.size();i++)if(g_seenId[i]==id)return i;return -1;}
+bool finaticResultAdd(string id,string json){if(results.count(id))return true;results[id]=json;resultCount++;return true;}
+bool finaticRecordCommandResult(string id,string json){if(recordFail)return false;g_seenId.push_back(id);g_seenState.push_back("S");g_seenResult.push_back(json);return finaticResultAdd(id,json);}
 // PRODUCTION_SOURCE
 int main(int argc,char **argv){
  string mode=argv[1]; long ms=99;
+ if(mode.rfind("scan",0)==0){
+  // Server-issued scan identity v1 echo fields; a redelivery follows a lost ACK and restart.
+  string payload="{\"history_phase\":\"deals\",\"deal_offset\":80,\"scan_id\":\"0b6c2f3e-1d2a-4c5b-9e8f-7a6b5c4d3e2f\",\"scan_generation\":2,\"page_seq\":1,\"page_attempt\":3}";
+  if(mode=="scan-partial")payload="{\"deal_offset\":80,\"scan_id\":\"s1\",\"scan_generation\":2,\"page_seq\":1}";
+  if(mode=="scan-token")payload="{\"scan_id\":\"bad id\",\"scan_generation\":2,\"page_seq\":1,\"page_attempt\":1}";
+  string expiry=mode=="scan-expired"?"\"expires_at_ms\":1000,":mode=="scan-missing-expiry"?"":"\"expires_at_ms\":9000,";
+  string cmd="{\"command_id\":\"c1\",\"kind\":\"sync_history\","+expiry+"\"payload\":"+payload+"}";
+  std::vector<FinaticUtcPeriod> scanPeriods={{1699800000,1700200000,7200}};
+  if(mode=="scan-verified")finaticMt4SyntheticPolicyInit(server,account,FinaticConnectorId,"synthetic-v1",string(64,'a'),"synthetic-fixture","2026-12-03",scanPeriods);
+  if(mode=="scan-scope")finaticMt4SyntheticPolicyInit(server+"-other",account,FinaticConnectorId,"synthetic-v1",string(64,'a'),"synthetic-fixture","2026-12-03",scanPeriods);
+  if(mode=="scan-record-fail")recordFail=true;
+  bool initialized=finaticMt4HistoryInit();
+  bool handled=finaticMt4HandleHistoryCommand(cmd,"c1");
+  string first=results.count("c1")?results["c1"]:"";
+  results.erase("c1");
+  g_historyInitialized=false;g_historyObligationCount=0;g_historyObligationIds.clear();g_historyObligationCommands.clear();
+  bool reinit=finaticMt4HistoryInit();
+  bool again=finaticMt4HandleHistoryCommand(cmd,"c1");
+  finaticMt4HistoryTick();
+  string second=results.count("c1")?results["c1"]:"";
+  std::cout<<initialized<<" "<<handled<<" "<<reinit<<" "<<again<<" "<<disk.size()<<" "<<g_historyObligationCount<<" "<<resultCount<<" "<<eventCount<<" "<<g_journalAppendBlocked<<" "<<(first==second)<<"\n"<<first<<"\n";
+  return 0;
+ }
  if(mode.rfind("history",0)==0){
   string cmd="{\"command_id\":\"h1\",\"kind\":\"sync_history\",\"expires_at_ms\":1,\"payload\":{\"order_offset\":0}}";
   if(mode=="history-cadence" || mode.rfind("history-freeze",0)==0)cmd="{\"command_id\":\"h1\",\"kind\":\"sync_history\",\"expires_at_ms\":9000}";

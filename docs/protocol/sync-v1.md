@@ -158,6 +158,14 @@ no `time` (Core parked them with `FDX_ORDER_EXECUTION_EVIDENCE_MISSING`, so the 
 the times that did arrive were two hours ahead. The legacy MT4 EA sends no live trade events; its snapshot and
 history times are still trade-server wall clock.
 
+MT4 sync EA history (scan identity v1): the EA never emits a `history.batch` page yet. For a `sync_history`
+command carrying the server-issued `scan_id`, `scan_generation`, `page_seq` and `page_attempt`, it records one
+durable result echoing exactly those fields: `status: "deferred"` with `reason_code` `utc_policy_unresolved` or
+`utc_policy_scope_mismatch` while no verified UTC policy covers this server/account/connector, `expired` past
+`expires_at_ms`, or `rejected` without one. The server keeps its cursor, renews the page after backoff and marks
+the scan stalled after its attempt limit. Commands without a complete echo, and scan commands under a verified
+policy (page emission from a per-scan frozen inventory is not implemented), stay durably held with no result.
+
 
 ## Compile status and Phase 0 notes (MetaEditor 4 build 1492 / MetaEditor 5 build 6361, Windows Server 2022)
 

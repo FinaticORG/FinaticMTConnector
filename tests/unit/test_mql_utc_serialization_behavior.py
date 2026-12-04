@@ -224,3 +224,59 @@ def test_fill_serializer_never_invents_missing_evidence(
     serialization_binary: Path, mode: str
 ) -> None:
     assert run(serialization_binary, mode) == [""]
+
+
+SCAN_ECHO = {
+    "scan_id": "0b6c2f3e-1d2a-4c5b-9e8f-7a6b5c4d3e2f",
+    "scan_generation": 2,
+    "page_seq": 1,
+    "page_attempt": 3,
+}
+
+
+@pytest.mark.parametrize(
+    ("mode", "status", "reason_code"),
+    [
+        ("scan-unresolved", "deferred", "utc_policy_unresolved"),
+        ("scan-scope", "deferred", "utc_policy_scope_mismatch"),
+        ("scan-expired", "expired", None),
+        ("scan-missing-expiry", "rejected", None),
+    ],
+)
+def test_scan_aware_history_answers_with_exact_echo_and_no_page(
+    serialization_binary: Path, mode: str, status: str, reason_code: str | None
+) -> None:
+    # Answered once, never held, no event; redelivery after a lost ACK and a
+    # restart re-reports the byte-identical stored answer (no second decision).
+    counters, raw = run(serialization_binary, mode)
+    assert counters == "1 1 1 1 0 0 2 0 0 1"
+    result = json.loads(raw)
+    assert {key: result[key] for key in SCAN_ECHO} == SCAN_ECHO
+    assert result["command_id"] == "c1"
+    assert result["op"] == "sync_history"
+    assert result["status"] == status
+    assert result["executed"] is False
+    assert result["accepted"] is False
+    assert result.get("reason_code") == reason_code
+    # Offsets/totals are not identity and are never echoed back as progress.
+    assert not {"deal_offset", "pagination", "events"} & result.keys()
+
+
+@pytest.mark.parametrize(
+    "mode", ["scan-partial", "scan-token", "scan-verified"]
+)
+def test_unanswerable_scan_command_keeps_durable_hold(
+    serialization_binary: Path, mode: str
+) -> None:
+    # Partial/malformed echo cannot renew a scan; a verified policy has no page
+    # emitter yet. Both keep the durable original obligation, with no result.
+    assert run(serialization_binary, mode) == ["1 1 1 1 1 1 0 0 0 1", ""]
+
+
+def test_scan_answer_journal_failure_latches(
+    serialization_binary: Path,
+) -> None:
+    assert run(serialization_binary, "scan-record-fail") == [
+        "1 1 0 1 0 0 0 0 1 1",
+        "",
+    ]

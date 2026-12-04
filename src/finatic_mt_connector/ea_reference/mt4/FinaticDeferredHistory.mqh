@@ -1,12 +1,19 @@
-// History remains withheld until the backend defines an immutable scan/session
-// identity shared by continuation commands and distinguishes raw scanned slots
-// from emitted filtered rows. Offsets alone cannot bind a later command to a
-// frozen inventory (concurrent/new scans can have identical offsets). Do not
-// invent a wire contract, return an error result, or advance any cursor here.
-// Backend evidence: mt_history_pagination.py 719ae2f, mt_connector_commands.py
-// 90c3346: continuation UUIDs are new, with offsets/totals but no scan identity.
-// sync_delivery.py aa29ddd: delivered expired commands stop being re-delivered.
-// Required dependency FIN-15193: stable scan ID plus explicit expiry-renewal binding.
+// MT4 history is withheld; no history.batch page is ever emitted from here.
+// History scan identity v1 (Core mt_history_pagination SCAN_ECHO_FIELDS, Background
+// mt_history_scan): the server stamps scan_id, scan_generation, page_seq and
+// page_attempt on each sync_history payload and renews a page attempt after a
+// "deferred" (closed reason enum) or "expired" result that echoes them, without
+// advancing its cursor. The EA only echoes server-issued fields, never invents them.
+// - Scan-aware command, UTC policy missing or out of scope: durable closed-enum
+//   deferral result with the exact echo (server backs off, then marks the scan
+//   stalled / history_incomplete). No events, no offsets, no cursor movement.
+// - Scan-aware command past its TTL: "expired" with the echo (server renews).
+// - Legacy command (no scan fields) or malformed/partial echo: durable original
+//   obligation as before; a result without a valid echo cannot renew the scan.
+// - Scan-aware command under a VERIFIED policy: still the durable hold. Emitting
+//   pages from a per-scan frozen inventory (raw slots vs filtered rows) is not
+//   implemented; unreachable while the real policy allowlist is empty, and it
+//   must land before any provider policy is allowlisted.
 #ifndef FINATIC_DEFERRED_HISTORY_MQH
 #define FINATIC_DEFERRED_HISTORY_MQH
 #define FINATIC_HISTORY_OBLIGATION_LIMIT 5000
@@ -99,6 +106,92 @@ bool finaticMt4HistoryInit()
    return(true);
   }
 
+// Server-issued opaque token (uuid4 today); anything else is not echoed.
+bool finaticMt4HistoryScanToken(string value)
+  {
+   int length = StringLen(value);
+   if(length < 1 || length > 64)
+      return(false);
+   for(int position = 0; position < length; position++)
+     {
+      int character = StringGetCharacter(value, position);
+      if(!((character >= '0' && character <= '9') || (character >= 'a' && character <= 'z') ||
+           (character >= 'A' && character <= 'Z') || character == '-' || character == '_'))
+         return(false);
+     }
+   return(true);
+  }
+
+// 1: complete echo in echo; 0: no scan fields (legacy); -1: partial or malformed.
+int finaticMt4HistoryScanEcho(string commandObject, string &echo)
+  {
+   echo = "";
+   string payload = finaticExtractJsonObjectField(commandObject, "payload");
+   if(payload == "")
+      payload = finaticExtractJsonObjectField(commandObject, "args");
+   if(payload == "")
+      return(0);
+   if(StringFind(payload, "\"scan_id\"", 0) < 0 && StringFind(payload, "\"scan_generation\"", 0) < 0 &&
+      StringFind(payload, "\"page_seq\"", 0) < 0 && StringFind(payload, "\"page_attempt\"", 0) < 0)
+      return(0);
+   string scanId = finaticExtractJsonStringField(payload, "scan_id");
+   long generation = 0;
+   long pageSeq = 0;
+   long pageAttempt = 0;
+   if(!finaticMt4HistoryScanToken(scanId) ||
+      !finaticExtractJsonNonnegativeIntegerField(payload, "scan_generation", FINATIC_MAX_JSON_INT, generation) ||
+      !finaticExtractJsonNonnegativeIntegerField(payload, "page_seq", FINATIC_MAX_JSON_INT, pageSeq) ||
+      !finaticExtractJsonNonnegativeIntegerField(payload, "page_attempt", FINATIC_MAX_JSON_INT, pageAttempt))
+      return(-1);
+   echo = "\"scan_id\":\"" + scanId + "\",\"scan_generation\":" + IntegerToString(generation) +
+          ",\"page_seq\":" + IntegerToString(pageSeq) + ",\"page_attempt\":" + IntegerToString(pageAttempt);
+   return(1);
+  }
+
+string finaticMt4HistoryScanResult(string commandId, string status, string reasonCode, string echo)
+  {
+   string result = "{\"command_id\":\"" + finaticJsonEscape(commandId) +
+                   "\",\"op\":\"sync_history\",\"accepted\":false,\"executed\":false,\"status\":\"" + status + "\"";
+   if(reasonCode != "")
+      result += ",\"reason_code\":\"" + reasonCode + "\"";
+   return(result + "," + echo + ",\"retcode\":0}");
+  }
+
+// True when a scan-aware command was fully answered here (or already was). False
+// leaves the caller's durable hold in charge. Never executes or emits a page.
+bool finaticMt4HistoryAnswerScan(string commandObject, string commandId)
+  {
+   string echo = "";
+   if(finaticMt4HistoryScanEcho(commandObject, echo) != 1)
+      return(false);
+   int seenIndex = finaticSeenFind(commandId);
+   if(seenIndex >= 0)
+     {
+      // Redelivery after restart or a lost ACK: re-report the stored answer only.
+      if(g_seenState[seenIndex] == "S" || g_seenState[seenIndex] == "I")
+         finaticResultAdd(commandId, g_seenResult[seenIndex]);
+      return(true);
+     }
+   long expiresAtMs = 0;
+   string status = "deferred";
+   string reason = "";
+   if(!finaticExtractJsonNonnegativeIntegerField(commandObject, "expires_at_ms", FINATIC_MAX_JSON_INT, expiresAtMs) ||
+      expiresAtMs <= 0)
+      status = "rejected";
+   else if(finaticServerNowMs() >= expiresAtMs)
+      status = "expired";
+   else if(!g_policyReady)
+      reason = "utc_policy_unresolved";
+   else if(!finaticMt4PolicyScopeValid())
+      reason = "utc_policy_scope_mismatch";
+   else
+      return(false); // verified policy: page emission not implemented, keep the hold
+   // Seen S fences this command id forever; renewal arrives as a new command id.
+   if(!finaticRecordCommandResult(commandId, finaticMt4HistoryScanResult(commandId, status, reason, echo)))
+      g_journalAppendBlocked = true;
+   return(true);
+  }
+
 // True means this is a history command, NOT that it completed. The shared core
 // must invoke this before generic P/expiry handling, including after restart.
 bool finaticMt4HandleHistoryCommand(string commandObject, string commandId)
@@ -126,6 +219,8 @@ bool finaticMt4HandleHistoryCommand(string commandObject, string commandId)
            }
          return(true);
         }
+   if(finaticMt4HistoryAnswerScan(commandObject, commandId))
+      return(true);
    // Reserve memory before appending; publish the in-memory obligation only
    // after durable success. On any failure stop sync delivery; do not ACK.
    if(g_historyObligationCount >= FINATIC_HISTORY_OBLIGATION_LIMIT ||
@@ -298,11 +393,11 @@ void finaticMt4HistoryTick()
    else g_historyRetryMs = 60000;
    if(!g_historyHoldLogged)
      {
-      Print("{\"event\":\"history_deferred\",\"reason\":\"frozen_scan_continuation_contract_missing\"}");
+      Print("{\"event\":\"history_deferred\",\"reason\":\"history_page_emission_not_implemented\"}");
       g_historyHoldLogged = true;
      }
    // No terminal result and no event: the durable original obligation survives
-   // restart/TTL. Releasing it requires a reviewed continuation-contract change,
+   // restart/TTL. Releasing it requires reviewed per-scan page emission,
    // verified policy, UTC minima and durable prepared enqueue.
   }
 #endif
