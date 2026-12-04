@@ -1,5 +1,9 @@
 # Sync preview review-repair checkpoint (2026-12-03)
 
+> Historical checkpoint. For the later scan-page implementation, synthetic package
+> digest checks and current compile/test proof, see [MT4 history pages](mt4-history-pages.md).
+> Production policy activation and actual-terminal acceptance are still separate gates.
+
 This is a partial implementation checkpoint, not overall acceptance or a release.
 The existing MT4 timestamp/fill findings remain unresolved until the UTC primitive
 is integrated with durable fill obligations and verified policy provisioning.

@@ -44,8 +44,79 @@ bool finaticMt4PolicyInit()
    return(false);
   }
 
+// Package content binding (format v1). The declared package digest is the
+// lowercase hex SHA-256 of these exact ASCII bytes; one LF ends every line:
+//   finatic-mt4-utc-policy/v1
+//   server=<s> account=<n> connector=<c> version=<v> provenance=<p> evidence_date=<d>
+//   (one key per line, in that order), then one line per period, ascending:
+//   period=<start_utc_s>,<end_utc_s>,<offset_s>
+// Text fields: printable ASCII (0x20-0x7E), non-empty. Anything else: no package.
+bool finaticMt4PolicyTextField(string value)
+  {
+   int length = StringLen(value);
+   if(length < 1 || length > 256)
+      return(false);
+   for(int position = 0; position < length; position++)
+     {
+      int character = StringGetCharacter(value, position);
+      if(character < 32 || character > 126)
+         return(false);
+     }
+   return(true);
+  }
+
+string finaticMt4PolicyCanonical(string server, long account, string connector,
+                                 string version, string provenance, string evidenceDate,
+                                 FinaticUtcPeriod &periods[])
+  {
+   int count = ArraySize(periods);
+   if(!finaticMt4PolicyTextField(server) || account <= 0 || !finaticMt4PolicyTextField(connector) ||
+      !finaticMt4PolicyTextField(version) || !finaticMt4PolicyTextField(provenance) ||
+      !finaticMt4PolicyTextField(evidenceDate) || count < 1)
+      return("");
+   string canonical = "finatic-mt4-utc-policy/v1\n";
+   canonical += "server=" + server + "\n";
+   canonical += "account=" + IntegerToString(account) + "\n";
+   canonical += "connector=" + connector + "\n";
+   canonical += "version=" + version + "\n";
+   canonical += "provenance=" + provenance + "\n";
+   canonical += "evidence_date=" + evidenceDate + "\n";
+   for(int index = 0; index < count; index++)
+      canonical += "period=" + IntegerToString(periods[index].startUtc) + "," +
+                   IntegerToString(periods[index].endUtc) + "," +
+                   IntegerToString(periods[index].offsetSeconds) + "\n";
+   return(canonical);
+  }
+
+// Lowercase hex SHA-256 of the canonical ASCII bytes; "" when not computable.
+string finaticMt4PolicyContentDigest(string canonical)
+  {
+   int length = StringLen(canonical);
+   if(length < 1 || length > 1000000)
+      return("");
+   char bytes[];
+   if(ArrayResize(bytes, length) != length)
+      return("");
+   for(int index = 0; index < length; index++)
+     {
+      int character = StringGetCharacter(canonical, index);
+      if(character != 10 && (character < 32 || character > 126))
+         return("");
+      bytes[index] = (char)character;
+     }
+   char empty[];
+   char hash[];
+   if(CryptEncode(CRYPT_HASH_SHA256, bytes, empty, hash) != 32 || ArraySize(hash) != 32)
+      return("");
+   string digest = "";
+   for(int hashIndex = 0; hashIndex < 32; hashIndex++)
+      digest += StringFormat("%02x", (int)hash[hashIndex] & 255);
+   return(digest);
+  }
+
 // Synthetic-only seam, absent from production compilation. Deliberately no
-// generic production installer: a future real package must receive source review.
+// generic production installer: a future real package must receive source review
+// and must pass the same canonical-content digest check before it is trusted.
 #ifdef FINATIC_UTC_SYNTHETIC_TEST
 bool finaticMt4SyntheticPolicyInit(string server, long account, string connector,
                                  string version, string digest, string provenance,
@@ -68,6 +139,11 @@ bool finaticMt4SyntheticPolicyInit(string server, long account, string connector
          (i > 0 && periods[i].startUtc < periods[i-1].endUtc))
          return(false);
      }
+   // The declared digest must bind the exact canonical package content.
+   string canonical = finaticMt4PolicyCanonical(server, account, connector, version,
+                                                provenance, evidenceDate, periods);
+   if(canonical == "" || digest != finaticMt4PolicyContentDigest(canonical))
+      return(false);
    if(ArrayResize(g_policyPeriods, count) != count)
       return(false);
    for(int j = 0; j < count; j++)

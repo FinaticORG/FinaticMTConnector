@@ -1,5 +1,9 @@
 # MT4 verified UTC conversion: implementation checkpoint
 
+> Historical checkpoint. For the later scan-page implementation, synthetic package
+> digest checks and current compile/test proof, see [MT4 history pages](mt4-history-pages.md).
+> Production policy activation and actual-terminal acceptance are still separate gates.
+
 The CTO decision of 2026-12-03 permits mechanical conversion of broker wall-clock
 values using a verified, versioned, immutable, scoped offset table. It does not
 permit the EA to infer broker timezone policy or financial semantics.

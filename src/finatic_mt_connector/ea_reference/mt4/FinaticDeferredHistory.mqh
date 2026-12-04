@@ -1,4 +1,4 @@
-// MT4 history is withheld; no history.batch page is ever emitted from here.
+// MT4 history: legacy commands are withheld; scan-aware commands are answered.
 // History scan identity v1 (Core mt_history_pagination SCAN_ECHO_FIELDS, Background
 // mt_history_scan): the server stamps scan_id, scan_generation, page_seq and
 // page_attempt on each sync_history payload and renews a page attempt after a
@@ -10,10 +10,17 @@
 // - Scan-aware command past its TTL: "expired" with the echo (server renews).
 // - Legacy command (no scan fields) or malformed/partial echo: durable original
 //   obligation as before; a result without a valid echo cannot renew the scan.
-// - Scan-aware command under a VERIFIED policy: still the durable hold. Emitting
-//   pages from a per-scan frozen inventory (raw slots vs filtered rows) is not
-//   implemented; unreachable while the real policy allowlist is empty, and it
-//   must land before any provider policy is allowlisted.
+// - Scan-aware command under a VERIFIED, in-scope policy: one history.batch page
+//   from the per-scan frozen inventory (finaticMt4HistoryScanFreeze), durably
+//   prepared before an "ok" result that carries the same echo. The page's
+//   pagination block carries the echo (Core parse_pagination_from_history_payload
+//   / classify_history_page); offsets and totals count frozen inventory SLOTS,
+//   so order_page_rows is the slot count consumed, not the emitted row count.
+//   Any unresolved required time withholds the whole page (utc_policy_unresolved);
+//   a policy other than the one the scan was frozen under is
+//   utc_policy_scope_mismatch; an inventory that cannot be frozen is
+//   journal_unavailable. Unreachable in production while the real policy
+//   allowlist is EMPTY.
 #ifndef FINATIC_DEFERRED_HISTORY_MQH
 #define FINATIC_DEFERRED_HISTORY_MQH
 #define FINATIC_HISTORY_OBLIGATION_LIMIT 5000
@@ -122,10 +129,12 @@ bool finaticMt4HistoryScanToken(string value)
    return(true);
   }
 
-// 1: complete echo in echo; 0: no scan fields (legacy); -1: partial or malformed.
-int finaticMt4HistoryScanEcho(string commandObject, string &echo)
+// Same result codes as finaticMt4HistoryScanEcho; also returns the scan identity.
+int finaticMt4HistoryScanIdentity(string commandObject, string &echo, string &scanId, long &generation)
   {
    echo = "";
+   scanId = "";
+   generation = 0;
    string payload = finaticExtractJsonObjectField(commandObject, "payload");
    if(payload == "")
       payload = finaticExtractJsonObjectField(commandObject, "args");
@@ -134,8 +143,7 @@ int finaticMt4HistoryScanEcho(string commandObject, string &echo)
    if(StringFind(payload, "\"scan_id\"", 0) < 0 && StringFind(payload, "\"scan_generation\"", 0) < 0 &&
       StringFind(payload, "\"page_seq\"", 0) < 0 && StringFind(payload, "\"page_attempt\"", 0) < 0)
       return(0);
-   string scanId = finaticExtractJsonStringField(payload, "scan_id");
-   long generation = 0;
+   scanId = finaticExtractJsonStringField(payload, "scan_id");
    long pageSeq = 0;
    long pageAttempt = 0;
    if(!finaticMt4HistoryScanToken(scanId) ||
@@ -148,21 +156,491 @@ int finaticMt4HistoryScanEcho(string commandObject, string &echo)
    return(1);
   }
 
+// 1: complete echo in echo; 0: no scan fields (legacy); -1: partial or malformed.
+int finaticMt4HistoryScanEcho(string commandObject, string &echo)
+  {
+   string scanId = "";
+   long generation = 0;
+   return(finaticMt4HistoryScanIdentity(commandObject, echo, scanId, generation));
+  }
+
 string finaticMt4HistoryScanResult(string commandId, string status, string reasonCode, string echo)
   {
    string result = "{\"command_id\":\"" + finaticJsonEscape(commandId) +
-                   "\",\"op\":\"sync_history\",\"accepted\":false,\"executed\":false,\"status\":\"" + status + "\"";
+                   "\",\"op\":\"sync_history\",\"accepted\":" + (status == "ok" ? "true" : "false") +
+                   ",\"executed\":" + (status == "ok" ? "true" : "false") + ",\"status\":\"" + status + "\"";
    if(reasonCode != "")
       result += ",\"reason_code\":\"" + reasonCode + "\"";
    return(result + "," + echo + ",\"retcode\":0}");
   }
 
-// True when a scan-aware command was fully answered here (or already was). False
-// leaves the caller's durable hold in charge. Never executes or emits a page.
+// Converted UTC minimum over a whole inventory (close time, else open time).
+// Every candidate must resolve (a slot with neither time withholds the whole
+// object); an empty inventory leaves the zero sentinel. Never a wall minimum.
+bool finaticMt4HistoryEarliestUtc(datetime &openWall[], datetime &closeWall[], long &earliestMs)
+  {
+   earliestMs = 0;
+   if(ArraySize(openWall) != ArraySize(closeWall))
+      return(false);
+   for(int i = 0; i < ArraySize(openWall); i++)
+     {
+      datetime candidate = closeWall[i] > 0 ? closeWall[i] : openWall[i];
+      long candidateMs = 0;
+      if(!finaticMt4UtcMilliseconds(candidate, false, candidateMs))
+         return(false);
+      if(earliestMs == 0 || candidateMs < earliestMs)
+         earliestMs = candidateMs;
+     }
+   return(true);
+  }
+
+//--- per-scan frozen inventory ------------------------------------------------
+// One immutable inventory per (scope, scan_id, scan_generation), frozen at the
+// first verified page of that scan and reused by every later page, retry and
+// restart. Rows are ordered by ticket (unique; a duplicate refuses the freeze),
+// so terminal history-tab order or period changes cannot move a row between
+// pages. Raw broker wall times are kept; conversion happens per page with the
+// policy whose version/digest the scan was frozen under.
+#define FINATIC_HISTORY_SCAN_KEEP 8
+string g_scanKey = "";
+string g_scanPolicyVersion = "";
+string g_scanPolicyDigest = "";
+long g_scanCutoffWall = 0;
+int g_scanTotal = 0;
+bool g_scanInitial = false;
+long g_scanFromWall = 0;
+long g_scanMaxRows = 0;
+long g_scanTicket[];
+datetime g_scanOpen[];
+datetime g_scanClose[];
+string g_scanRow[];
+
+string finaticMt4HistoryScanKey(string scanId, long generation)
+  {
+   return(finaticStateDigest("HS1|" + g_historyServer + "|" + IntegerToString(g_historyAccount) + "|" +
+                             g_historyConnector + "|" + scanId + "|" + IntegerToString(generation)));
+  }
+
+bool finaticMt4HistoryScanReserve(int count)
+  {
+   return(ArrayResize(g_scanTicket, count) == count && ArrayResize(g_scanOpen, count) == count &&
+          ArrayResize(g_scanClose, count) == count && ArrayResize(g_scanRow, count) == count);
+  }
+
+// Canonical decimal only (round-trips exactly).
+bool finaticMt4HistoryLong(string text, long &value)
+  {
+   value = StringToInteger(text);
+   return(StringLen(text) > 0 && IntegerToString(value) == text);
+  }
+
+// Bottom-up merge sort of slot indexes by ticket; false on duplicate tickets.
+bool finaticMt4HistorySortByTicket(long &tickets[], int &order[], int count)
+  {
+   int scratch[];
+   if(ArrayResize(order, count) != count || ArrayResize(scratch, count) != count)
+      return(false);
+   for(int i = 0; i < count; i++)
+      order[i] = i;
+   for(int width = 1; width < count; width *= 2)
+     {
+      for(int left = 0; left < count; left += 2 * width)
+        {
+         int middle = left + width < count ? left + width : count;
+         int right = left + 2 * width < count ? left + 2 * width : count;
+         int a = left;
+         int b = middle;
+         int out = left;
+         while(a < middle && b < right)
+           {
+            if(tickets[order[b]] < tickets[order[a]])
+              {
+               scratch[out] = order[b];
+               b++;
+              }
+            else
+              {
+               scratch[out] = order[a];
+               a++;
+              }
+            out++;
+           }
+         while(a < middle)
+           {
+            scratch[out] = order[a];
+            a++;
+            out++;
+           }
+         while(b < right)
+           {
+            scratch[out] = order[b];
+            b++;
+            out++;
+           }
+        }
+      for(int k = 0; k < count; k++)
+         order[k] = scratch[k];
+     }
+   for(int c = 1; c < count; c++)
+      if(tickets[order[c - 1]] >= tickets[order[c]])
+         return(false);
+   return(true);
+  }
+
+// Keep the most recent scan inventories; older files are removed best-effort.
+void finaticMt4HistoryScanRetain(string key)
+  {
+   string indexName = finaticFileName("history-scan-index");
+   string lines[];
+   int count = finaticReadLines(indexName, lines);
+   if(count < 0)
+      return;
+   string keep[];
+   if(ArrayResize(keep, count + 1) != count + 1)
+      return;
+   int kept = 0;
+   for(int i = 0; i < count; i++)
+     {
+      string body = "";
+      if(!finaticCheckedBody(lines[i], body) || StringLen(body) != 64 || body == key)
+         continue;
+      keep[kept] = body;
+      kept++;
+     }
+   keep[kept] = key;
+   kept++;
+   int drop = kept > FINATIC_HISTORY_SCAN_KEEP ? kept - FINATIC_HISTORY_SCAN_KEEP : 0;
+   string output[];
+   if(ArrayResize(output, kept - drop) != kept - drop)
+      return;
+   for(int j = drop; j < kept; j++)
+      output[j - drop] = finaticCheckedFrame(keep[j]);
+   if(!finaticRewriteLines(indexName, output, kept - drop))
+      return;
+   for(int k = 0; k < drop; k++)
+      FileDelete(finaticFileName("history-scan-" + keep[k]), FINATIC_STORAGE_FLAGS);
+  }
+
+// 1: inventory cached; 0: this scan has no inventory yet; -1: unreadable (latched).
+int finaticMt4HistoryScanLoad(string key)
+  {
+   if(key != "" && g_scanKey == key)
+      return(1);
+   g_scanKey = "";
+   string fileName = finaticFileName("history-scan-" + key);
+   if(!FileIsExist(fileName, FINATIC_STORAGE_FLAGS))
+      return(0);
+   string lines[];
+   string header[];
+   string body = "";
+   long cutoff = 0;
+   long total = 0;
+   long fromWall = 0;
+   long maxRows = 0;
+   int count = finaticReadLines(fileName, lines);
+   if(count < 1 || g_journalAppendBlocked || !finaticJournalTailComplete(fileName) ||
+      !finaticCheckedBody(lines[0], body) || finaticSplitFields(body, 9, header) != 9 ||
+      header[0] != "HS2" || header[1] != key || !finaticMt4HistoryLong(header[2], cutoff) ||
+      !finaticMt4HistoryLong(header[3], total) || cutoff <= 0 || total != count - 1 ||
+      (header[6] != "true" && header[6] != "false") ||
+      !finaticMt4HistoryLong(header[7], fromWall) || fromWall < 0 ||
+      !finaticMt4HistoryLong(header[8], maxRows) || maxRows < 1 || maxRows > 3000 ||
+      !finaticMt4HistoryScanReserve(count - 1))
+     {
+      g_journalAppendBlocked = true;
+      return(-1);
+     }
+   for(int i = 0; i < count - 1; i++)
+     {
+      string fields[];
+      long ticket = 0;
+      long openWall = 0;
+      long closeWall = 0;
+      if(!finaticCheckedBody(lines[i + 1], body) || finaticSplitFields(body, 5, fields) != 5 ||
+         fields[0] != "HR" || !finaticMt4HistoryLong(fields[1], ticket) ||
+         !finaticMt4HistoryLong(fields[2], openWall) || !finaticMt4HistoryLong(fields[3], closeWall) ||
+         ticket <= 0 || openWall < 0 || closeWall < 0 || (i > 0 && ticket <= g_scanTicket[i - 1]))
+        {
+         g_journalAppendBlocked = true;
+         return(-1);
+        }
+      g_scanTicket[i] = ticket;
+      g_scanOpen[i] = (datetime)openWall;
+      g_scanClose[i] = (datetime)closeWall;
+      g_scanRow[i] = finaticUnescapeLine(fields[4]);
+     }
+   g_scanCutoffWall = cutoff;
+   g_scanInitial = header[6] == "true";
+   g_scanFromWall = fromWall;
+   g_scanMaxRows = maxRows;
+   g_scanTotal = count - 1;
+   g_scanPolicyVersion = finaticUnescapeLine(header[4]);
+   g_scanPolicyDigest = finaticUnescapeLine(header[5]);
+   g_scanKey = key;
+   return(1);
+  }
+
+// Time-free contents of the selected raw history slot. Re-observe these exact
+// bytes before publishing the inventory: equal totals alone cannot detect a
+// terminal reordering/replacement while the first observation was in progress.
+string finaticMt4HistorySelectedRow()
+  {
+   int orderType = OrderType();
+   string symbol = OrderSymbol();
+   if(!finaticIsTradeHistoryOrderType(orderType) || StringLen(symbol) < 1)
+      return("-");
+   return("R{\"order_id\":\"" + IntegerToString(OrderTicket()) +
+          "\",\"symbol\":\"" + finaticJsonEscape(symbol) +
+          "\",\"side\":\"" + finaticMt4OrderSide(orderType) +
+          "\",\"status\":\"filled\",\"order_type\":\"" + finaticMt4OrderTypeName(orderType) +
+          "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
+          ",\"close_price\":" + DoubleToString(OrderClosePrice(), 5) +
+          ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
+          ",\"comment\":\"" + finaticJsonEscape(OrderComment()) + "\"");
+  }
+
+// Freeze the complete history inventory (all types, zero times kept) for one
+// scan. False: nothing frozen (g_journalAppendBlocked set on storage failure).
+bool finaticMt4HistoryScanFreeze(string key, string payload)
+  {
+   g_scanKey = "";
+   int count = OrdersHistoryTotal();
+   long cutoff = (long)TimeCurrent(); // broker-wall lookback anchor ONLY
+   if(key == "" || count < 0 || count > FINATIC_HISTORY_FREEZE_MAX_ROWS || cutoff <= 0)
+      return(false);
+   string initialText = finaticDirectValueText(payload, "initial");
+   long maxRows = 0;
+   long lookbackDays = 3;
+   if((initialText != "true" && initialText != "false") ||
+      !finaticExtractJsonNonnegativeIntegerField(payload, "max_rows", FINATIC_MAX_JSON_INT, maxRows) || maxRows < 1)
+      return(false);
+   if(maxRows > 3000)
+      maxRows = 3000;
+   string lookbackText = finaticDirectValueText(payload, "lookback_days");
+   if(lookbackText != "" && lookbackText != "null" &&
+      !finaticExtractJsonNonnegativeIntegerField(payload, "lookback_days", FINATIC_MAX_JSON_INT, lookbackDays))
+      return(false);
+   if(lookbackDays < 1)
+      lookbackDays = 1;
+   if(lookbackDays > 365)
+      lookbackDays = 365;
+   // Preserve MT4's server-local lookback comparison, NOT a UTC comparison
+   // across a DST transition. The incoming UTC from_timestamp_ms was never the
+   // MT4 local filter; report the converted frozen local cutoff as before.
+   long fromWall = initialText == "true" ? 0 : cutoff - lookbackDays * 86400;
+   if(fromWall < 0)
+      return(false);
+   long tickets[];
+   datetime wallOpen[];
+   datetime wallClose[];
+   string rows[];
+   int order[];
+   if(ArrayResize(tickets, count) != count || ArrayResize(wallOpen, count) != count ||
+      ArrayResize(wallClose, count) != count || ArrayResize(rows, count) != count)
+      return(false);
+   long chars = 0;
+   for(int i = 0; i < count; i++)
+     {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_HISTORY))
+         return(false);
+      tickets[i] = OrderTicket();
+      wallOpen[i] = OrderOpenTime();
+      wallClose[i] = OrderCloseTime();
+      rows[i] = finaticMt4HistorySelectedRow();
+      chars += StringLen(rows[i]);
+      if(tickets[i] <= 0 || wallOpen[i] < 0 || wallClose[i] < 0 || chars > FINATIC_HISTORY_FREEZE_MAX_CHARS)
+         return(false);
+     }
+   for(int verifySlot = 0; verifySlot < count; verifySlot++)
+     {
+      if(!OrderSelect(verifySlot, SELECT_BY_POS, MODE_HISTORY) ||
+         OrderTicket() != tickets[verifySlot] || OrderOpenTime() != wallOpen[verifySlot] ||
+         OrderCloseTime() != wallClose[verifySlot] || finaticMt4HistorySelectedRow() != rows[verifySlot])
+         return(false);
+     }
+   if(OrdersHistoryTotal() != count || !finaticMt4HistoryScopeValid() || !finaticMt4PolicyScopeValid() ||
+      !finaticMt4HistorySortByTicket(tickets, order, count))
+      return(false);
+   string output[];
+   if(ArrayResize(output, count + 1) != count + 1 || !finaticMt4HistoryScanReserve(count))
+      return(false);
+   output[0] = finaticCheckedFrame("HS2|" + key + "|" + IntegerToString(cutoff) + "|" + IntegerToString(count) +
+                                   "|" + finaticEscapeLine(g_policyVersion) + "|" + finaticEscapeLine(g_policyDigest) +
+                                   "|" + initialText + "|" + IntegerToString(fromWall) + "|" + IntegerToString(maxRows));
+   for(int slot = 0; slot < count; slot++)
+     {
+      int source = order[slot];
+      g_scanTicket[slot] = tickets[source];
+      g_scanOpen[slot] = wallOpen[source];
+      g_scanClose[slot] = wallClose[source];
+      g_scanRow[slot] = rows[source];
+      output[slot + 1] = finaticCheckedFrame("HR|" + IntegerToString(tickets[source]) + "|" +
+                                             IntegerToString((long)wallOpen[source]) + "|" +
+                                             IntegerToString((long)wallClose[source]) + "|" +
+                                             finaticEscapeLine(rows[source]));
+     }
+   if(!finaticRewriteLines(finaticFileName("history-scan-" + key), output, count + 1))
+     {
+      g_journalAppendBlocked = true;
+      return(false);
+     }
+   g_scanCutoffWall = cutoff;
+   g_scanInitial = initialText == "true";
+   g_scanFromWall = fromWall;
+   g_scanMaxRows = maxRows;
+   g_scanTotal = count;
+   g_scanPolicyVersion = g_policyVersion;
+   g_scanPolicyDigest = g_policyDigest;
+   g_scanKey = key;
+   finaticMt4HistoryScanRetain(key);
+   return(!g_journalAppendBlocked);
+  }
+
+// Zero is the "not specified" sentinel and is never converted (emitted as "").
+bool finaticMt4HistoryRowTime(datetime wall, string &iso, long &milliseconds)
+  {
+   iso = "";
+   milliseconds = 0;
+   if(wall == 0)
+      return(true);
+   if(!finaticMt4UtcMilliseconds(wall, false, milliseconds))
+      return(false);
+   iso = finaticUtcIso(wall);
+   return(StringLen(iso) > 0);
+  }
+
+// 1 present and valid; 0 absent; -1 present but not a nonnegative integer.
+int finaticMt4HistoryOptionalInt(string payload, string field, long &value)
+  {
+   value = 0;
+   string text = finaticDirectValueText(payload, field);
+   if(text == "" || text == "null")
+      return(0);
+   return(finaticExtractJsonNonnegativeIntegerField(payload, field, FINATIC_MAX_JSON_INT, value) ? 1 : -1);
+  }
+
+// Builds one history.batch record from the cached frozen inventory.
+// 1: built; 0: a required time is unresolved (whole page withheld);
+// -1: the command does not describe a page of this frozen inventory.
+int finaticMt4HistoryScanPage(string payload, string echo, string &record)
+  {
+   record = "";
+   string initialText = finaticDirectValueText(payload, "initial");
+   if(initialText != "true" && initialText != "false")
+      return(-1);
+   bool initial = initialText == "true";
+   string phase = finaticExtractJsonStringField(payload, "history_phase");
+   if(phase == "" && finaticDirectValueText(payload, "history_phase") == "" && !initial)
+      phase = "orders"; // incremental commands carry no cursor
+   if(phase != "deals" && phase != "orders")
+      return(-1);
+   long maxRows = 0;
+   long dealOffset = 0;
+   long dealTotal = 0;
+   long orderOffset = 0;
+   long orderTotal = 0;
+   long fromMs = 0;
+   long lookbackDays = 0;
+   if(!finaticExtractJsonNonnegativeIntegerField(payload, "max_rows", FINATIC_MAX_JSON_INT, maxRows) || maxRows < 1 ||
+      finaticMt4HistoryOptionalInt(payload, "deal_offset", dealOffset) < 0 ||
+      finaticMt4HistoryOptionalInt(payload, "deal_total", dealTotal) < 0 ||
+      finaticMt4HistoryOptionalInt(payload, "order_offset", orderOffset) < 0 ||
+      finaticMt4HistoryOptionalInt(payload, "order_total", orderTotal) < 0 ||
+      finaticMt4HistoryOptionalInt(payload, "lookback_days", lookbackDays) < 0)
+      return(-1);
+   int fromState = finaticMt4HistoryOptionalInt(payload, "from_timestamp_ms", fromMs);
+   // MT4 has no deals; a server cursor from another inventory is not this scan.
+   // A new scan resumes the server cursor saved by an earlier scan, so a page-0
+   // order_total may describe an earlier inventory. Offsets index THIS scan's
+   // ticket-ordered frozen slots and the page reports this inventory's total;
+   // an offset past the end cannot be served without skipping rows.
+   if(fromState < 0 || dealTotal != 0 || orderOffset > g_scanTotal)
+      return(-1);
+   if(maxRows > 3000)
+      maxRows = 3000;
+   // Page/window membership is immutable for this scan. A changed command
+   // cannot silently repartition the frozen page or change its filter window.
+   if(initial != g_scanInitial || maxRows != g_scanMaxRows)
+      return(-1);
+   if(!finaticMt4UtcMilliseconds((datetime)g_scanFromWall, true, fromMs))
+      return(0);
+   long earliestMs = 0;
+   if(!finaticMt4HistoryEarliestUtc(g_scanOpen, g_scanClose, earliestMs))
+      return(0);
+   int first = (int)orderOffset;
+   int end = first;
+   if(phase == "orders")
+     {
+      int rowsAllowed = (int)maxRows;
+      if(initial)
+         end = first + rowsAllowed < g_scanTotal ? first + rowsAllowed : g_scanTotal;
+      else
+        {
+         first = g_scanTotal - rowsAllowed > 0 ? g_scanTotal - rowsAllowed : 0;
+         end = g_scanTotal;
+        }
+     }
+   string login = IntegerToString(g_historyAccount);
+   string rows = "";
+   int emitted = 0;
+   for(int slot = first; slot < end; slot++)
+     {
+      if(StringSubstr(g_scanRow[slot], 0, 1) != "R")
+         continue;
+      string openIso = "";
+      string closeIso = "";
+      long openMs = 0;
+      long closeMs = 0;
+      if(!finaticMt4HistoryRowTime(g_scanOpen[slot], openIso, openMs) ||
+         !finaticMt4HistoryRowTime(g_scanClose[slot], closeIso, closeMs))
+         return(0);
+      if(g_scanClose[slot] < g_scanFromWall && g_scanOpen[slot] < g_scanFromWall)
+         continue;
+      if(emitted > 0)
+         rows += ",";
+      rows += StringSubstr(g_scanRow[slot], 1) + ",\"open_time\":\"" + openIso +
+              "\",\"close_time\":\"" + closeIso + "\",\"login\":\"" + login + "\"}";
+      emitted++;
+     }
+   // Cursor fields count frozen SLOTS: the server advances order_offset by
+   // order_page_rows, so filtered-out slots must still be consumed.
+   int slots = end - first;
+   bool hasMoreOrders = phase == "orders" && initial && end < g_scanTotal;
+   string more = hasMoreOrders ? "true" : "false";
+   string history =
+      "{\"login\":\"" + login +
+      "\",\"initial\":" + initialText +
+      ",\"from_timestamp_ms\":" + IntegerToString(fromMs) +
+      ",\"earliest_available_ms\":" + IntegerToString(earliestMs) +
+      ",\"history_phase\":\"" + phase +
+      "\",\"deal_offset\":" + IntegerToString(dealOffset) +
+      ",\"deal_page_rows\":0,\"history_total_deals\":0,\"has_more_deals\":false" +
+      ",\"order_offset\":" + IntegerToString(orderOffset) +
+      ",\"order_page_rows\":" + IntegerToString(slots) +
+      ",\"history_total_orders\":" + IntegerToString(g_scanTotal) +
+      ",\"has_more_orders\":" + more +
+      ",\"pagination\":{\"phase\":\"" + phase +
+      "\",\"deal_offset\":" + IntegerToString(dealOffset) +
+      ",\"deal_page_rows\":0,\"deal_total\":0,\"has_more_deals\":false" +
+      ",\"order_offset\":" + IntegerToString(orderOffset) +
+      ",\"order_page_rows\":" + IntegerToString(slots) +
+      ",\"order_total\":" + IntegerToString(g_scanTotal) +
+      ",\"has_more_orders\":" + more + "," + echo + "}" +
+      ",\"deals\":[],\"orders\":[" + rows + "]}";
+   record = "{\"event_type\":\"history.batch\",\"payload\":{\"history\":" + history + "}}";
+   return(1);
+  }
+
+// True when a scan-aware command was fully answered here (or already was), or
+// when answering is impossible right now (latched storage, or a page that could
+// not be enqueued: no result, so a redelivery retries). False leaves the
+// caller's durable hold in charge (legacy or malformed echo only).
 bool finaticMt4HistoryAnswerScan(string commandObject, string commandId)
   {
    string echo = "";
-   if(finaticMt4HistoryScanEcho(commandObject, echo) != 1)
+   string scanId = "";
+   long generation = 0;
+   if(finaticMt4HistoryScanIdentity(commandObject, echo, scanId, generation) != 1)
       return(false);
    int seenIndex = finaticSeenFind(commandId);
    if(seenIndex >= 0)
@@ -170,6 +648,20 @@ bool finaticMt4HistoryAnswerScan(string commandObject, string commandId)
       // Redelivery after restart or a lost ACK: re-report the stored answer only.
       if(g_seenState[seenIndex] == "S" || g_seenState[seenIndex] == "I")
          finaticResultAdd(commandId, g_seenResult[seenIndex]);
+      return(true);
+     }
+   // A page prepared before a crash keeps its bytes and is answered "ok",
+   // whatever the clock or the policy says now.
+   string pageIdentity = "history-page:" + commandId;
+   string pageKey = finaticStateDigest(pageIdentity);
+   if(pageKey == "")
+      return(true);
+   int prepared = finaticDurableFind(pageKey);
+   if(prepared >= 0)
+     {
+      if(finaticDurableFinish(prepared) &&
+         !finaticRecordCommandResult(commandId, finaticMt4HistoryScanResult(commandId, "ok", "", echo)))
+         g_journalAppendBlocked = true;
       return(true);
      }
    long expiresAtMs = 0;
@@ -185,7 +677,47 @@ bool finaticMt4HistoryAnswerScan(string commandObject, string commandId)
    else if(!finaticMt4PolicyScopeValid())
       reason = "utc_policy_scope_mismatch";
    else
-      return(false); // verified policy: page emission not implemented, keep the hold
+     {
+      string key = finaticMt4HistoryScanKey(scanId, generation);
+      int loaded = key == "" ? -1 : finaticMt4HistoryScanLoad(key);
+      if(loaded < 0)
+         return(true);
+      // Deferrals never advance page_seq, so a scan's inventory is frozen at
+      // page 0. A later page without one (evicted or lost) is never re-frozen:
+      // a different inventory would skip or repeat rows within the scan.
+      long pageSeq = -1;
+      string scanPayload = finaticExtractJsonObjectField(commandObject, "payload");
+      if(scanPayload == "")
+         scanPayload = finaticExtractJsonObjectField(commandObject, "args");
+      if(!finaticExtractJsonNonnegativeIntegerField(scanPayload, "page_seq", FINATIC_MAX_JSON_INT, pageSeq))
+         pageSeq = -1;
+      if(loaded == 0 && (pageSeq != 0 || !finaticMt4HistoryScanFreeze(key, scanPayload)))
+        {
+         if(g_journalAppendBlocked)
+            return(true);
+         reason = "journal_unavailable";
+        }
+      else if(g_scanPolicyVersion != g_policyVersion || g_scanPolicyDigest != g_policyDigest)
+         reason = "utc_policy_scope_mismatch"; // never mix policies within one scan
+      else
+        {
+         string payload = finaticExtractJsonObjectField(commandObject, "payload");
+         if(payload == "")
+            payload = finaticExtractJsonObjectField(commandObject, "args");
+         string record = "";
+         int built = finaticMt4HistoryScanPage(payload, echo, record);
+         if(built < 0)
+            status = "rejected";
+         else if(built == 0)
+            reason = "utc_policy_unresolved";
+         else
+           {
+            if(!finaticDurableEnqueue(pageIdentity, record, g_policyVersion, g_policyDigest))
+               return(true);
+            status = "ok";
+           }
+        }
+     }
    // Seen S fences this command id forever; renewal arrives as a new command id.
    if(!finaticRecordCommandResult(commandId, finaticMt4HistoryScanResult(commandId, status, reason, echo)))
       g_journalAppendBlocked = true;
@@ -341,15 +873,8 @@ bool finaticMt4HistoryMetadata(datetime fromWall, datetime &openWall[],
    if(!finaticMt4UtcMilliseconds(fromWall, true, fromMs))
       return(false);
    long earliestMs = 0;
-   for(int i = 0; i < ArraySize(openWall); i++)
-     {
-      datetime candidate = closeWall[i] > 0 ? closeWall[i] : openWall[i];
-      long candidateMs = 0;
-      if(!finaticMt4UtcMilliseconds(candidate, false, candidateMs))
-         return(false);
-      if(earliestMs == 0 || candidateMs < earliestMs)
-         earliestMs = candidateMs;
-     }
+   if(!finaticMt4HistoryEarliestUtc(openWall, closeWall, earliestMs))
+      return(false);
    metadata = "{\"from_timestamp_ms\":" + IntegerToString(fromMs) +
               ",\"earliest_available_ms\":" + IntegerToString(earliestMs) + "}";
    return(true);
