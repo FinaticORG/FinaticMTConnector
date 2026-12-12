@@ -26,7 +26,7 @@ jobs:
       - name: Install test dependencies
         run: uv sync --all-extras --dev
       - name: Exercise real entrypoint with offline fake terminals
-        shell: pwsh
+        shell: ${{ matrix.shell }}
         env:
           FINATIC_TEST_POWERSHELL: ${{ matrix.shell }}
         run: |

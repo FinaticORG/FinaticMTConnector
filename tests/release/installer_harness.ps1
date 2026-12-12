@@ -31,7 +31,12 @@ function global:Invoke-WebRequest {
   $file = Join-Path (Join-Path $global:FixtureDirectory $Matches[1]) $Matches[2]
   if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     $stage = Split-Path -Parent (Split-Path -Parent $OutFile)
-    $acl = Get-Acl -LiteralPath $stage
+    # Use the host runtime's ACL API, not a module from an inherited shell path.
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+      $acl = [IO.Directory]::GetAccessControl($stage)
+    } else {
+      $acl = [IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]::new($stage))
+    }
     if (-not $acl.AreAccessRulesProtected) { throw 'Stage ACL was not protected.' }
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     foreach ($rule in $acl.Access) {
