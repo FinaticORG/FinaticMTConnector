@@ -25,12 +25,22 @@ jobs:
           python-version: '3.12'
       - name: Install test dependencies
         run: uv sync --all-extras --dev
-      - name: Exercise real entrypoint with offline fake terminals
-        shell: ${{ matrix.shell }}
+      - name: Exercise Windows PowerShell entrypoint
+        if: matrix.shell == 'powershell'
+        shell: powershell
         env:
-          FINATIC_TEST_POWERSHELL: ${{ matrix.shell }}
+          FINATIC_TEST_POWERSHELL: powershell
         run: |
-          & $env:FINATIC_TEST_POWERSHELL -NoProfile -Command '$PSVersionTable | ConvertTo-Json -Compress'
+          $PSVersionTable | ConvertTo-Json -Compress
+          uv run pytest tests/release/test_ea_installer.py -q -rP -o junit_logging=all --junitxml=installer-results.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise PowerShell 7 entrypoint
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        env:
+          FINATIC_TEST_POWERSHELL: pwsh
+        run: |
+          $PSVersionTable | ConvertTo-Json -Compress
           uv run pytest tests/release/test_ea_installer.py -q -rP -o junit_logging=all --junitxml=installer-results.xml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v6
