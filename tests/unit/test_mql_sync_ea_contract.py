@@ -234,3 +234,37 @@ def test_mt5_fill_side_status_and_times_follow_the_trade_server(
     assert '\\"time_open\\":\\"" + finaticUtcIso(openTime)' in source
     assert "TimeToString(" not in source
     assert "TimeTradeServer() - (long)TimeGMT()" in source
+
+
+@pytest.mark.parametrize("path", [LEGACY_MT5, MT5_EA, LEGACY_MT4, MT4_EA])
+def test_snapshot_accounts_carry_trade_mode_and_server(path: Path) -> None:
+    """2026-12-12 staging: a MetaQuotes-Demo MT5 account (EA v1.0.3) was stored as
+    live because the snapshot account row had neither trade mode nor server. Every
+    EA now sends ``trade_mode`` (demo/contest/real) and ``server``."""
+    functions = _functions(path)
+    builder = functions["finaticBuildSnapshotInnerPayload"]
+    assert '\\"server\\":\\"" + server' in builder
+    assert '\\"trade_mode\\":\\"" + tradeMode' in builder
+    assert "AccountInfoInteger(ACCOUNT_TRADE_MODE)" in builder
+    assert (
+        "finaticJsonEscape("
+        in builder.split("string server =", 1)[1].split(";")[0]
+    )
+    mode_names = functions["finaticAccountTradeModeName"]
+    for constant, name in (
+        ("ACCOUNT_TRADE_MODE_DEMO", '"demo"'),
+        ("ACCOUNT_TRADE_MODE_CONTEST", '"contest"'),
+        ("ACCOUNT_TRADE_MODE_REAL", '"real"'),
+    ):
+        branch = mode_names.split(constant, 1)[1].split(";", 1)[0]
+        assert name in branch, constant
+
+
+def test_snapshot_account_contract_documents_trade_mode() -> None:
+    from finatic_mt_connector.ea_reference.payload_contract import (
+        default_snapshot_payload,
+    )
+
+    (account,) = default_snapshot_payload()["accounts"]
+    assert account["trade_mode"] in {"demo", "contest", "real"}
+    assert account["server"]
