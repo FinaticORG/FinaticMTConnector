@@ -14,6 +14,23 @@ $global:DataDirectory = $DataDirectory
 $global:Platform = $Platform
 $global:ExpectedStage = $null
 $global:FaultReached = $false
+$global:FaultHits = 0
+$global:Downloads = 0
+$global:HashCalls = 0
+$global:FailureRecord = $null
+$global:PostReplace = $null
+function Hit-Fault { $global:FaultReached = $true; $global:FaultHits++ }
+function Save-Failure($Record) {
+  # Native .NET errors can report the outer invocation in InvocationInfo.
+  # The innermost script stack frame identifies the actual failing guard.
+  $frame = [regex]::Match($Record.ScriptStackTrace, '(?m)^at [^,]+, (.+): line ([0-9]+)')
+  if (-not $frame.Success) { throw 'Synthetic failure has no script frame.' }
+  $global:FailureRecord = @{
+    script = Split-Path -Leaf $frame.Groups[1].Value
+    line = [int]$frame.Groups[2].Value
+    message = $Record.Exception.Message
+  }
+}
 function global:Invoke-RestMethod {
   param($Uri, $Headers, $TimeoutSec, $ErrorAction)
   if ($Uri -cmatch '^https://api.github.com/repos/FinaticORG/FinaticMTConnector/releases/tags/(v[0-9.]+)$') {
@@ -32,6 +49,7 @@ function global:Invoke-WebRequest {
   if ($Uri -cnotmatch '^https://github.com/FinaticORG/FinaticMTConnector/releases/download/(v[0-9.]+)/([A-Za-z0-9.-]+)$') {
     throw 'Unexpected asset request in offline fixture.'
   }
+  $global:Downloads++
   $file = Join-Path (Join-Path $global:FixtureDirectory $Matches[1]) $Matches[2]
   if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     $stage = Split-Path -Parent (Split-Path -Parent $OutFile)
@@ -48,7 +66,7 @@ function global:Invoke-WebRequest {
     }
   }
   if ($global:Mode -eq 'interrupt' -and $file.EndsWith('.ex5')) {
-    $global:FaultReached = $true
+    Hit-Fault
     [IO.File]::WriteAllText($OutFile, 'partial')
     throw 'Synthetic interrupted download.'
   }
@@ -57,28 +75,36 @@ function global:Invoke-WebRequest {
 function global:Get-Process {
   param($ErrorAction)
   $global:ProcessCalls++
-  if ($global:Mode -eq 'process-error') { $global:FaultReached = $true; throw 'Synthetic process enumeration failure.' }
+  if ($global:Mode -eq 'process-error') { Hit-Fault; throw 'Synthetic process enumeration failure.' }
   if ($global:Mode -eq 'running' -or ($global:Mode -eq 'late-running' -and $global:ProcessCalls -gt 1)) {
-    $global:FaultReached = $true
+    Hit-Fault
     return @{ ProcessName = 'terminal64' }
   }
   if ($global:Mode -eq 'occupied' -and $global:ProcessCalls -gt 1) {
     $n = if ($global:Platform -eq 'MT4') { 'MQL4/Experts/FinaticMT4ConnectorEA.ex4' } else { 'MQL5/Experts/FinaticMT5ConnectorEA.ex5' }
-    $global:FaultReached = $true
+    Hit-Fault
     $global:Held = [IO.File]::Open((Join-Path $global:DataDirectory $n), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
   }
   return @()
 }
 function global:Get-FileHash {
   param($LiteralPath, $Algorithm, $ErrorAction)
+  $global:HashCalls++
   if ($global:Mode -eq 'staged-partial' -and (Split-Path -Leaf $LiteralPath) -like '.finatic-incoming-*') {
-    $global:FaultReached = $true
+    Hit-Fault
     [IO.File]::WriteAllText($LiteralPath, 'synthetic partial write')
   }
   $value = Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath -Algorithm $Algorithm
   if ($global:Mode -eq 'postverify' -and -not $global:Corrupted -and $LiteralPath -match 'ConnectorEA\.ex[45]$' -and $LiteralPath.StartsWith($global:DataDirectory)) {
     $backups = @(Get-ChildItem -LiteralPath (Split-Path -Parent $LiteralPath) -Force -Filter '.finatic-backup-*')
-    if ($backups.Count -gt 0) { $global:FaultReached = $true; $global:Corrupted = $true; return @{ Hash = ('0' * 64) } }
+    if ($backups.Count -gt 0) {
+      $global:PostReplace = @{
+        targetHash = $value.Hash.ToLowerInvariant()
+        backupHash = (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $backups[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        backupCount = $backups.Count
+      }
+      Hit-Fault; $global:Corrupted = $true; return @{ Hash = ('0' * 64) }
+    }
   }
   return $value
 }
@@ -91,7 +117,7 @@ try {
     & (Join-Path $repo 'scripts/install/install-ea.ps1') @params
     if ($LASTEXITCODE -ne 0) {
       # Fixture data is synthetic; expose the boundary reason only in this harness.
-      if ($Error.Count -gt 0) { [Console]::Error.WriteLine($Error[0].Exception.Message) }
+      if ($Error.Count -gt 0) { Save-Failure $Error[0]; [Console]::Error.WriteLine($Error[0].Exception.Message) }
       exit $LASTEXITCODE
     }
   } else {
@@ -108,9 +134,16 @@ try {
     Invoke-FinaticInstaller @params | ConvertTo-Json -Compress
   }
 } catch {
+  Save-Failure $_
   [Console]::Error.WriteLine($_.Exception.Message)
   exit 1
 } finally {
   if ($null -ne $global:Held) { $global:Held.Dispose() }
+  $receipt = @{
+    mode = $Mode; faultHits = $global:FaultHits; processCalls = $global:ProcessCalls
+    downloads = $global:Downloads; hashCalls = $global:HashCalls
+    failure = $global:FailureRecord; postReplace = $global:PostReplace
+  }
+  [Console]::Error.WriteLine('Synthetic receipt: ' + ($receipt | ConvertTo-Json -Compress -Depth 5))
   if ($global:FaultReached) { [Console]::Error.WriteLine('Synthetic boundary reached: ' + $global:Mode) }
 }

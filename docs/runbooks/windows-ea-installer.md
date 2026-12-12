@@ -118,6 +118,24 @@ preservation. Supplemental Linux PowerShell tests exercise core logic with host
 and private-stage boundaries replaced; **they do not prove Windows or Wine support**.
 Tests use synthetic binaries and temporary fake terminal trees, no broker/network.
 
+Each shell runs both platforms: seven injected boundary failures, fifteen malformed
+release cases and eight target/selection refusals per platform. Each negative case
+has a paired successful baseline: noop for release/selection validation, and a
+verified successful update on a byte-identical cloned tree for injected failures.
+Test-only stderr receipts identify the actual
+throwing script/guard line, selected injection-hit count, process/download/hash
+counters, and (for post-replacement recovery) the new target and old backup hashes
+observed before the one-time bad verification result. Python asserts exit 1, no
+success JSON, exact guard identity, retained bytes and unrelated-file snapshots.
+The customer entrypoint and its fixed error output have no diagnostic hooks.
+
+Separate oracle-sensitivity checks deliberately substitute an unrelated early
+failure for each negative result and require that the real test rejects it. These
+are assertion controls, not additional PowerShell executions. Other controls
+reject wrong guard locations, absent injection hits and success output on failure.
+A green fixture run is neither whole-host network isolation nor live-terminal,
+publisher-compromise, power-loss or filesystem-recovery-failure acceptance.
+
 Before publishing a Windows support claim, Bug Triage/release owner must obtain
 separate authorization for a controlled stopped terminal, then record for each
 MT4/MT5 and shell: OS/shell versions, installer head, selected published tag and
