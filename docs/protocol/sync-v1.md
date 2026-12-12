@@ -188,9 +188,9 @@ WebRequest TLS/keep-alive behaviour, outbox file semantics under the macOS and W
 
 `FinaticMT5ConnectorEA.mq5` v1.0.2 builds the `order.fill` event as `..."side":"<side>,"login":...` (the closing
 quote after the side value is missing), which is invalid JSON. The sync EA fixes it; the legacy file is
-fixed in v1.0.3 (not yet released); FinaticBackground repairs the v1.0.2 pattern at ingress.
+fixed in v1.0.3; FinaticBackground repairs the v1.0.2 pattern at ingress.
 
-v1.0.3 (unreleased) also fixes, in both the legacy and the sync MT5 EA:
+v1.0.3 also fixes, in both the legacy and the sync MT5 EA:
 - `order.fill` side came from `trans.order_type`, which MT5 leaves unset for `DEAL_ADD`, so every sell deal
   (including position closes) was reported as `buy`. The side now comes from `trans.deal_type`.
 - `ORDER_DELETE` was always sent as `cancelled`, but it also fires when an order fills. The status now comes from
@@ -220,3 +220,16 @@ v1.0.3 (unreleased) also fixes, in both the legacy and the sync MT5 EA:
 
 Trade-dependent behaviour (fills, modify/close events, run-once across a restart with a real order, outbox replay
 under a network drop) was not exercised while the FX market was closed; see the Phase 0 findings.
+
+## Snapshot account trade mode (v1.0.4)
+
+Up to v1.0.3 the snapshot `accounts[]` rows carried no trade mode or server, so Core stored every MT account as
+live, including MetaQuotes-Demo accounts. From v1.0.4 every EA (legacy and sync, MT4 and MT5) adds two fields:
+
+- `trade_mode`: `demo`, `contest` or `real`, from `ACCOUNT_TRADE_MODE`. Core stores `demo` and `contest` as paper
+  (`is_paper_account = true`) and `real` as live. This is authoritative.
+- `server`: the trade server name from `ACCOUNT_SERVER` (for example `MetaQuotes-Demo`).
+
+Older EAs send neither. Core then falls back to a documented heuristic: a server name (the snapshot `server`, else the
+broker server label the user entered at connect) containing the word `demo` marks the account paper. Without a trade
+mode and without such a server name the account stays live.

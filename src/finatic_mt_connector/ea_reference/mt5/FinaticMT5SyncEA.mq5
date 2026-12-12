@@ -173,6 +173,18 @@ string finaticUtcIso(datetime serverTime)
                        parts.year, parts.mon, parts.day, parts.hour, parts.min, parts.sec));
   }
 
+string finaticAccountTradeModeName(ENUM_ACCOUNT_TRADE_MODE tradeMode)
+  {
+   // Snapshot accounts[].trade_mode: Core stores demo and contest as paper.
+   if(tradeMode == ACCOUNT_TRADE_MODE_DEMO)
+      return("demo");
+   if(tradeMode == ACCOUNT_TRADE_MODE_CONTEST)
+      return("contest");
+   if(tradeMode == ACCOUNT_TRADE_MODE_REAL)
+      return("real");
+   return("");
+  }
+
 string finaticBuildSnapshotInnerPayload()
   {
    string login = IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN));
@@ -181,9 +193,16 @@ string finaticBuildSnapshotInnerPayload()
    double equity = AccountInfoDouble(ACCOUNT_EQUITY);
    double margin = AccountInfoDouble(ACCOUNT_MARGIN);
    double freeMargin = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+   // Paper vs live comes from the terminal's trade mode, never a guess.
+   string server = finaticJsonEscape(AccountInfoString(ACCOUNT_SERVER));
+   string tradeMode = finaticAccountTradeModeName(
+      (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE)
+   );
 
    string accountsJson =
       "[{\"login\":\"" + login +
+      "\",\"server\":\"" + server +
+      "\",\"trade_mode\":\"" + tradeMode +
       "\",\"currency\":\"" + currency +
       "\",\"balance\":" + DoubleToString(balance, 2) +
       ",\"equity\":" + DoubleToString(equity, 2) +
