@@ -300,22 +300,20 @@ Copy-Item $mt5SourcePath $mt5CompilePath -Force
 Remove-Item -LiteralPath $mt4BinaryPath -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $mt4BuildLogPath -Force -ErrorAction SilentlyContinue
 $mt4CompileStartedAtUtc = [datetime]::UtcNow
-& $mt4EditorPath /compile:"$mt4CompilePath" /log:"$mt4BuildLogPath"
-if ($LASTEXITCODE -ne 0) {
-  if (Test-Path $mt4BuildLogPath) { Get-Content $mt4BuildLogPath }
-  throw "MT4 compilation failed."
-}
+# MetaEditor is a GUI binary: piping forces PowerShell to wait for it. Its exit code is
+# not an error signal (a clean compile exits 1), so the fresh artifact and the log decide.
+& $mt4EditorPath /compile:"$mt4CompilePath" /log:"$mt4BuildLogPath" | Out-Null
+Write-Host "MT4 MetaEditor exit code: $LASTEXITCODE"
+$global:LASTEXITCODE = 0
 Assert-MetaEditorCompileLog -LogPath $mt4BuildLogPath -Platform "MT4"
 Assert-FreshCompiledBinary -ExpectedPath $mt4BinaryPath -Platform "MT4" -CompileStartedAtUtc $mt4CompileStartedAtUtc
 
 Remove-Item -LiteralPath $mt5BinaryPath -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $mt5BuildLogPath -Force -ErrorAction SilentlyContinue
 $mt5CompileStartedAtUtc = [datetime]::UtcNow
-& $mt5EditorPath /compile:"$mt5CompilePath" /log:"$mt5BuildLogPath"
-if ($LASTEXITCODE -ne 0) {
-  if (Test-Path $mt5BuildLogPath) { Get-Content $mt5BuildLogPath }
-  throw "MT5 compilation failed."
-}
+& $mt5EditorPath /compile:"$mt5CompilePath" /log:"$mt5BuildLogPath" | Out-Null
+Write-Host "MT5 MetaEditor exit code: $LASTEXITCODE"
+$global:LASTEXITCODE = 0
 Assert-MetaEditorCompileLog -LogPath $mt5BuildLogPath -Platform "MT5"
 Assert-FreshCompiledBinary -ExpectedPath $mt5BinaryPath -Platform "MT5" -CompileStartedAtUtc $mt5CompileStartedAtUtc
 

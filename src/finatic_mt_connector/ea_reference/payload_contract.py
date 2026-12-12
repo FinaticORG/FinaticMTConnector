@@ -10,6 +10,10 @@ POSTing to ``/events`` or rely on Background expansion via
 **Connection vs account:** one broker login maps to one ``user_broker_connection``.
 The snapshot ``accounts[]`` array may contain **multiple trading accounts** (each
 ``login`` becomes one ``integration.accounts`` row under that connection).
+
+**Paper vs live:** each account row carries ``trade_mode`` (``demo``, ``contest``
+or ``real``, from ``ACCOUNT_TRADE_MODE``) and ``server`` (``ACCOUNT_SERVER``).
+Core stores ``demo`` and ``contest`` accounts as paper (EA v1.0.4+).
 """
 
 from __future__ import annotations
@@ -22,9 +26,13 @@ def _default_account_row(
     login: str,
     currency: str,
     balance: float,
+    server: str = "Finatic-Demo",
+    trade_mode: str = "demo",
 ) -> dict[str, Any]:
     return {
         "login": login,
+        "server": server,
+        "trade_mode": trade_mode,
         "currency": currency,
         "balance": balance,
         "equity": balance,

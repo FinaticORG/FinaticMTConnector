@@ -1,7 +1,7 @@
-#property version   "1.02"
-#property description "Finatic MT5 Connector v1.0.2 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property version   "1.04"
+#property description "Finatic MT5 Connector v1.0.4 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 
-#define FINATIC_CONNECTOR_VERSION "1.0.2"
+#define FINATIC_CONNECTOR_VERSION "1.0.4"
 
 input string FinaticPlatform = "mt5";
 input string FinaticConnectorId = "";
@@ -40,7 +40,7 @@ int OnInit()
    if(FinaticSnapshotRequired)
       finaticPushSnapshot();
    EventSetTimer(FinaticHeartbeatSeconds);
-   Print("Finatic MT5 Connector v1.0.2: timer=", FinaticHeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", FinaticSignEnvelopes);
+   Print("Finatic MT5 Connector v1.0.4: timer=", FinaticHeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", FinaticSignEnvelopes);
    return(INIT_SUCCEEDED);
   }
 
@@ -73,6 +73,9 @@ void OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeRequest&
       trans.type != TRADE_TRANSACTION_ORDER_UPDATE && trans.type != TRADE_TRANSACTION_ORDER_DELETE)
      return;
 
+   if(trans.type == TRADE_TRANSACTION_DEAL_ADD &&
+      trans.deal_type != DEAL_TYPE_BUY && trans.deal_type != DEAL_TYPE_SELL)
+      return;  // balance/credit/fee deals reach ingest through history sync as transactions
    string eventsJson = "[" + finaticBuildTransactionEventJson(trans) + "]";
    string innerPayload = "{\"events\":" + eventsJson + "}";
    finaticPostMinimalRoute("events", innerPayload);
@@ -180,6 +183,59 @@ string finaticMt5OrderStateName(long orderState)
    return("new");
   }
 
+string finaticMt5DealSide(long dealType)
+  {
+   // Deals carry DEAL_TYPE_*; trans.order_type is not filled for DEAL_ADD.
+   if(dealType == DEAL_TYPE_SELL)
+      return("sell");
+   return("buy");
+  }
+
+string finaticMt5TerminalOrderStatus(long orderState)
+  {
+   // ORDER_DELETE fires whenever an order leaves the active list, filled or not.
+   if(orderState == ORDER_STATE_FILLED)
+      return("filled");
+   if(orderState == ORDER_STATE_PARTIAL)
+      return("partially_filled");
+   if(orderState == ORDER_STATE_EXPIRED)
+      return("expired");
+   if(orderState == ORDER_STATE_REJECTED)
+      return("rejected");
+   return("cancelled");
+  }
+
+long finaticServerUtcOffsetSeconds()
+  {
+   // Trade-server time minus UTC, rounded to 15 minutes (server zones are whole quarters).
+   long rawOffset = (long)TimeTradeServer() - (long)TimeGMT();
+   long quarters = (long)MathRound((double)rawOffset / 900.0);
+   return(quarters * 900);
+  }
+
+string finaticUtcIso(datetime serverTime)
+  {
+   // MQL datetimes are trade-server wall clock; ingest expects UTC.
+   if(serverTime <= 0)
+      return("");
+   MqlDateTime parts;
+   TimeToStruct((datetime)((long)serverTime - finaticServerUtcOffsetSeconds()), parts);
+   return(StringFormat("%04d-%02d-%02dT%02d:%02d:%02dZ",
+                       parts.year, parts.mon, parts.day, parts.hour, parts.min, parts.sec));
+  }
+
+string finaticAccountTradeModeName(ENUM_ACCOUNT_TRADE_MODE tradeMode)
+  {
+   // Snapshot accounts[].trade_mode: Core stores demo and contest as paper.
+   if(tradeMode == ACCOUNT_TRADE_MODE_DEMO)
+      return("demo");
+   if(tradeMode == ACCOUNT_TRADE_MODE_CONTEST)
+      return("contest");
+   if(tradeMode == ACCOUNT_TRADE_MODE_REAL)
+      return("real");
+   return("");
+  }
+
 string finaticBuildSnapshotInnerPayload()
   {
    string login = IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN));
@@ -188,9 +244,16 @@ string finaticBuildSnapshotInnerPayload()
    double equity = AccountInfoDouble(ACCOUNT_EQUITY);
    double margin = AccountInfoDouble(ACCOUNT_MARGIN);
    double freeMargin = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+   // Paper vs live comes from the terminal's trade mode, never a guess.
+   string server = finaticJsonEscape(AccountInfoString(ACCOUNT_SERVER));
+   string tradeMode = finaticAccountTradeModeName(
+      (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE)
+   );
 
    string accountsJson =
       "[{\"login\":\"" + login +
+      "\",\"server\":\"" + server +
+      "\",\"trade_mode\":\"" + tradeMode +
       "\",\"currency\":\"" + currency +
       "\",\"balance\":" + DoubleToString(balance, 2) +
       ",\"equity\":" + DoubleToString(equity, 2) +
@@ -213,8 +276,10 @@ string finaticBuildSnapshotInnerPayload()
       double takeProfit = PositionGetDouble(POSITION_TP);
       long sideType = (long)PositionGetInteger(POSITION_TYPE);
       string side = (sideType == POSITION_TYPE_SELL) ? "sell" : "buy";
+      datetime openTime = (datetime)PositionGetInteger(POSITION_TIME);
       positionsJson +=
          "{\"position_id\":\"" + IntegerToString((long)ticket) +
+         "\",\"time_open\":\"" + finaticUtcIso(openTime) +
          "\",\"symbol\":\"" + symbol +
          "\",\"volume\":" + DoubleToString(volume, 4) +
          ",\"price_open\":" + DoubleToString(priceOpen, 5) +
@@ -263,7 +328,7 @@ string finaticBuildSnapshotInnerPayload()
          "\",\"status\":\"" + finaticMt5OrderStateName(orderState) +
          "\",\"limit_price\":" + DoubleToString(limitPrice, 5) +
          ",\"stop_price\":" + DoubleToString(stopPrice, 5) +
-         ",\"time_setup\":\"" + TimeToString(setupTime, TIME_DATE|TIME_SECONDS) +
+         ",\"time_setup\":\"" + finaticUtcIso(setupTime) +
          "\",\"login\":\"" + login + "\"}";
      }
    ordersJson += "]";
@@ -291,20 +356,26 @@ string finaticBuildTransactionEventJson(const MqlTradeTransaction& trans)
    if(trans.type == TRADE_TRANSACTION_DEAL_ADD)
      {
       string symbol = finaticJsonEscape(trans.symbol);
+      string dealTime = "";
+      if(HistoryDealSelect(trans.deal))
+         dealTime = finaticUtcIso((datetime)HistoryDealGetInteger(trans.deal, DEAL_TIME));
       return(
          "{\"event_type\":\"order.fill\",\"payload\":{\"deal_id\":\"" + IntegerToString((long)trans.deal) +
          "\",\"order_id\":\"" + IntegerToString((long)trans.order) +
+         "\",\"position_id\":\"" + IntegerToString((long)trans.position) +
          "\",\"symbol\":\"" + symbol +
          "\",\"volume\":" + DoubleToString(trans.volume, 4) +
          ",\"price\":" + DoubleToString(trans.price, 5) +
-         ",\"side\":\"" + finaticMt5OrderSide((long)trans.order_type) +
-         ",\"login\":\"" + login + "\"}}"
+         ",\"side\":\"" + finaticMt5DealSide((long)trans.deal_type) +
+         "\",\"deal_type\":" + IntegerToString((long)trans.deal_type) +
+         ",\"time\":\"" + dealTime +
+         "\",\"login\":\"" + login + "\"}}"
       );
      }
    string side = finaticMt5OrderSide((long)trans.order_type);
    string status = "new";
    if(trans.type == TRADE_TRANSACTION_ORDER_DELETE)
-      status = "cancelled";
+      status = finaticMt5TerminalOrderStatus((long)trans.order_state);
    string symbol2 = finaticJsonEscape(trans.symbol);
    return(
       "{\"event_type\":\"order.upsert\",\"payload\":{\"order_id\":\"" + IntegerToString((long)trans.order) +
@@ -403,7 +474,7 @@ void finaticExecuteSyncHistoryCommand(string commandObject)
                ",\"deal_type\":" + IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_TYPE)) +
                ",\"profit\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_PROFIT), 2) +
                ",\"comment\":\"" + finaticJsonEscape(HistoryDealGetString(ticket, DEAL_COMMENT)) +
-               "\",\"time\":\"" + TimeToString((datetime)HistoryDealGetInteger(ticket, DEAL_TIME), TIME_DATE|TIME_SECONDS) +
+               "\",\"time\":\"" + finaticUtcIso((datetime)HistoryDealGetInteger(ticket, DEAL_TIME)) +
                "\",\"login\":\"" + login + "\"}";
             dealRows++;
            }
@@ -453,7 +524,7 @@ void finaticExecuteSyncHistoryCommand(string commandObject)
                ",\"deal_type\":" + IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_TYPE)) +
                ",\"profit\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_PROFIT), 2) +
                ",\"comment\":\"" + finaticJsonEscape(HistoryDealGetString(ticket, DEAL_COMMENT)) +
-               "\",\"time\":\"" + TimeToString((datetime)HistoryDealGetInteger(ticket, DEAL_TIME), TIME_DATE|TIME_SECONDS) +
+               "\",\"time\":\"" + finaticUtcIso((datetime)HistoryDealGetInteger(ticket, DEAL_TIME)) +
                "\",\"login\":\"" + login + "\"}";
             dealRows++;
            }

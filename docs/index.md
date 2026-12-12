@@ -6,6 +6,7 @@
 - [MT4 EA runtime notes](specs/mt4-ea-runtime.md)
 - [MT5 EA runtime notes](specs/mt5-ea-runtime.md)
 - [MT5 field coverage matrix](specs/mt5-field-coverage-matrix.md)
+- [Sync protocol v1 (preview, source only)](protocol/sync-v1.md)
 
 ## Operations runbooks
 
