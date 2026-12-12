@@ -44,8 +44,10 @@ terminal is launched, stopped, attached, traded or configured by this script.
 
 Name the release already installed with -InstalledReleaseTag. Both old and new
 bundles must be available from the canonical GitHub release, and the old binary
-must match the old manifest. An unknown/manual binary is refused; preserve it and
-use the ordinary manual migration path rather than inventing a version.
+must match the old manifest. An unknown/manual binary is refused. Keep all terminals
+stopped, preserve that binary and its existing configuration, and ask Engineering
+to identify its origin and plan a separately authorized manual migration. Do not
+invent an installed version or use the installer to bypass this refusal.
 
 ~~~powershell
 .\scripts\install\install-ea.ps1 -ReleaseTag v1.0.4 -InstalledReleaseTag v1.0.3 -Platform MT4 -TerminalDataDirectory 'C:\YOUR_EXPLICIT_DATA_ROOT' -TerminalStopped
@@ -58,7 +60,9 @@ it undergoes the same validation. No offline/local-binary override exists.
 
 Successful updates retain only the previous verified EA binary as a uniquely named
 .finatic-backup-*.ex4/.ex5 in Experts. These are recovery copies, not automatically
-attached EAs. Do not rename or attach them without the explicit rollback procedure.
+attached EAs. Do not rename or attach a backup. For an intact verified target,
+intentional rollback uses the published-tag invocation above; for a missing target
+or failed restoration, follow the Engineering recovery routing below.
 Backups are never overwritten or deleted by later runs. The new binary is flushed
 and hashed in the same directory before atomic File.Replace (update) or File.Move
 (first install); no copy-over fallback is used. Post-replacement verification
@@ -89,9 +93,14 @@ or terminal is running; never remove another process's live lock. Remove a lefto
 .finatic-incoming-* only after preserving/validating the target and backup. Do not
 remove backup files as part of failure recovery.
 
-If the target is missing but a verified prior backup exists, use the approved
-manual stopped-terminal rollback checklist; do not automatically choose the newest
-file. An unverified backup or failed restoration needs engineering investigation.
+If the target is missing, do not retry the installer or rename/attach a backup.
+Keep all terminals stopped, preserve the target location and every backup, and ask
+Engineering to validate the prior release hash and perform controlled manual
+recovery under separate authorization. Do not select a backup by timestamp. The
+ordinary downgrade invocation is not missing-target recovery: it expects an
+existing target matching the named installed release. Route an unverified backup
+or failed restoration to Engineering in the same way; do not retry until the
+recovery owner has verified the resulting target and permits the next step.
 No transaction claims are made for loss of power, hostile same-user mutation, or
 filesystem failure that prevents both replacement and recovery.
 
