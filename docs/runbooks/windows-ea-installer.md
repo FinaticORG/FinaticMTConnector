@@ -29,18 +29,42 @@ targets are refused rather than guessed. No discovery or prefix sweep occurs.
 Example candidate invocation for a fresh MT4 install (after authorization):
 
 ~~~powershell
-powershell -NoProfile -File .\scripts\install\install-ea.ps1 -ReleaseTag v1.0.4 -Platform MT4 -TerminalDataDirectory 'C:\YOUR_EXPLICIT_DATA_ROOT' -TerminalStopped
+powershell -NoProfile -File .\scripts\install\install-ea.ps1 -ReleaseTag v1.0.5 -Platform MT4 -TerminalDataDirectory 'C:\YOUR_EXPLICIT_DATA_ROOT' -TerminalStopped
 ~~~
 
 For MT5 select MT5 and its own data root. The only installed asset is the selected
-FinaticMT4ConnectorEA.ex4 or FinaticMT5ConnectorEA.ex5, never the Sync preview or
+MT4ConnectorEA.ex4 or MT5ConnectorEA.ex5, never the Sync preview or
 source. Sources and evidence are validated in private staging then removed. Existing
 sources in Experts are not replaced: do not compile a stale source over the binary.
 No credentials, broker accounts, inputs, charts, profiles, WebRequest allowlists,
 auto-trading settings, outbox, sequence or journal data are read or edited. No
 terminal is launched, stopped, attached, traded or configured by this script.
 
-## Updating and intentional rollback
+## One-time move from v1.0.4
+
+The neutral installer accepts v1.0.5 and later bundles only. It does not identify,
+remove or update the old-named EA. Stop all terminals, record the old input values,
+remove the old EA from every chart, and move its executable and source outside the
+terminal data directory. Install the neutral EA as a fresh install (omit
+-InstalledReleaseTag), re-enter the same values using input names without the
+old vendor prefix, and attach only once per account. Do not run old and new EAs
+together. Saved old input presets do not map automatically to the renamed inputs.
+The same connector ID retains its existing replay-sequence namespace. For rollback,
+stop terminals, detach and move out the new EA, and restore the retained v1.0.4
+release and settings manually. Never attach both versions.
+
+## Trader-visible WebRequest host
+
+IngestUrl has no default. Use the exact HTTPS ingress URL supplied by the deployment
+administrator, with the existing connector route and signing contract unchanged.
+Recommended neutral host: ingest.<client-owned-domain>, provisioned and verified
+by the domain owner. A neutral company-controlled domain is the alternative.
+DNS, TLS certificate coverage, ingress routing and signed-ingest smoke verification
+are deployment work, not provided by this EA change. Do not invent a domain or
+claim the endpoint is fully white-label before that work is verified. The installer
+does not change the terminal WebRequest allow-list or weaken signature enforcement.
+
+## Updating and intentional rollback (v1.0.5 and later)
 
 Name the release already installed with -InstalledReleaseTag. Both old and new
 bundles must be available from the canonical GitHub release, and the old binary
@@ -50,7 +74,7 @@ to identify its origin and plan a separately authorized manual migration. Do not
 invent an installed version or use the installer to bypass this refusal.
 
 ~~~powershell
-.\scripts\install\install-ea.ps1 -ReleaseTag v1.0.4 -InstalledReleaseTag v1.0.3 -Platform MT4 -TerminalDataDirectory 'C:\YOUR_EXPLICIT_DATA_ROOT' -TerminalStopped
+.\scripts\install\install-ea.ps1 -ReleaseTag v1.0.6 -InstalledReleaseTag v1.0.5 -Platform MT4 -TerminalDataDirectory 'C:\YOUR_EXPLICIT_DATA_ROOT' -TerminalStopped
 ~~~
 
 A repeat with the same published binary hash reports noop, with no backup or binary
@@ -59,7 +83,7 @@ To roll back deliberately, install the chosen prior published tag with that swit
 it undergoes the same validation. No offline/local-binary override exists.
 
 Successful updates retain only the previous verified EA binary as a uniquely named
-.finatic-backup-*.ex4/.ex5 in Experts. These are recovery copies, not automatically
+.connector-backup-*.ex4/.ex5 in Experts. These are recovery copies, not automatically
 attached EAs. Do not rename or attach a backup. For an intact verified target,
 intentional rollback uses the published-tag invocation above; for a missing target
 or failed restoration, follow the Engineering recovery routing below.
@@ -76,7 +100,7 @@ binding errors are PowerShell's own errors. Keep the terminal stopped after any
 failure until hashes are checked. A failure is **not proof that rollback succeeded**
 if the filesystem itself prevented recovery; retain every backup for inspection.
 
-The installer checks exact, nonempty allowlisted assets, byte lengths, all eight
+The installer checks exact, nonempty allowlisted assets, byte lengths, all ten
 manifest entries, source semantic versions, published/stable tag, and provenance
 against the GitHub tag's resolved commit. Checksums detect corruption; the manifest,
 provenance and tag all share GitHub/repository trust. They are **not** an independent
@@ -86,11 +110,11 @@ Private/unreachable releases fail closed; no alternate download mirror exists.
 
 If a download, validation or pre-replacement write fails, existing EA bytes stay
 untouched. After any interrupted/killed/power-loss run, inspect the target hash
-and any .finatic-backup-* against the original release manifest before retrying or
-reattaching. The .finatic-install.lock serializes installers and fails closed if
+and any .connector-backup-* against the original release manifest before retrying or
+reattaching. The .connector-install.lock serializes installers and fails closed if
 left by a crashed process. Remove a stale lock only after confirming no installer
 or terminal is running; never remove another process's live lock. Remove a leftover
-.finatic-incoming-* only after preserving/validating the target and backup. Do not
+.connector-incoming-* only after preserving/validating the target and backup. Do not
 remove backup files as part of failure recovery.
 
 If the target is missing, do not retry the installer or rename/attach a backup.

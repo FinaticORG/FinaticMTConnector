@@ -13,23 +13,23 @@ import pytest
 
 REPO_ROOT = Path(__file__).parents[2]
 MT4_SOURCE = REPO_ROOT / (
-    "src/finatic_mt_connector/ea_reference/mt4/FinaticMT4ConnectorEA.mq4"
+    "src/finatic_mt_connector/ea_reference/mt4/MT4ConnectorEA.mq4"
 )
 MT5_SOURCE = REPO_ROOT / (
-    "src/finatic_mt_connector/ea_reference/mt5/FinaticMT5ConnectorEA.mq5"
+    "src/finatic_mt_connector/ea_reference/mt5/MT5ConnectorEA.mq5"
 )
 PYTHON_REFERENCE = REPO_ROOT / (
     "src/finatic_mt_connector/ea_reference/reference_connector_base.py"
 )
 CUSTOMER_ASSETS = {
-    "FinaticMT4ConnectorEA.ex4",
-    "FinaticMT5ConnectorEA.ex5",
-    "FinaticMT4ConnectorEA.mq4",
-    "FinaticMT5ConnectorEA.mq5",
+    "MT4ConnectorEA.ex4",
+    "MT5ConnectorEA.ex5",
+    "MT4ConnectorEA.mq4",
+    "MT5ConnectorEA.mq5",
 }
 RELEASE_EVIDENCE = {
-    "FinaticMT4ConnectorEA.build.log",
-    "FinaticMT5ConnectorEA.build.log",
+    "MT4ConnectorEA.build.log",
+    "MT5ConnectorEA.build.log",
     "build-provenance.txt",
     "release-notes.md",
 }
@@ -50,7 +50,7 @@ def _property_version(version: str) -> str:
 def test_ea_version_markers_match_package_version() -> None:
     version = _project_version()
     property_marker = f'#property version   "{_property_version(version)}"'
-    signed_body_marker = f'#define FINATIC_CONNECTOR_VERSION "{version}"'
+    signed_body_marker = f'#define CONNECTOR_VERSION "{version}"'
 
     for platform, source_path in (("MT4", MT4_SOURCE), ("MT5", MT5_SOURCE)):
         source = source_path.read_text(encoding="utf-8")
@@ -73,9 +73,11 @@ def test_ea_signed_body_uses_python_canonical_key_order() -> None:
 
     for source_path in (MT4_SOURCE, MT5_SOURCE):
         source = source_path.read_text(encoding="utf-8")
-        function_start = source.index("string finaticBuildCanonicalPayloadJson")
+        function_start = source.index(
+            "string connectorBuildCanonicalPayloadJson"
+        )
         function_end = source.index(
-            "string finaticHmacSha256Hex", function_start
+            "string connectorHmacSha256Hex", function_start
         )
         body_builder = source[function_start:function_end]
         key_positions = [
@@ -96,14 +98,15 @@ def test_both_eas_default_to_the_shared_signed_transport() -> None:
 
     for source_path in (MT4_SOURCE, MT5_SOURCE):
         source = source_path.read_text(encoding="utf-8")
-        assert re.search(
-            r"input bool\s+FinaticSignEnvelopes\s*=\s*true;", source
-        )
+        assert re.search(r"input bool\s+SignEnvelopes\s*=\s*true;", source)
         assert required_headers <= {
-            header for header in required_headers if header in source
+            header
+            for header in required_headers
+            if ('wireHeaderPrefix() + "' + header.removeprefix("X-Finatic-"))
+            in source
         }
         for route in required_routes:
-            assert f'finaticPostMinimalRoute("{route}"' in source
+            assert f'connectorPostMinimalRoute("{route}"' in source
 
 
 def test_release_paths_publish_complete_checksummed_assets() -> None:
@@ -305,7 +308,7 @@ def test_release_absence_probe_classifies_native_exit_behavior(
         fake_native=fake_gh,
         command=(
             "Assert-GitHubReleaseAbsent "
-            "-Repository 'FinaticORG/FinaticMTConnector' "
+            "-Repository 'ORG/MTConnector' "
             "-ReleaseTag 'v1.0.1'"
         ),
     )
