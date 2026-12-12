@@ -279,6 +279,7 @@ def test_boundary_failure_preserves_verified_old_binary(
     target.write_bytes((old / target.name).read_bytes())
     before = snapshot(data)
     result = run_installer(fixtures, data, installed="v1.0.3", mode=mode)
+    assert f"Synthetic boundary reached: {mode}" in result.stderr, result.stderr
     assert result.returncode != 0, result.stdout
     assert snapshot(data) == before, result.stderr
 

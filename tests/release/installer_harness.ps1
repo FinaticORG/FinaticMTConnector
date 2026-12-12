@@ -2,6 +2,9 @@ param([string]$FixtureDirectory, [string]$DataDirectory, [string]$Platform,
   [string]$ReleaseTag = 'v1.0.4', [string]$InstalledReleaseTag = '',
   [string]$Mode = 'normal', [switch]$AllowDowngrade, [switch]$NoConfirmation)
 $ErrorActionPreference = 'Stop'
+# Load cmdlets before boundary overrides; Windows PowerShell autoload must not
+# replace the synthetic Get-FileHash function on its first qualified call.
+Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop
 $global:FixtureDirectory = $FixtureDirectory
 $global:Mode = $Mode
 $global:ProcessCalls = 0
@@ -10,6 +13,7 @@ $global:Held = $null
 $global:DataDirectory = $DataDirectory
 $global:Platform = $Platform
 $global:ExpectedStage = $null
+$global:FaultReached = $false
 function global:Invoke-RestMethod {
   param($Uri, $Headers, $TimeoutSec, $ErrorAction)
   if ($Uri -cmatch '^https://api.github.com/repos/FinaticORG/FinaticMTConnector/releases/tags/(v[0-9.]+)$') {
@@ -39,11 +43,12 @@ function global:Invoke-WebRequest {
     }
     if (-not $acl.AreAccessRulesProtected) { throw 'Stage ACL was not protected.' }
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    foreach ($rule in $acl.Access) {
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
       if ($rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -ne $sid) { throw 'Stage grants another identity access.' }
     }
   }
   if ($global:Mode -eq 'interrupt' -and $file.EndsWith('.ex5')) {
+    $global:FaultReached = $true
     [IO.File]::WriteAllText($OutFile, 'partial')
     throw 'Synthetic interrupted download.'
   }
@@ -52,12 +57,14 @@ function global:Invoke-WebRequest {
 function global:Get-Process {
   param($ErrorAction)
   $global:ProcessCalls++
-  if ($global:Mode -eq 'process-error') { throw 'Synthetic process enumeration failure.' }
+  if ($global:Mode -eq 'process-error') { $global:FaultReached = $true; throw 'Synthetic process enumeration failure.' }
   if ($global:Mode -eq 'running' -or ($global:Mode -eq 'late-running' -and $global:ProcessCalls -gt 1)) {
+    $global:FaultReached = $true
     return @{ ProcessName = 'terminal64' }
   }
   if ($global:Mode -eq 'occupied' -and $global:ProcessCalls -gt 1) {
     $n = if ($global:Platform -eq 'MT4') { 'MQL4/Experts/FinaticMT4ConnectorEA.ex4' } else { 'MQL5/Experts/FinaticMT5ConnectorEA.ex5' }
+    $global:FaultReached = $true
     $global:Held = [IO.File]::Open((Join-Path $global:DataDirectory $n), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
   }
   return @()
@@ -65,12 +72,13 @@ function global:Get-Process {
 function global:Get-FileHash {
   param($LiteralPath, $Algorithm, $ErrorAction)
   if ($global:Mode -eq 'staged-partial' -and (Split-Path -Leaf $LiteralPath) -like '.finatic-incoming-*') {
+    $global:FaultReached = $true
     [IO.File]::WriteAllText($LiteralPath, 'synthetic partial write')
   }
   $value = Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath -Algorithm $Algorithm
   if ($global:Mode -eq 'postverify' -and -not $global:Corrupted -and $LiteralPath -match 'ConnectorEA\.ex[45]$' -and $LiteralPath.StartsWith($global:DataDirectory)) {
     $backups = @(Get-ChildItem -LiteralPath (Split-Path -Parent $LiteralPath) -Force -Filter '.finatic-backup-*')
-    if ($backups.Count -gt 0) { $global:Corrupted = $true; return @{ Hash = ('0' * 64) } }
+    if ($backups.Count -gt 0) { $global:FaultReached = $true; $global:Corrupted = $true; return @{ Hash = ('0' * 64) } }
   }
   return $value
 }
@@ -104,4 +112,5 @@ try {
   exit 1
 } finally {
   if ($null -ne $global:Held) { $global:Held.Dispose() }
+  if ($global:FaultReached) { [Console]::Error.WriteLine('Synthetic boundary reached: ' + $global:Mode) }
 }
