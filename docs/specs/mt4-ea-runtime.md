@@ -1,12 +1,15 @@
 # MT4 EA runtime contract
 
-Source: `FinaticMT4ConnectorEA.mq4`.
+Source: `MT4ConnectorEA.mq4`.
+
+v1.0.5 uses neutral file and input names. For the one-time v1.0.4 swap, follow
+`docs/runbooks/windows-ea-installer.md`; old saved input presets need manual mapping.
 
 ## Inputs
 
-- `FinaticConnectorId` — UUID from portal `agent_configuration.connector_id`
-- `FinaticConnectorSecret` — one-time secret from connect response
-- `FinaticIngestUrl` — Background base + path prefix from `agent_configuration.ingest_url`
+- `ConnectorId` — UUID from portal `agent_configuration.connector_id`
+- `ConnectorSecret` — one-time secret from connect response
+- `IngestUrl` — Background base + path prefix from `agent_configuration.ingest_url`
 
 ## Loop
 

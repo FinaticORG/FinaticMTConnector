@@ -11,9 +11,9 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'installer-core.ps1')
 try {
-  Invoke-FinaticInstaller @PSBoundParameters | ConvertTo-Json -Compress
+  Invoke-ConnectorInstaller @PSBoundParameters | ConvertTo-Json -Compress
 } catch {
   # Never print paths, release text, terminal/account information or exception data.
-  [Console]::Error.WriteLine('Finatic installer refused or failed. Keep the terminal stopped; inspect the binary and any backup using the recovery runbook before retrying.')
+  [Console]::Error.WriteLine('Connector installer refused or failed. Keep the terminal stopped; inspect the binary and any backup using the recovery runbook before retrying.')
   exit 1
 }

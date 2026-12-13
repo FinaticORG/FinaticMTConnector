@@ -14,24 +14,26 @@ import pytest
 
 ROOT = Path(__file__).parents[2]
 ASSETS = (
-    "FinaticMT4ConnectorEA.ex4",
-    "FinaticMT5ConnectorEA.ex5",
-    "FinaticMT4ConnectorEA.mq4",
-    "FinaticMT5ConnectorEA.mq5",
-    "FinaticMT4ConnectorEA.build.log",
-    "FinaticMT5ConnectorEA.build.log",
+    "MT4ConnectorEA.ex4",
+    "MT5ConnectorEA.ex5",
+    "MT4ConnectorEA.mq4",
+    "MT5ConnectorEA.mq5",
+    "MT4ConnectorEA.build.log",
+    "MT5ConnectorEA.build.log",
     "build-provenance.txt",
     "release-notes.md",
+    "install-ea.ps1",
+    "installer-core.ps1",
 )
 
 
-def bundle(root: Path, tag: str = "v1.0.4", fault: str = "") -> Path:
+def bundle(root: Path, tag: str = "v1.0.5", fault: str = "") -> Path:
     directory = root / tag
     directory.mkdir(parents=True, exist_ok=True)
     for name in ASSETS:
         data = f"synthetic {name} {tag}\n"
         if name.endswith((".mq4", ".mq5")):
-            data = f'#define FINATIC_CONNECTOR_VERSION "{tag[1:]}"\n'
+            data = f'#define CONNECTOR_VERSION "{tag[1:]}"\n'
         if name == "build-provenance.txt":
             data = f"release_tag={tag}\ncommit_sha={'a' * 40}\n"
             if fault == "provenance":
@@ -112,7 +114,7 @@ def terminal(root: Path, platform: str) -> tuple[Path, Path]:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"synthetic unchanged state")
     (experts / "OtherEA.ex4").write_bytes(b"unrelated binary")
-    return data, experts / f"Finatic{platform}ConnectorEA.ex{platform[-1]}"
+    return data, experts / f"{platform}ConnectorEA.ex{platform[-1]}"
 
 
 def snapshot(data: Path) -> dict[str, bytes]:
@@ -128,13 +130,13 @@ def run_installer(
     data: Path,
     platform: str = "MT4",
     *,
-    tag: str = "v1.0.4",
+    tag: str = "v1.0.5",
     installed: str = "",
     mode: str = "normal",
     downgrade: bool = False,
     confirm: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    shell = os.environ.get("FINATIC_TEST_POWERSHELL") or shutil.which("pwsh")
+    shell = os.environ.get("CONNECTOR_TEST_POWERSHELL") or shutil.which("pwsh")
     if not shell:
         assert os.environ.get("CI") != "true", "PowerShell is required in CI"
         pytest.skip("PowerShell not installed")
@@ -166,7 +168,7 @@ def run_installer(
         data
         / ("MQL4" if platform == "MT4" else "MQL5")
         / "Experts"
-        / f"Finatic{platform}ConnectorEA.ex{platform[-1]}"
+        / f"{platform}ConnectorEA.ex{platform[-1]}"
     )
     before_hash = digest(selected) if selected.is_file() else None
     result = subprocess.run(
@@ -200,7 +202,7 @@ def test_install_noop_update_and_explicit_rollback(
 ) -> None:
     fixtures = tmp_path / "fixtures"
     first = bundle(fixtures)
-    newer = bundle(fixtures, "v1.0.5")
+    newer = bundle(fixtures, "v1.0.6")
     data, target = terminal(tmp_path, platform)
     before = snapshot(data)
     result = run_installer(fixtures, data, platform)
@@ -215,26 +217,26 @@ def test_install_noop_update_and_explicit_rollback(
     assert json.loads(result.stdout)["action"] == "noop"
     assert snapshot(data) == unchanged
     result = run_installer(
-        fixtures, data, platform, tag="v1.0.5", installed="v1.0.4"
+        fixtures, data, platform, tag="v1.0.6", installed="v1.0.5"
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["action"] == "updated"
     assert target.read_bytes() == (newer / target.name).read_bytes()
-    backups = list(target.parent.glob(".finatic-backup-*"))
+    backups = list(target.parent.glob(".connector-backup-*"))
     assert len(backups) == 1
     assert backups[0].read_bytes() == (first / target.name).read_bytes()
     updated = snapshot(data)
-    result = run_installer(fixtures, data, platform, installed="v1.0.5")
+    result = run_installer(fixtures, data, platform, installed="v1.0.6")
     assert result.returncode != 0
     assert snapshot(data) == updated
     result = run_installer(
-        fixtures, data, platform, installed="v1.0.5", downgrade=True
+        fixtures, data, platform, installed="v1.0.6", downgrade=True
     )
     assert result.returncode == 0, result.stderr
     assert target.read_bytes() == (first / target.name).read_bytes()
     assert {name: snapshot(data)[name] for name in before} == before
-    assert not list(target.parent.glob(".finatic-incoming-*"))
-    assert not (target.parent / ".finatic-install.lock").exists()
+    assert not list(target.parent.glob(".connector-incoming-*"))
+    assert not (target.parent / ".connector-install.lock").exists()
 
 
 # Bind refusal proof to the actual throwing guard, not a generic nonzero exit.
@@ -334,7 +336,7 @@ def assert_refusal(
 
 
 def assert_noop_baseline(
-    fixtures: Path, data: Path, target: Path, platform: str, tag: str = "v1.0.4"
+    fixtures: Path, data: Path, target: Path, platform: str, tag: str = "v1.0.5"
 ) -> None:
     before = snapshot(data)
     result = run_installer(fixtures, data, platform, tag=tag)
@@ -349,7 +351,7 @@ def assert_noop_baseline(
     evidence = receipt(result)
     assert evidence["failure"] is None, evidence
     assert evidence["faultHits"] == 0, evidence
-    assert evidence["downloads"] == 9, evidence
+    assert evidence["downloads"] == 11, evidence
     assert evidence["processCalls"] == 1, evidence
 
 
@@ -367,12 +369,12 @@ def assert_update_baseline(
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {
         "action": "updated",
-        "version": "v1.0.4",
+        "version": "v1.0.5",
         "platform": platform,
-        "sha256": digest(fixtures / "v1.0.4" / target.name),
+        "sha256": digest(fixtures / "v1.0.5" / target.name),
     }
-    assert digest(selected) == digest(fixtures / "v1.0.4" / target.name)
-    backups = list(selected.parent.glob(".finatic-backup-*"))
+    assert digest(selected) == digest(fixtures / "v1.0.5" / target.name)
+    backups = list(selected.parent.glob(".connector-backup-*"))
     assert len(backups) == 1
     assert digest(backups[0]) == old_hash
     after = snapshot(control)
@@ -385,13 +387,13 @@ def assert_update_baseline(
         for name, value in before.items()
         if name != str(target.relative_to(data))
     }
-    assert not list(selected.parent.glob(".finatic-incoming-*"))
-    assert not (selected.parent / ".finatic-install.lock").exists()
+    assert not list(selected.parent.glob(".connector-incoming-*"))
+    assert not (selected.parent / ".connector-install.lock").exists()
     assert snapshot(data) == before
     evidence = receipt(result)
     assert evidence["failure"] is None, evidence
     assert evidence["faultHits"] == 0, evidence
-    assert evidence["downloads"] == 18, evidence
+    assert evidence["downloads"] == 22, evidence
     assert evidence["processCalls"] == 2, evidence
 
 
@@ -431,8 +433,8 @@ def test_boundary_failure_preserves_verified_old_binary(
     evidence = assert_refusal(result, BOUNDARY_GUARDS[mode], mode)
     assert snapshot(data) == before, result.stderr
     assert digest(target) == old_hash
-    assert not list(target.parent.glob(".finatic-incoming-*"))
-    assert not (target.parent / ".finatic-install.lock").exists()
+    assert not list(target.parent.glob(".connector-incoming-*"))
+    assert not (target.parent / ".connector-install.lock").exists()
     assert evidence["processCalls"] == (
         2 if mode in {"late-running", "occupied", "postverify"} else 1
     ), evidence
@@ -467,7 +469,9 @@ def test_target_and_selection_refusals(
         target.unlink()
         target.mkdir()
     if fault == "existing-lock":
-        (target.parent / ".finatic-install.lock").write_bytes(b"existing owner")
+        (target.parent / ".connector-install.lock").write_bytes(
+            b"existing owner"
+        )
     before = snapshot(data)
     result = run_installer(
         fixtures,
@@ -475,7 +479,7 @@ def test_target_and_selection_refusals(
         ("MT5" if platform == "MT4" else "MT4")
         if fault == "mismatch"
         else platform,
-        tag="v1x0x4" if fault == "bad-tag" else "v1.0.4",
+        tag="v1x0x4" if fault == "bad-tag" else "v1.0.5",
         confirm=fault != "missing-confirmation",
         installed="v1.0.3" if fault == "unknown" else "",
     )
@@ -520,14 +524,14 @@ def test_negative_controls_reject_unrelated_early_failure(
                 data
                 / ("MQL4" if platform == "MT4" else "MQL5")
                 / "Experts"
-                / f"Finatic{platform}ConnectorEA.ex{platform[-1]}"
+                / f"{platform}ConnectorEA.ex{platform[-1]}"
             )
             updating = bool(kwargs.get("installed"))
             if updating:
-                backup = target.parent / ".finatic-backup-sensitivity"
+                backup = target.parent / ".connector-backup-sensitivity"
                 backup.write_bytes(target.read_bytes())
                 target.write_bytes(
-                    (fixtures / "v1.0.4" / target.name).read_bytes()
+                    (fixtures / "v1.0.5" / target.name).read_bytes()
                 )
             return subprocess.CompletedProcess(
                 [],
@@ -535,7 +539,7 @@ def test_negative_controls_reject_unrelated_early_failure(
                 json.dumps(
                     {
                         "action": "updated" if updating else "noop",
-                        "version": kwargs.get("tag", "v1.0.4"),
+                        "version": kwargs.get("tag", "v1.0.5"),
                         "platform": platform,
                         "sha256": digest(target),
                     }
@@ -545,7 +549,7 @@ def test_negative_controls_reject_unrelated_early_failure(
                     {
                         "failure": None,
                         "faultHits": 0,
-                        "downloads": 18 if updating else 9,
+                        "downloads": 22 if updating else 11,
                         "processCalls": 2 if updating else 1,
                     }
                 ),
@@ -625,7 +629,7 @@ def test_reparse_experts_is_refused(tmp_path: Path) -> None:
 def test_non_windows_entrypoint_refuses_before_network(tmp_path: Path) -> None:
     if os.name == "nt":
         pytest.skip("Windows entrypoint exercised by all other fixtures")
-    shell = os.environ.get("FINATIC_TEST_POWERSHELL") or shutil.which("pwsh")
+    shell = os.environ.get("CONNECTOR_TEST_POWERSHELL") or shutil.which("pwsh")
     if not shell:
         pytest.skip("PowerShell not installed")
     result = subprocess.run(
@@ -635,7 +639,7 @@ def test_non_windows_entrypoint_refuses_before_network(tmp_path: Path) -> None:
             "-File",
             str(ROOT / "scripts/install/install-ea.ps1"),
             "-ReleaseTag",
-            "v1.0.4",
+            "v1.0.5",
             "-Platform",
             "MT4",
             "-TerminalDataDirectory",
@@ -647,4 +651,4 @@ def test_non_windows_entrypoint_refuses_before_network(tmp_path: Path) -> None:
         check=False,
     )
     assert result.returncode != 0
-    assert "Finatic installer refused or failed" in result.stderr
+    assert "Connector installer refused or failed" in result.stderr

@@ -21,7 +21,7 @@ and pass/fail evidence in the release ticket.
    the matching released source for audit; do not recompile between checksum
    verification and acceptance.
 2. Configure the staging ingest URL, connector ID, connector secret, and secret
-   version from Finatic Connect. Leave `FinaticSignEnvelopes=true`.
+   version from Finatic Connect. Leave `SignEnvelopes=true` (`FinaticSignEnvelopes` before v1.0.5).
 3. Add the exact ingest scheme and host to **Tools → Options → Expert Advisors
    → Allow WebRequest for listed URL**. MT4 supports standard HTTP/HTTPS ports;
    use the staging HTTPS endpoint rather than a custom port.

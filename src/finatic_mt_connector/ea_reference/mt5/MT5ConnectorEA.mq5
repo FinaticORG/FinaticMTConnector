@@ -1,22 +1,22 @@
-#property version   "1.04"
-#property description "Finatic MT5 Connector v1.0.4 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property version   "1.05"
+#property description "MT5 Connector v1.0.5 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 
-#define FINATIC_CONNECTOR_VERSION "1.0.4"
+#define CONNECTOR_VERSION "1.0.5"
 
-input string FinaticPlatform = "mt5";
-input string FinaticConnectorId = "";
-input string FinaticConnectorSecret = "";
-input string FinaticIngestUrl = "";
-input int    FinaticSigningSchemeVersion = 1;
-input int    FinaticTimestampSkewSeconds = 300;
-input bool   FinaticSnapshotRequired = true;
-input int    FinaticHeartbeatSeconds = 15;
-input int    FinaticSecretVersion = 1;
-input bool   FinaticSignEnvelopes = true;
-input int    FinaticHistoryMaxRows = 1500;
+input string Platform = "mt5";
+input string ConnectorId = "";
+input string ConnectorSecret = "";
+input string IngestUrl = "";
+input int    SigningSchemeVersion = 1;
+input int    TimestampSkewSeconds = 300;
+input bool   SnapshotRequired = true;
+input int    HeartbeatSeconds = 15;
+input int    SecretVersion = 1;
+input bool   SignEnvelopes = true;
+input int    HistoryMaxRows = 1500;
 
-#define FINATIC_MAX_PERSISTED_SEQUENCE 9007199254740991
-#define FINATIC_MAX_RECOVERABLE_SEQUENCE 9007199254740990
+#define CONNECTOR_MAX_PERSISTED_SEQUENCE 9007199254740991
+#define CONNECTOR_MAX_RECOVERABLE_SEQUENCE 9007199254740990
 
 long   g_ingestSequence = 0;
 int    g_sequenceRecoveryCount = 0;
@@ -26,21 +26,21 @@ string g_sequenceStateKey = "";
 
 int OnInit()
   {
-   if(!finaticSequenceRecoveryParserSelfTest())
+   if(!connectorSequenceRecoveryParserSelfTest())
      {
-      Print("Finatic sequence recovery parser self-test failed; connector disabled.");
+      Print("Connector sequence recovery parser self-test failed; connector disabled.");
       return(INIT_FAILED);
      }
-   g_ingestConfigurationValid = finaticValidateIngestConfiguration();
+   g_ingestConfigurationValid = connectorValidateIngestConfiguration();
    if(!g_ingestConfigurationValid)
      return(INIT_FAILED);
-   g_ingestBaseUrl = finaticTrimBaseUrl(FinaticIngestUrl);
-   g_sequenceStateKey = "FINATIC_NEXT_SEQUENCE_" + FinaticConnectorId;
-   finaticRestoreIngestSequence();
-   if(FinaticSnapshotRequired)
-      finaticPushSnapshot();
-   EventSetTimer(FinaticHeartbeatSeconds);
-   Print("Finatic MT5 Connector v1.0.4: timer=", FinaticHeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", FinaticSignEnvelopes);
+   g_ingestBaseUrl = connectorTrimBaseUrl(IngestUrl);
+   g_sequenceStateKey = legacySequencePrefix() + ConnectorId;
+   connectorRestoreIngestSequence();
+   if(SnapshotRequired)
+      connectorPushSnapshot();
+   EventSetTimer(HeartbeatSeconds);
+   Print("MT5 Connector v1.0.5: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
    return(INIT_SUCCEEDED);
   }
 
@@ -57,12 +57,12 @@ void OnTimer()
   {
    if(!g_ingestConfigurationValid)
      return;
-   string responseBody = finaticPostMinimalRoute("heartbeat", "{}");
+   string responseBody = connectorPostMinimalRoute("heartbeat", "{}");
    if(StringLen(responseBody) == 0)
       return;
-   if(finaticResponseRequestsSnapshot(responseBody))
-      finaticPushSnapshot();
-   finaticDrainPendingCommands(responseBody);
+   if(connectorResponseRequestsSnapshot(responseBody))
+      connectorPushSnapshot();
+   connectorDrainPendingCommands(responseBody);
   }
 
 void OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeRequest& request, const MqlTradeResult& result)
@@ -76,36 +76,36 @@ void OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeRequest&
    if(trans.type == TRADE_TRANSACTION_DEAL_ADD &&
       trans.deal_type != DEAL_TYPE_BUY && trans.deal_type != DEAL_TYPE_SELL)
       return;  // balance/credit/fee deals reach ingest through history sync as transactions
-   string eventsJson = "[" + finaticBuildTransactionEventJson(trans) + "]";
+   string eventsJson = "[" + connectorBuildTransactionEventJson(trans) + "]";
    string innerPayload = "{\"events\":" + eventsJson + "}";
-   finaticPostMinimalRoute("events", innerPayload);
+   connectorPostMinimalRoute("events", innerPayload);
   }
 
-bool finaticValidateIngestConfiguration()
+bool connectorValidateIngestConfiguration()
   {
-   if(StringLen(FinaticIngestUrl) < 12)
+   if(StringLen(IngestUrl) < 12)
      {
-      Print("Finatic: set FinaticIngestUrl from the Connect portal.");
+      Print("Connector: set IngestUrl from the Connect portal.");
       return(false);
      }
-   if(StringFind(FinaticIngestUrl, "http://", 0) != 0 && StringFind(FinaticIngestUrl, "https://", 0) != 0)
+   if(StringFind(IngestUrl, "http://", 0) != 0 && StringFind(IngestUrl, "https://", 0) != 0)
      {
-      Print("Finatic: FinaticIngestUrl must start with http:// or https://");
+      Print("Connector: IngestUrl must start with http:// or https://");
       return(false);
      }
-   if(StringLen(FinaticPlatform) < 2)
+   if(StringLen(Platform) < 2)
      return(false);
-   if(FinaticSecretVersion < 1)
+   if(SecretVersion < 1)
       return(false);
-   if(FinaticSignEnvelopes && StringLen(FinaticConnectorSecret) < 8)
+   if(SignEnvelopes && StringLen(ConnectorSecret) < 8)
      {
-      Print("Finatic: signed envelopes require FinaticConnectorSecret.");
+      Print("Connector: signed envelopes require ConnectorSecret.");
       return(false);
      }
    return(true);
   }
 
-string finaticTrimBaseUrl(string baseUrl)
+string connectorTrimBaseUrl(string baseUrl)
   {
    string trimmed = baseUrl;
    StringTrimLeft(trimmed);
@@ -115,37 +115,37 @@ string finaticTrimBaseUrl(string baseUrl)
    return(trimmed);
   }
 
-void finaticRestoreIngestSequence()
+void connectorRestoreIngestSequence()
   {
    if(StringLen(g_sequenceStateKey) < 1 || !GlobalVariableCheck(g_sequenceStateKey))
       return;
    double storedValue = GlobalVariableGet(g_sequenceStateKey);
-   if(storedValue < 0 || storedValue > FINATIC_MAX_PERSISTED_SEQUENCE || MathFloor(storedValue) != storedValue)
+   if(storedValue < 0 || storedValue > CONNECTOR_MAX_PERSISTED_SEQUENCE || MathFloor(storedValue) != storedValue)
      {
-      Print("Finatic sequence state invalid; starting at zero for safe recovery.");
+      Print("Connector sequence state invalid; starting at zero for safe recovery.");
       return;
      }
    g_ingestSequence = (long)storedValue;
   }
 
-void finaticPersistIngestSequence()
+void connectorPersistIngestSequence()
   {
    if(StringLen(g_sequenceStateKey) < 1)
       return;
    if(!GlobalVariableSet(g_sequenceStateKey, (double)g_ingestSequence))
      {
-      Print("Finatic sequence state persistence failed.");
+      Print("Connector sequence state persistence failed.");
       return;
      }
    GlobalVariablesFlush();
   }
 
-string finaticBuildRouteUrl(string routeSuffix)
+string connectorBuildRouteUrl(string routeSuffix)
   {
    return(g_ingestBaseUrl + "/" + routeSuffix);
   }
 
-string finaticJsonEscape(string value)
+string connectorJsonEscape(string value)
   {
    string out = value;
    StringReplace(out, "\\", "\\\\");
@@ -153,7 +153,7 @@ string finaticJsonEscape(string value)
    return(out);
   }
 
-string finaticMt5OrderTypeName(long orderType)
+string connectorMt5OrderTypeName(long orderType)
   {
    if(orderType == ORDER_TYPE_BUY_LIMIT || orderType == ORDER_TYPE_SELL_LIMIT)
       return("limit");
@@ -164,7 +164,7 @@ string finaticMt5OrderTypeName(long orderType)
    return("market");
   }
 
-string finaticMt5OrderSide(long orderType)
+string connectorMt5OrderSide(long orderType)
   {
    if(orderType == ORDER_TYPE_SELL || orderType == ORDER_TYPE_SELL_LIMIT ||
       orderType == ORDER_TYPE_SELL_STOP || orderType == ORDER_TYPE_SELL_STOP_LIMIT)
@@ -172,7 +172,7 @@ string finaticMt5OrderSide(long orderType)
    return("buy");
   }
 
-string finaticMt5OrderStateName(long orderState)
+string connectorMt5OrderStateName(long orderState)
   {
    if(orderState == ORDER_STATE_CANCELED)
       return("cancelled");
@@ -183,7 +183,7 @@ string finaticMt5OrderStateName(long orderState)
    return("new");
   }
 
-string finaticMt5DealSide(long dealType)
+string connectorMt5DealSide(long dealType)
   {
    // Deals carry DEAL_TYPE_*; trans.order_type is not filled for DEAL_ADD.
    if(dealType == DEAL_TYPE_SELL)
@@ -191,7 +191,7 @@ string finaticMt5DealSide(long dealType)
    return("buy");
   }
 
-string finaticMt5TerminalOrderStatus(long orderState)
+string connectorMt5TerminalOrderStatus(long orderState)
   {
    // ORDER_DELETE fires whenever an order leaves the active list, filled or not.
    if(orderState == ORDER_STATE_FILLED)
@@ -205,7 +205,7 @@ string finaticMt5TerminalOrderStatus(long orderState)
    return("cancelled");
   }
 
-long finaticServerUtcOffsetSeconds()
+long connectorServerUtcOffsetSeconds()
   {
    // Trade-server time minus UTC, rounded to 15 minutes (server zones are whole quarters).
    long rawOffset = (long)TimeTradeServer() - (long)TimeGMT();
@@ -213,18 +213,18 @@ long finaticServerUtcOffsetSeconds()
    return(quarters * 900);
   }
 
-string finaticUtcIso(datetime serverTime)
+string connectorUtcIso(datetime serverTime)
   {
    // MQL datetimes are trade-server wall clock; ingest expects UTC.
    if(serverTime <= 0)
       return("");
    MqlDateTime parts;
-   TimeToStruct((datetime)((long)serverTime - finaticServerUtcOffsetSeconds()), parts);
+   TimeToStruct((datetime)((long)serverTime - connectorServerUtcOffsetSeconds()), parts);
    return(StringFormat("%04d-%02d-%02dT%02d:%02d:%02dZ",
                        parts.year, parts.mon, parts.day, parts.hour, parts.min, parts.sec));
   }
 
-string finaticAccountTradeModeName(ENUM_ACCOUNT_TRADE_MODE tradeMode)
+string connectorAccountTradeModeName(ENUM_ACCOUNT_TRADE_MODE tradeMode)
   {
    // Snapshot accounts[].trade_mode: Core stores demo and contest as paper.
    if(tradeMode == ACCOUNT_TRADE_MODE_DEMO)
@@ -236,17 +236,17 @@ string finaticAccountTradeModeName(ENUM_ACCOUNT_TRADE_MODE tradeMode)
    return("");
   }
 
-string finaticBuildSnapshotInnerPayload()
+string connectorBuildSnapshotInnerPayload()
   {
    string login = IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN));
-   string currency = finaticJsonEscape(AccountInfoString(ACCOUNT_CURRENCY));
+   string currency = connectorJsonEscape(AccountInfoString(ACCOUNT_CURRENCY));
    double balance = AccountInfoDouble(ACCOUNT_BALANCE);
    double equity = AccountInfoDouble(ACCOUNT_EQUITY);
    double margin = AccountInfoDouble(ACCOUNT_MARGIN);
    double freeMargin = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
    // Paper vs live comes from the terminal's trade mode, never a guess.
-   string server = finaticJsonEscape(AccountInfoString(ACCOUNT_SERVER));
-   string tradeMode = finaticAccountTradeModeName(
+   string server = connectorJsonEscape(AccountInfoString(ACCOUNT_SERVER));
+   string tradeMode = connectorAccountTradeModeName(
       (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE)
    );
 
@@ -269,7 +269,7 @@ string finaticBuildSnapshotInnerPayload()
          continue;
       if(StringLen(positionsJson) > 1)
          positionsJson += ",";
-      string symbol = finaticJsonEscape(PositionGetString(POSITION_SYMBOL));
+      string symbol = connectorJsonEscape(PositionGetString(POSITION_SYMBOL));
       double volume = PositionGetDouble(POSITION_VOLUME);
       double priceOpen = PositionGetDouble(POSITION_PRICE_OPEN);
       double stopLoss = PositionGetDouble(POSITION_SL);
@@ -279,7 +279,7 @@ string finaticBuildSnapshotInnerPayload()
       datetime openTime = (datetime)PositionGetInteger(POSITION_TIME);
       positionsJson +=
          "{\"position_id\":\"" + IntegerToString((long)ticket) +
-         "\",\"time_open\":\"" + finaticUtcIso(openTime) +
+         "\",\"time_open\":\"" + connectorUtcIso(openTime) +
          "\",\"symbol\":\"" + symbol +
          "\",\"volume\":" + DoubleToString(volume, 4) +
          ",\"price_open\":" + DoubleToString(priceOpen, 5) +
@@ -299,7 +299,7 @@ string finaticBuildSnapshotInnerPayload()
          continue;
       if(StringLen(ordersJson) > 1)
          ordersJson += ",";
-      string orderSymbol = finaticJsonEscape(OrderGetString(ORDER_SYMBOL));
+      string orderSymbol = connectorJsonEscape(OrderGetString(ORDER_SYMBOL));
       double orderVolume = OrderGetDouble(ORDER_VOLUME_CURRENT);
       long orderType = (long)OrderGetInteger(ORDER_TYPE);
       long orderState = (long)OrderGetInteger(ORDER_STATE);
@@ -323,12 +323,12 @@ string finaticBuildSnapshotInnerPayload()
          "{\"order_id\":\"" + IntegerToString((long)orderTicket) +
          "\",\"symbol\":\"" + orderSymbol +
          "\",\"volume_current\":" + DoubleToString(orderVolume, 4) +
-         ",\"order_type\":\"" + finaticMt5OrderTypeName(orderType) +
-         "\",\"side\":\"" + finaticMt5OrderSide(orderType) +
-         "\",\"status\":\"" + finaticMt5OrderStateName(orderState) +
+         ",\"order_type\":\"" + connectorMt5OrderTypeName(orderType) +
+         "\",\"side\":\"" + connectorMt5OrderSide(orderType) +
+         "\",\"status\":\"" + connectorMt5OrderStateName(orderState) +
          "\",\"limit_price\":" + DoubleToString(limitPrice, 5) +
          ",\"stop_price\":" + DoubleToString(stopPrice, 5) +
-         ",\"time_setup\":\"" + finaticUtcIso(setupTime) +
+         ",\"time_setup\":\"" + connectorUtcIso(setupTime) +
          "\",\"login\":\"" + login + "\"}";
      }
    ordersJson += "]";
@@ -341,24 +341,24 @@ string finaticBuildSnapshotInnerPayload()
    );
   }
 
-void finaticPushSnapshot()
+void connectorPushSnapshot()
   {
-   string innerPayload = finaticBuildSnapshotInnerPayload();
-   string responseBody = finaticPostMinimalRoute("snapshot", innerPayload);
+   string innerPayload = connectorBuildSnapshotInnerPayload();
+   string responseBody = connectorPostMinimalRoute("snapshot", innerPayload);
    // sync_history is enqueued on snapshot ingest; drain here (not only heartbeat).
    if(StringLen(responseBody) > 0)
-      finaticDrainPendingCommands(responseBody);
+      connectorDrainPendingCommands(responseBody);
   }
 
-string finaticBuildTransactionEventJson(const MqlTradeTransaction& trans)
+string connectorBuildTransactionEventJson(const MqlTradeTransaction& trans)
   {
    string login = IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN));
    if(trans.type == TRADE_TRANSACTION_DEAL_ADD)
      {
-      string symbol = finaticJsonEscape(trans.symbol);
+      string symbol = connectorJsonEscape(trans.symbol);
       string dealTime = "";
       if(HistoryDealSelect(trans.deal))
-         dealTime = finaticUtcIso((datetime)HistoryDealGetInteger(trans.deal, DEAL_TIME));
+         dealTime = connectorUtcIso((datetime)HistoryDealGetInteger(trans.deal, DEAL_TIME));
       return(
          "{\"event_type\":\"order.fill\",\"payload\":{\"deal_id\":\"" + IntegerToString((long)trans.deal) +
          "\",\"order_id\":\"" + IntegerToString((long)trans.order) +
@@ -366,30 +366,30 @@ string finaticBuildTransactionEventJson(const MqlTradeTransaction& trans)
          "\",\"symbol\":\"" + symbol +
          "\",\"volume\":" + DoubleToString(trans.volume, 4) +
          ",\"price\":" + DoubleToString(trans.price, 5) +
-         ",\"side\":\"" + finaticMt5DealSide((long)trans.deal_type) +
+         ",\"side\":\"" + connectorMt5DealSide((long)trans.deal_type) +
          "\",\"deal_type\":" + IntegerToString((long)trans.deal_type) +
          ",\"time\":\"" + dealTime +
          "\",\"login\":\"" + login + "\"}}"
       );
      }
-   string side = finaticMt5OrderSide((long)trans.order_type);
+   string side = connectorMt5OrderSide((long)trans.order_type);
    string status = "new";
    if(trans.type == TRADE_TRANSACTION_ORDER_DELETE)
-      status = finaticMt5TerminalOrderStatus((long)trans.order_state);
-   string symbol2 = finaticJsonEscape(trans.symbol);
+      status = connectorMt5TerminalOrderStatus((long)trans.order_state);
+   string symbol2 = connectorJsonEscape(trans.symbol);
    return(
       "{\"event_type\":\"order.upsert\",\"payload\":{\"order_id\":\"" + IntegerToString((long)trans.order) +
       "\",\"symbol\":\"" + symbol2 +
       "\",\"side\":\"" + side +
       "\",\"status\":\"" + status +
-      "\",\"order_type\":\"" + finaticMt5OrderTypeName((long)trans.order_type) +
+      "\",\"order_type\":\"" + connectorMt5OrderTypeName((long)trans.order_type) +
       "\",\"limit_price\":" + DoubleToString(trans.price, 5) +
       ",\"volume\":" + DoubleToString(trans.volume, 4) +
       ",\"login\":\"" + login + "\"}}"
    );
   }
 
-bool finaticResponseRequestsSnapshot(string responseBody)
+bool connectorResponseRequestsSnapshot(string responseBody)
   {
    return(
       StringFind(responseBody, "\"should_send_snapshot\":true", 0) >= 0 ||
@@ -397,7 +397,7 @@ bool finaticResponseRequestsSnapshot(string responseBody)
    );
   }
 
-int finaticExtractJsonIntField(string jsonObjectText, string fieldName, int defaultValue)
+int connectorExtractJsonIntField(string jsonObjectText, string fieldName, int defaultValue)
   {
    string needle = "\"" + fieldName + "\":";
    int needlePosition = StringFind(jsonObjectText, needle, 0);
@@ -408,24 +408,24 @@ int finaticExtractJsonIntField(string jsonObjectText, string fieldName, int defa
    return((int)StringToInteger(tail));
   }
 
-void finaticExecuteSyncHistoryCommand(string commandObject)
+void connectorExecuteSyncHistoryCommand(string commandObject)
   {
    bool initialSync = (StringFind(commandObject, "\"initial\":true", 0) >= 0);
-   int maxRows = finaticExtractJsonIntField(commandObject, "max_rows", FinaticHistoryMaxRows);
+   int maxRows = connectorExtractJsonIntField(commandObject, "max_rows", HistoryMaxRows);
    if(maxRows < 100)
       maxRows = 100;
    if(maxRows > 3000)
       maxRows = 3000;
-   int lookbackDays = finaticExtractJsonIntField(commandObject, "lookback_days", 3);
+   int lookbackDays = connectorExtractJsonIntField(commandObject, "lookback_days", 3);
    if(lookbackDays < 1)
       lookbackDays = 1;
    if(lookbackDays > 365)
       lookbackDays = 365;
-   string historyPhase = finaticExtractJsonStringField(commandObject, "history_phase");
+   string historyPhase = connectorExtractJsonStringField(commandObject, "history_phase");
    if(StringLen(historyPhase) < 1)
       historyPhase = "deals";
-   int dealOffset = finaticExtractJsonIntField(commandObject, "deal_offset", 0);
-   int orderOffset = finaticExtractJsonIntField(commandObject, "order_offset", 0);
+   int dealOffset = connectorExtractJsonIntField(commandObject, "deal_offset", 0);
+   int orderOffset = connectorExtractJsonIntField(commandObject, "order_offset", 0);
    datetime toTime = TimeCurrent();
    datetime fromTime = initialSync ? (datetime)0 : (toTime - (datetime)(lookbackDays * 86400));
    string login = IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN));
@@ -464,7 +464,7 @@ void finaticExecuteSyncHistoryCommand(string commandObject)
                continue;
             if(dealRows > 0)
                dealsJson += ",";
-            string symbol = finaticJsonEscape(HistoryDealGetString(ticket, DEAL_SYMBOL));
+            string symbol = connectorJsonEscape(HistoryDealGetString(ticket, DEAL_SYMBOL));
             dealsJson +=
                "{\"deal_id\":\"" + IntegerToString((long)ticket) +
                "\",\"order_id\":\"" + IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_ORDER)) +
@@ -473,8 +473,8 @@ void finaticExecuteSyncHistoryCommand(string commandObject)
                ",\"price\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_PRICE), 5) +
                ",\"deal_type\":" + IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_TYPE)) +
                ",\"profit\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_PROFIT), 2) +
-               ",\"comment\":\"" + finaticJsonEscape(HistoryDealGetString(ticket, DEAL_COMMENT)) +
-               "\",\"time\":\"" + finaticUtcIso((datetime)HistoryDealGetInteger(ticket, DEAL_TIME)) +
+               ",\"comment\":\"" + connectorJsonEscape(HistoryDealGetString(ticket, DEAL_COMMENT)) +
+               "\",\"time\":\"" + connectorUtcIso((datetime)HistoryDealGetInteger(ticket, DEAL_TIME)) +
                "\",\"login\":\"" + login + "\"}";
             dealRows++;
            }
@@ -490,13 +490,13 @@ void finaticExecuteSyncHistoryCommand(string commandObject)
                continue;
             if(orderRows > 0)
                ordersJson += ",";
-            string orderSymbol = finaticJsonEscape(HistoryOrderGetString(orderTicket, ORDER_SYMBOL));
+            string orderSymbol = connectorJsonEscape(HistoryOrderGetString(orderTicket, ORDER_SYMBOL));
             long orderType = HistoryOrderGetInteger(orderTicket, ORDER_TYPE);
             ordersJson +=
                "{\"order_id\":\"" + IntegerToString((long)orderTicket) +
                "\",\"symbol\":\"" + orderSymbol +
-               "\",\"side\":\"" + finaticMt5OrderSide(orderType) +
-               "\",\"status\":\"filled\",\"order_type\":\"" + finaticMt5OrderTypeName(orderType) +
+               "\",\"side\":\"" + connectorMt5OrderSide(orderType) +
+               "\",\"status\":\"filled\",\"order_type\":\"" + connectorMt5OrderTypeName(orderType) +
                "\",\"limit_price\":" + DoubleToString(HistoryOrderGetDouble(orderTicket, ORDER_PRICE_OPEN), 5) +
                ",\"volume_current\":" + DoubleToString(HistoryOrderGetDouble(orderTicket, ORDER_VOLUME_CURRENT), 4) +
                ",\"login\":\"" + login + "\"}";
@@ -514,7 +514,7 @@ void finaticExecuteSyncHistoryCommand(string commandObject)
                continue;
             if(dealRows > 0)
                dealsJson += ",";
-            string symbol = finaticJsonEscape(HistoryDealGetString(ticket, DEAL_SYMBOL));
+            string symbol = connectorJsonEscape(HistoryDealGetString(ticket, DEAL_SYMBOL));
             dealsJson +=
                "{\"deal_id\":\"" + IntegerToString((long)ticket) +
                "\",\"order_id\":\"" + IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_ORDER)) +
@@ -523,8 +523,8 @@ void finaticExecuteSyncHistoryCommand(string commandObject)
                ",\"price\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_PRICE), 5) +
                ",\"deal_type\":" + IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_TYPE)) +
                ",\"profit\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_PROFIT), 2) +
-               ",\"comment\":\"" + finaticJsonEscape(HistoryDealGetString(ticket, DEAL_COMMENT)) +
-               "\",\"time\":\"" + finaticUtcIso((datetime)HistoryDealGetInteger(ticket, DEAL_TIME)) +
+               ",\"comment\":\"" + connectorJsonEscape(HistoryDealGetString(ticket, DEAL_COMMENT)) +
+               "\",\"time\":\"" + connectorUtcIso((datetime)HistoryDealGetInteger(ticket, DEAL_TIME)) +
                "\",\"login\":\"" + login + "\"}";
             dealRows++;
            }
@@ -536,13 +536,13 @@ void finaticExecuteSyncHistoryCommand(string commandObject)
                continue;
             if(orderRows > 0)
                ordersJson += ",";
-            string orderSymbol = finaticJsonEscape(HistoryOrderGetString(orderTicket, ORDER_SYMBOL));
+            string orderSymbol = connectorJsonEscape(HistoryOrderGetString(orderTicket, ORDER_SYMBOL));
             long orderType = HistoryOrderGetInteger(orderTicket, ORDER_TYPE);
             ordersJson +=
                "{\"order_id\":\"" + IntegerToString((long)orderTicket) +
                "\",\"symbol\":\"" + orderSymbol +
-               "\",\"side\":\"" + finaticMt5OrderSide(orderType) +
-               "\",\"status\":\"filled\",\"order_type\":\"" + finaticMt5OrderTypeName(orderType) +
+               "\",\"side\":\"" + connectorMt5OrderSide(orderType) +
+               "\",\"status\":\"filled\",\"order_type\":\"" + connectorMt5OrderTypeName(orderType) +
                "\",\"limit_price\":" + DoubleToString(HistoryOrderGetDouble(orderTicket, ORDER_PRICE_OPEN), 5) +
                ",\"volume_current\":" + DoubleToString(HistoryOrderGetDouble(orderTicket, ORDER_VOLUME_CURRENT), 4) +
                ",\"login\":\"" + login + "\"}";
@@ -579,8 +579,8 @@ void finaticExecuteSyncHistoryCommand(string commandObject)
       ",\"orders\":" + ordersJson + "}";
    string innerPayload =
       "{\"events\":[{\"event_type\":\"history.batch\",\"payload\":{\"history\":" + historyPayload + "}}]}";
-   finaticPostMinimalRoute("events", innerPayload);
-   string commandIdentifier = finaticExtractJsonStringField(commandObject, "command_id");
+   connectorPostMinimalRoute("events", innerPayload);
+   string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
    if(StringLen(commandIdentifier) > 0)
      {
       string resultPayload =
@@ -590,13 +590,13 @@ void finaticExecuteSyncHistoryCommand(string commandObject)
          ",\"history_phase\":\"" + historyPhase +
          "\",\"has_more_deals\":" + (hasMoreDeals ? "true" : "false") +
          ",\"has_more_orders\":" + (hasMoreOrders ? "true" : "false") + "}}";
-      finaticPostMinimalRoute("command-result", resultPayload);
+      connectorPostMinimalRoute("command-result", resultPayload);
      }
   }
 
-#define FINATIC_EA_MAGIC 26071201
+#define CONNECTOR_EA_MAGIC 26071201
 
-string finaticExtractBalancedJsonObject(string text, int startPosition)
+string connectorExtractBalancedJsonObject(string text, int startPosition)
   {
    if(startPosition < 0 || startPosition >= StringLen(text))
       return("");
@@ -631,7 +631,7 @@ string finaticExtractBalancedJsonObject(string text, int startPosition)
    return("");
   }
 
-int finaticSkipJsonWhitespace(string text, int position)
+int connectorSkipJsonWhitespace(string text, int position)
   {
    while(position < StringLen(text))
      {
@@ -643,12 +643,12 @@ int finaticSkipJsonWhitespace(string text, int position)
    return(position);
   }
 
-bool finaticIsJsonDigit(ushort character)
+bool connectorIsJsonDigit(ushort character)
   {
    return(character >= '0' && character <= '9');
   }
 
-bool finaticIsJsonHexDigit(ushort character)
+bool connectorIsJsonHexDigit(ushort character)
   {
    return(
       (character >= '0' && character <= '9') ||
@@ -657,7 +657,7 @@ bool finaticIsJsonHexDigit(ushort character)
    );
   }
 
-int finaticSkipJsonStringToken(string text, int quotePosition)
+int connectorSkipJsonStringToken(string text, int quotePosition)
   {
    if(quotePosition >= StringLen(text) || StringGetCharacter(text, quotePosition) != '"')
       return(-1);
@@ -685,7 +685,7 @@ int finaticSkipJsonStringToken(string text, int quotePosition)
       for(int unicodeOffset = 1; unicodeOffset <= 4; unicodeOffset++)
         {
          ushort hexCharacter = StringGetCharacter(text, stringIndex + unicodeOffset);
-         if(!finaticIsJsonHexDigit(hexCharacter))
+         if(!connectorIsJsonHexDigit(hexCharacter))
             return(-1);
         }
       stringIndex += 4;
@@ -693,7 +693,7 @@ int finaticSkipJsonStringToken(string text, int quotePosition)
    return(-1);
   }
 
-int finaticSkipJsonNumberToken(string text, int numberPosition)
+int connectorSkipJsonNumberToken(string text, int numberPosition)
   {
    int numberLength = StringLen(text);
    int numberIndex = numberPosition;
@@ -707,7 +707,7 @@ int finaticSkipJsonNumberToken(string text, int numberPosition)
    else if(firstDigit >= '1' && firstDigit <= '9')
      {
       numberIndex++;
-      while(numberIndex < numberLength && finaticIsJsonDigit(StringGetCharacter(text, numberIndex)))
+      while(numberIndex < numberLength && connectorIsJsonDigit(StringGetCharacter(text, numberIndex)))
          numberIndex++;
      }
    else
@@ -716,7 +716,7 @@ int finaticSkipJsonNumberToken(string text, int numberPosition)
      {
       numberIndex++;
       int fractionStart = numberIndex;
-      while(numberIndex < numberLength && finaticIsJsonDigit(StringGetCharacter(text, numberIndex)))
+      while(numberIndex < numberLength && connectorIsJsonDigit(StringGetCharacter(text, numberIndex)))
          numberIndex++;
       if(numberIndex == fractionStart)
          return(-1);
@@ -733,7 +733,7 @@ int finaticSkipJsonNumberToken(string text, int numberPosition)
       )
          numberIndex++;
       int exponentStart = numberIndex;
-      while(numberIndex < numberLength && finaticIsJsonDigit(StringGetCharacter(text, numberIndex)))
+      while(numberIndex < numberLength && connectorIsJsonDigit(StringGetCharacter(text, numberIndex)))
          numberIndex++;
       if(numberIndex == exponentStart)
          return(-1);
@@ -741,36 +741,36 @@ int finaticSkipJsonNumberToken(string text, int numberPosition)
    return(numberIndex);
   }
 
-int finaticSkipJsonValueAtDepth(string text, int valuePosition, int depth)
+int connectorSkipJsonValueAtDepth(string text, int valuePosition, int depth)
   {
    if(depth > 32)
       return(-1);
-   int position = finaticSkipJsonWhitespace(text, valuePosition);
+   int position = connectorSkipJsonWhitespace(text, valuePosition);
    if(position >= StringLen(text))
       return(-1);
    ushort firstCharacter = StringGetCharacter(text, position);
    if(firstCharacter == '"')
-      return(finaticSkipJsonStringToken(text, position));
+      return(connectorSkipJsonStringToken(text, position));
    if(firstCharacter == '{')
      {
-      int objectPosition = finaticSkipJsonWhitespace(text, position + 1);
+      int objectPosition = connectorSkipJsonWhitespace(text, position + 1);
       if(objectPosition < StringLen(text) && StringGetCharacter(text, objectPosition) == '}')
          return(objectPosition + 1);
       while(objectPosition < StringLen(text))
         {
-         int objectKeyEnd = finaticSkipJsonStringToken(text, objectPosition);
+         int objectKeyEnd = connectorSkipJsonStringToken(text, objectPosition);
          if(objectKeyEnd < 0)
             return(-1);
-         int objectColonPosition = finaticSkipJsonWhitespace(text, objectKeyEnd);
+         int objectColonPosition = connectorSkipJsonWhitespace(text, objectKeyEnd);
          if(
             objectColonPosition >= StringLen(text) ||
             StringGetCharacter(text, objectColonPosition) != ':'
          )
             return(-1);
-         int objectValueEnd = finaticSkipJsonValueAtDepth(text, objectColonPosition + 1, depth + 1);
+         int objectValueEnd = connectorSkipJsonValueAtDepth(text, objectColonPosition + 1, depth + 1);
          if(objectValueEnd < 0)
             return(-1);
-         objectPosition = finaticSkipJsonWhitespace(text, objectValueEnd);
+         objectPosition = connectorSkipJsonWhitespace(text, objectValueEnd);
          if(objectPosition >= StringLen(text))
             return(-1);
          ushort objectDelimiter = StringGetCharacter(text, objectPosition);
@@ -778,7 +778,7 @@ int finaticSkipJsonValueAtDepth(string text, int valuePosition, int depth)
             return(objectPosition + 1);
          if(objectDelimiter != ',')
             return(-1);
-         objectPosition = finaticSkipJsonWhitespace(text, objectPosition + 1);
+         objectPosition = connectorSkipJsonWhitespace(text, objectPosition + 1);
          if(objectPosition >= StringLen(text) || StringGetCharacter(text, objectPosition) == '}')
             return(-1);
         }
@@ -786,15 +786,15 @@ int finaticSkipJsonValueAtDepth(string text, int valuePosition, int depth)
      }
    if(firstCharacter == '[')
      {
-      int arrayPosition = finaticSkipJsonWhitespace(text, position + 1);
+      int arrayPosition = connectorSkipJsonWhitespace(text, position + 1);
       if(arrayPosition < StringLen(text) && StringGetCharacter(text, arrayPosition) == ']')
          return(arrayPosition + 1);
       while(arrayPosition < StringLen(text))
         {
-         int arrayValueEnd = finaticSkipJsonValueAtDepth(text, arrayPosition, depth + 1);
+         int arrayValueEnd = connectorSkipJsonValueAtDepth(text, arrayPosition, depth + 1);
          if(arrayValueEnd < 0)
             return(-1);
-         arrayPosition = finaticSkipJsonWhitespace(text, arrayValueEnd);
+         arrayPosition = connectorSkipJsonWhitespace(text, arrayValueEnd);
          if(arrayPosition >= StringLen(text))
             return(-1);
          ushort arrayDelimiter = StringGetCharacter(text, arrayPosition);
@@ -802,7 +802,7 @@ int finaticSkipJsonValueAtDepth(string text, int valuePosition, int depth)
             return(arrayPosition + 1);
          if(arrayDelimiter != ',')
             return(-1);
-         arrayPosition = finaticSkipJsonWhitespace(text, arrayPosition + 1);
+         arrayPosition = connectorSkipJsonWhitespace(text, arrayPosition + 1);
          if(arrayPosition >= StringLen(text) || StringGetCharacter(text, arrayPosition) == ']')
             return(-1);
         }
@@ -812,21 +812,21 @@ int finaticSkipJsonValueAtDepth(string text, int valuePosition, int depth)
       return(position + 4);
    if(StringSubstr(text, position, 5) == "false")
       return(position + 5);
-   return(finaticSkipJsonNumberToken(text, position));
+   return(connectorSkipJsonNumberToken(text, position));
   }
 
-int finaticSkipJsonValue(string text, int valuePosition)
+int connectorSkipJsonValue(string text, int valuePosition)
   {
-   return(finaticSkipJsonValueAtDepth(text, valuePosition, 0));
+   return(connectorSkipJsonValueAtDepth(text, valuePosition, 0));
   }
 
-bool finaticFindDirectJsonFieldValue(
+bool connectorFindDirectJsonFieldValue(
    string jsonObjectText,
    string fieldName,
    int &valuePosition
 )
   {
-   int position = finaticSkipJsonWhitespace(jsonObjectText, 0);
+   int position = connectorSkipJsonWhitespace(jsonObjectText, 0);
    if(position >= StringLen(jsonObjectText) || StringGetCharacter(jsonObjectText, position) != '{')
       return(false);
    position++;
@@ -834,12 +834,12 @@ bool finaticFindDirectJsonFieldValue(
    int fieldPosition = -1;
    while(position < StringLen(jsonObjectText))
      {
-      position = finaticSkipJsonWhitespace(jsonObjectText, position);
+      position = connectorSkipJsonWhitespace(jsonObjectText, position);
       if(position >= StringLen(jsonObjectText))
          return(false);
       if(StringGetCharacter(jsonObjectText, position) == '}')
         {
-         int trailingPosition = finaticSkipJsonWhitespace(jsonObjectText, position + 1);
+         int trailingPosition = connectorSkipJsonWhitespace(jsonObjectText, position + 1);
          if(trailingPosition != StringLen(jsonObjectText))
             return(false);
          if(fieldFound)
@@ -849,17 +849,17 @@ bool finaticFindDirectJsonFieldValue(
       if(StringGetCharacter(jsonObjectText, position) != '"')
          return(false);
       int keyStart = position + 1;
-      int keyTokenEnd = finaticSkipJsonStringToken(jsonObjectText, position);
+      int keyTokenEnd = connectorSkipJsonStringToken(jsonObjectText, position);
       if(keyTokenEnd < 0)
          return(false);
       string key = StringSubstr(jsonObjectText, keyStart, keyTokenEnd - keyStart - 1);
       if(StringFind(key, "\\") >= 0)
          return(false);
-      int colonPosition = finaticSkipJsonWhitespace(jsonObjectText, keyTokenEnd);
+      int colonPosition = connectorSkipJsonWhitespace(jsonObjectText, keyTokenEnd);
       if(colonPosition >= StringLen(jsonObjectText) || StringGetCharacter(jsonObjectText, colonPosition) != ':')
          return(false);
-      int directValuePosition = finaticSkipJsonWhitespace(jsonObjectText, colonPosition + 1);
-      int valueEnd = finaticSkipJsonValue(jsonObjectText, directValuePosition);
+      int directValuePosition = connectorSkipJsonWhitespace(jsonObjectText, colonPosition + 1);
+      int valueEnd = connectorSkipJsonValue(jsonObjectText, directValuePosition);
       if(valueEnd < 0)
          return(false);
       if(key == fieldName)
@@ -869,13 +869,13 @@ bool finaticFindDirectJsonFieldValue(
          fieldFound = true;
          fieldPosition = directValuePosition;
         }
-      position = finaticSkipJsonWhitespace(jsonObjectText, valueEnd);
+      position = connectorSkipJsonWhitespace(jsonObjectText, valueEnd);
       if(position >= StringLen(jsonObjectText))
          return(false);
       ushort delimiter = StringGetCharacter(jsonObjectText, position);
       if(delimiter == '}')
         {
-         int trailingPositionAfterField = finaticSkipJsonWhitespace(jsonObjectText, position + 1);
+         int trailingPositionAfterField = connectorSkipJsonWhitespace(jsonObjectText, position + 1);
          if(trailingPositionAfterField != StringLen(jsonObjectText))
             return(false);
          if(fieldFound)
@@ -889,31 +889,31 @@ bool finaticFindDirectJsonFieldValue(
    return(false);
   }
 
-bool finaticIsExactJsonObject(string text)
+bool connectorIsExactJsonObject(string text)
   {
-   int objectStart = finaticSkipJsonWhitespace(text, 0);
+   int objectStart = connectorSkipJsonWhitespace(text, 0);
    if(objectStart >= StringLen(text) || StringGetCharacter(text, objectStart) != '{')
       return(false);
-   int objectEnd = finaticSkipJsonValue(text, objectStart);
+   int objectEnd = connectorSkipJsonValue(text, objectStart);
    if(objectEnd < 0)
       return(false);
-   return(finaticSkipJsonWhitespace(text, objectEnd) == StringLen(text));
+   return(connectorSkipJsonWhitespace(text, objectEnd) == StringLen(text));
   }
 
-string finaticExtractJsonObjectField(string jsonObjectText, string fieldName)
+string connectorExtractJsonObjectField(string jsonObjectText, string fieldName)
   {
    int objectStart = -1;
-   if(!finaticFindDirectJsonFieldValue(jsonObjectText, fieldName, objectStart))
+   if(!connectorFindDirectJsonFieldValue(jsonObjectText, fieldName, objectStart))
       return("");
    if(objectStart >= StringLen(jsonObjectText) || StringGetCharacter(jsonObjectText, objectStart) != '{')
       return("");
-   int objectEnd = finaticSkipJsonValue(jsonObjectText, objectStart);
+   int objectEnd = connectorSkipJsonValue(jsonObjectText, objectStart);
    if(objectEnd < 0)
       return("");
    return(StringSubstr(jsonObjectText, objectStart, objectEnd - objectStart));
   }
 
-bool finaticExtractJsonNonnegativeIntegerField(
+bool connectorExtractJsonNonnegativeIntegerField(
    string jsonObjectText,
    string fieldName,
    long maximumValue,
@@ -921,7 +921,7 @@ bool finaticExtractJsonNonnegativeIntegerField(
 )
   {
    int valuePosition = -1;
-   if(!finaticFindDirectJsonFieldValue(jsonObjectText, fieldName, valuePosition))
+   if(!connectorFindDirectJsonFieldValue(jsonObjectText, fieldName, valuePosition))
       return(false);
    if(valuePosition >= StringLen(jsonObjectText))
       return(false);
@@ -946,7 +946,7 @@ bool finaticExtractJsonNonnegativeIntegerField(
    if(hasLeadingZero && digitCount > 1)
       return(false);
 
-   valuePosition = finaticSkipJsonWhitespace(jsonObjectText, valuePosition);
+   valuePosition = connectorSkipJsonWhitespace(jsonObjectText, valuePosition);
    if(valuePosition >= StringLen(jsonObjectText))
       return(false);
    ushort delimiter = StringGetCharacter(jsonObjectText, valuePosition);
@@ -956,7 +956,7 @@ bool finaticExtractJsonNonnegativeIntegerField(
    return(true);
   }
 
-double finaticExtractJsonDoubleField(string jsonObjectText, string fieldName, double defaultValue)
+double connectorExtractJsonDoubleField(string jsonObjectText, string fieldName, double defaultValue)
   {
    string needle = "\"" + fieldName + "\":";
    int needlePosition = StringFind(jsonObjectText, needle, 0);
@@ -977,7 +977,7 @@ double finaticExtractJsonDoubleField(string jsonObjectText, string fieldName, do
    return(StringToDouble(tail));
   }
 
-bool finaticExtractJsonBoolField(string jsonObjectText, string fieldName, bool defaultValue)
+bool connectorExtractJsonBoolField(string jsonObjectText, string fieldName, bool defaultValue)
   {
    string needle = "\"" + fieldName + "\":";
    int needlePosition = StringFind(jsonObjectText, needle, 0);
@@ -993,7 +993,7 @@ bool finaticExtractJsonBoolField(string jsonObjectText, string fieldName, bool d
    return(defaultValue);
   }
 
-void finaticPostCommandResultDetailed(
+void connectorPostCommandResultDetailed(
    string commandIdentifier,
    bool accepted,
    long ticket,
@@ -1001,7 +1001,7 @@ void finaticPostCommandResultDetailed(
    string commentText
   )
   {
-   string escapedComment = finaticJsonEscape(commentText);
+   string escapedComment = connectorJsonEscape(commentText);
    string eaResult =
       "{\"received_at_ms\":" + IntegerToString((long)GetTickCount()) +
       ",\"retcode\":" + IntegerToString((long)retcode) +
@@ -1015,10 +1015,10 @@ void finaticPostCommandResultDetailed(
       "{\"command_id\":\"" + commandIdentifier +
       "\",\"accepted\":" + acceptedLiteral +
       ",\"ea_result\":" + eaResult + "}";
-   finaticPostMinimalRoute("command-result", innerPayload);
+   connectorPostMinimalRoute("command-result", innerPayload);
   }
 
-ENUM_ORDER_TYPE finaticResolveMt5PendingOrderType(string actionValue, string orderTypeValue)
+ENUM_ORDER_TYPE connectorResolveMt5PendingOrderType(string actionValue, string orderTypeValue)
   {
    bool isBuy = (actionValue == "buy");
    if(orderTypeValue == "limit")
@@ -1026,7 +1026,7 @@ ENUM_ORDER_TYPE finaticResolveMt5PendingOrderType(string actionValue, string ord
    return(isBuy ? ORDER_TYPE_BUY_STOP : ORDER_TYPE_SELL_STOP);
   }
 
-ENUM_ORDER_TYPE_FILLING finaticResolveMt5FillingMode(string symbolValue)
+ENUM_ORDER_TYPE_FILLING connectorResolveMt5FillingMode(string symbolValue)
   {
    // Unset / RETURN filling under Market Execution yields retcode 10030
    // ("Unsupported filling mode"). Pick a mode advertised on the symbol.
@@ -1041,7 +1041,7 @@ ENUM_ORDER_TYPE_FILLING finaticResolveMt5FillingMode(string symbolValue)
    return(ORDER_FILLING_IOC);
   }
 
-double finaticNormalizeMt5Price(string symbolValue, double rawPrice)
+double connectorNormalizeMt5Price(string symbolValue, double rawPrice)
   {
    if(rawPrice <= 0.0)
       return(rawPrice);
@@ -1054,33 +1054,33 @@ double finaticNormalizeMt5Price(string symbolValue, double rawPrice)
    return(NormalizeDouble(rawPrice, (int)SymbolInfoInteger(symbolValue, SYMBOL_DIGITS)));
   }
 
-void finaticExecutePlaceOrderCommand(string commandObject)
+void connectorExecutePlaceOrderCommand(string commandObject)
   {
-   string commandIdentifier = finaticExtractJsonStringField(commandObject, "command_id");
-   string payloadObject = finaticExtractJsonObjectField(commandObject, "payload");
+   string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+   string payloadObject = connectorExtractJsonObjectField(commandObject, "payload");
    if(StringLen(commandIdentifier) < 1 || StringLen(payloadObject) < 2)
      {
-      finaticPostCommandResultDetailed(commandIdentifier, false, 0, 0, "missing command_id or payload");
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "missing command_id or payload");
       return;
      }
 
-   string symbolValue = finaticExtractJsonStringField(payloadObject, "symbol");
-   string actionValue = finaticExtractJsonStringField(payloadObject, "action");
-   string orderTypeValue = finaticExtractJsonStringField(payloadObject, "order_type");
-   double volumeLots = finaticExtractJsonDoubleField(payloadObject, "order_qty", 0.0);
-   double limitPrice = finaticExtractJsonDoubleField(payloadObject, "price", 0.0);
-   double stopEntryPrice = finaticExtractJsonDoubleField(payloadObject, "stop_price", 0.0);
-   double stopLossPrice = finaticExtractJsonDoubleField(payloadObject, "stop_loss", 0.0);
-   double takeProfitPrice = finaticExtractJsonDoubleField(payloadObject, "take_profit", 0.0);
+   string symbolValue = connectorExtractJsonStringField(payloadObject, "symbol");
+   string actionValue = connectorExtractJsonStringField(payloadObject, "action");
+   string orderTypeValue = connectorExtractJsonStringField(payloadObject, "order_type");
+   double volumeLots = connectorExtractJsonDoubleField(payloadObject, "order_qty", 0.0);
+   double limitPrice = connectorExtractJsonDoubleField(payloadObject, "price", 0.0);
+   double stopEntryPrice = connectorExtractJsonDoubleField(payloadObject, "stop_price", 0.0);
+   double stopLossPrice = connectorExtractJsonDoubleField(payloadObject, "stop_loss", 0.0);
+   double takeProfitPrice = connectorExtractJsonDoubleField(payloadObject, "take_profit", 0.0);
 
    if(StringLen(symbolValue) < 1 || volumeLots <= 0.0 || (actionValue != "buy" && actionValue != "sell"))
      {
-      finaticPostCommandResultDetailed(commandIdentifier, false, 0, 0, "invalid place payload");
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "invalid place payload");
       return;
      }
    if(!SymbolSelect(symbolValue, true))
      {
-      finaticPostCommandResultDetailed(commandIdentifier, false, 0, GetLastError(), "symbol select failed");
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, GetLastError(), "symbol select failed");
       return;
      }
 
@@ -1091,10 +1091,10 @@ void finaticExecutePlaceOrderCommand(string commandObject)
    tradeRequest.symbol = symbolValue;
    tradeRequest.volume = volumeLots;
    tradeRequest.deviation = 20;
-   tradeRequest.magic = FINATIC_EA_MAGIC;
-   tradeRequest.sl = finaticNormalizeMt5Price(symbolValue, stopLossPrice);
-   tradeRequest.tp = finaticNormalizeMt5Price(symbolValue, takeProfitPrice);
-   tradeRequest.type_filling = finaticResolveMt5FillingMode(symbolValue);
+   tradeRequest.magic = CONNECTOR_EA_MAGIC;
+   tradeRequest.sl = connectorNormalizeMt5Price(symbolValue, stopLossPrice);
+   tradeRequest.tp = connectorNormalizeMt5Price(symbolValue, takeProfitPrice);
+   tradeRequest.type_filling = connectorResolveMt5FillingMode(symbolValue);
 
    if(orderTypeValue == "market")
      {
@@ -1103,25 +1103,25 @@ void finaticExecutePlaceOrderCommand(string commandObject)
       tradeRequest.price = (actionValue == "buy")
          ? SymbolInfoDouble(symbolValue, SYMBOL_ASK)
          : SymbolInfoDouble(symbolValue, SYMBOL_BID);
-      tradeRequest.price = finaticNormalizeMt5Price(symbolValue, tradeRequest.price);
+      tradeRequest.price = connectorNormalizeMt5Price(symbolValue, tradeRequest.price);
      }
    else if(orderTypeValue == "limit" || orderTypeValue == "stop")
      {
       tradeRequest.action = TRADE_ACTION_PENDING;
-      tradeRequest.type = finaticResolveMt5PendingOrderType(actionValue, orderTypeValue);
-      tradeRequest.price = finaticNormalizeMt5Price(
+      tradeRequest.type = connectorResolveMt5PendingOrderType(actionValue, orderTypeValue);
+      tradeRequest.price = connectorNormalizeMt5Price(
          symbolValue,
          (orderTypeValue == "limit") ? limitPrice : stopEntryPrice
       );
       if(tradeRequest.price <= 0.0)
         {
-         finaticPostCommandResultDetailed(commandIdentifier, false, 0, 0, "pending price required");
+         connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "pending price required");
          return;
         }
      }
    else
      {
-      finaticPostCommandResultDetailed(commandIdentifier, false, 0, 0, "unsupported order_type");
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "unsupported order_type");
       return;
      }
 
@@ -1136,7 +1136,7 @@ void finaticExecutePlaceOrderCommand(string commandObject)
       string failureComment = tradeResult.comment;
       if(StringLen(failureComment) < 1)
          failureComment = "OrderSend failed";
-      finaticPostCommandResultDetailed(
+      connectorPostCommandResultDetailed(
          commandIdentifier,
          false,
          ticket,
@@ -1145,20 +1145,20 @@ void finaticExecutePlaceOrderCommand(string commandObject)
       );
       return;
      }
-   finaticPostCommandResultDetailed(commandIdentifier, true, ticket, tradeResult.retcode, tradeResult.comment);
+   connectorPostCommandResultDetailed(commandIdentifier, true, ticket, tradeResult.retcode, tradeResult.comment);
   }
 
-void finaticExecuteCancelOrderCommand(string commandObject)
+void connectorExecuteCancelOrderCommand(string commandObject)
   {
-   string commandIdentifier = finaticExtractJsonStringField(commandObject, "command_id");
-   string payloadObject = finaticExtractJsonObjectField(commandObject, "payload");
-   string orderIdText = finaticExtractJsonStringField(payloadObject, "order_id");
+   string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+   string payloadObject = connectorExtractJsonObjectField(commandObject, "payload");
+   string orderIdText = connectorExtractJsonStringField(payloadObject, "order_id");
    if(StringLen(orderIdText) < 1)
-      orderIdText = finaticExtractJsonStringField(payloadObject, "orderId");
+      orderIdText = connectorExtractJsonStringField(payloadObject, "orderId");
    long orderTicket = StringToInteger(orderIdText);
    if(orderTicket <= 0)
      {
-      finaticPostCommandResultDetailed(commandIdentifier, false, 0, 0, "order_id required");
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "order_id required");
       return;
      }
 
@@ -1168,7 +1168,7 @@ void finaticExecuteCancelOrderCommand(string commandObject)
    ZeroMemory(tradeResult);
    tradeRequest.action = TRADE_ACTION_REMOVE;
    tradeRequest.order = (ulong)orderTicket;
-   tradeRequest.magic = FINATIC_EA_MAGIC;
+   tradeRequest.magic = CONNECTOR_EA_MAGIC;
    ResetLastError();
    bool sent = OrderSend(tradeRequest, tradeResult);
    if(!sent || (tradeResult.retcode != TRADE_RETCODE_DONE && tradeResult.retcode != TRADE_RETCODE_PLACED))
@@ -1176,7 +1176,7 @@ void finaticExecuteCancelOrderCommand(string commandObject)
       string failureComment = tradeResult.comment;
       if(StringLen(failureComment) < 1)
          failureComment = "cancel failed";
-      finaticPostCommandResultDetailed(
+      connectorPostCommandResultDetailed(
          commandIdentifier,
          false,
          orderTicket,
@@ -1185,34 +1185,34 @@ void finaticExecuteCancelOrderCommand(string commandObject)
       );
       return;
      }
-   finaticPostCommandResultDetailed(commandIdentifier, true, orderTicket, tradeResult.retcode, tradeResult.comment);
+   connectorPostCommandResultDetailed(commandIdentifier, true, orderTicket, tradeResult.retcode, tradeResult.comment);
   }
 
-void finaticExecuteModifyOrderCommand(string commandObject)
+void connectorExecuteModifyOrderCommand(string commandObject)
   {
-   string commandIdentifier = finaticExtractJsonStringField(commandObject, "command_id");
-   string payloadObject = finaticExtractJsonObjectField(commandObject, "payload");
-   string modifyTarget = finaticExtractJsonStringField(payloadObject, "modify_target");
+   string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+   string payloadObject = connectorExtractJsonObjectField(commandObject, "payload");
+   string modifyTarget = connectorExtractJsonStringField(payloadObject, "modify_target");
    if(StringLen(modifyTarget) < 1)
       modifyTarget = "order";
 
-   double stopLossPrice = finaticExtractJsonDoubleField(payloadObject, "stop_loss", -1.0);
-   double takeProfitPrice = finaticExtractJsonDoubleField(payloadObject, "take_profit", -1.0);
-   bool clearStopLoss = finaticExtractJsonBoolField(payloadObject, "clear_stop_loss", false);
-   bool clearTakeProfit = finaticExtractJsonBoolField(payloadObject, "clear_take_profit", false);
+   double stopLossPrice = connectorExtractJsonDoubleField(payloadObject, "stop_loss", -1.0);
+   double takeProfitPrice = connectorExtractJsonDoubleField(payloadObject, "take_profit", -1.0);
+   bool clearStopLoss = connectorExtractJsonBoolField(payloadObject, "clear_stop_loss", false);
+   bool clearTakeProfit = connectorExtractJsonBoolField(payloadObject, "clear_take_profit", false);
 
    if(modifyTarget == "position_risk")
      {
-      string positionIdText = finaticExtractJsonStringField(payloadObject, "position_id");
+      string positionIdText = connectorExtractJsonStringField(payloadObject, "position_id");
       long positionTicket = StringToInteger(positionIdText);
       if(positionTicket <= 0)
         {
-         finaticPostCommandResultDetailed(commandIdentifier, false, 0, 0, "position_id required");
+         connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "position_id required");
          return;
         }
       if(!PositionSelectByTicket((ulong)positionTicket))
         {
-         finaticPostCommandResultDetailed(commandIdentifier, false, positionTicket, GetLastError(), "position not found");
+         connectorPostCommandResultDetailed(commandIdentifier, false, positionTicket, GetLastError(), "position not found");
          return;
         }
       string positionSymbol = PositionGetString(POSITION_SYMBOL);
@@ -1230,7 +1230,7 @@ void finaticExecuteModifyOrderCommand(string commandObject)
       tradeRequest.symbol = positionSymbol;
       tradeRequest.sl = nextStopLoss;
       tradeRequest.tp = nextTakeProfit;
-      tradeRequest.magic = FINATIC_EA_MAGIC;
+      tradeRequest.magic = CONNECTOR_EA_MAGIC;
       ResetLastError();
       bool sent = OrderSend(tradeRequest, tradeResult);
       if(!sent || tradeResult.retcode != TRADE_RETCODE_DONE)
@@ -1238,7 +1238,7 @@ void finaticExecuteModifyOrderCommand(string commandObject)
          string failureComment = tradeResult.comment;
          if(StringLen(failureComment) < 1)
             failureComment = "position SL/TP modify failed";
-         finaticPostCommandResultDetailed(
+         connectorPostCommandResultDetailed(
             commandIdentifier,
             false,
             positionTicket,
@@ -1247,28 +1247,28 @@ void finaticExecuteModifyOrderCommand(string commandObject)
          );
          return;
         }
-      finaticPostCommandResultDetailed(commandIdentifier, true, positionTicket, tradeResult.retcode, tradeResult.comment);
+      connectorPostCommandResultDetailed(commandIdentifier, true, positionTicket, tradeResult.retcode, tradeResult.comment);
       return;
      }
 
-   string orderIdText = finaticExtractJsonStringField(payloadObject, "order_id");
+   string orderIdText = connectorExtractJsonStringField(payloadObject, "order_id");
    long orderTicket = StringToInteger(orderIdText);
    if(orderTicket <= 0)
      {
-      finaticPostCommandResultDetailed(commandIdentifier, false, 0, 0, "order_id required");
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "order_id required");
       return;
      }
    if(!OrderSelect(orderTicket))
      {
-      finaticPostCommandResultDetailed(commandIdentifier, false, orderTicket, GetLastError(), "pending order not found");
+      connectorPostCommandResultDetailed(commandIdentifier, false, orderTicket, GetLastError(), "pending order not found");
       return;
      }
 
-   double nextPrice = finaticExtractJsonDoubleField(payloadObject, "price", OrderGetDouble(ORDER_PRICE_OPEN));
+   double nextPrice = connectorExtractJsonDoubleField(payloadObject, "price", OrderGetDouble(ORDER_PRICE_OPEN));
    double nextStopLoss = clearStopLoss ? 0.0 : (stopLossPrice >= 0.0 ? stopLossPrice : OrderGetDouble(ORDER_SL));
    double nextTakeProfit = clearTakeProfit ? 0.0 : (takeProfitPrice >= 0.0 ? takeProfitPrice : OrderGetDouble(ORDER_TP));
-   double nextVolume = finaticExtractJsonDoubleField(payloadObject, "order_qty", OrderGetDouble(ORDER_VOLUME_CURRENT));
-   double stopTrigger = finaticExtractJsonDoubleField(payloadObject, "stop_price", -1.0);
+   double nextVolume = connectorExtractJsonDoubleField(payloadObject, "order_qty", OrderGetDouble(ORDER_VOLUME_CURRENT));
+   double stopTrigger = connectorExtractJsonDoubleField(payloadObject, "stop_price", -1.0);
    if(stopTrigger >= 0.0)
       nextPrice = stopTrigger;
 
@@ -1282,7 +1282,7 @@ void finaticExecuteModifyOrderCommand(string commandObject)
    tradeRequest.sl = nextStopLoss;
    tradeRequest.tp = nextTakeProfit;
    tradeRequest.volume = nextVolume;
-   tradeRequest.magic = FINATIC_EA_MAGIC;
+   tradeRequest.magic = CONNECTOR_EA_MAGIC;
    tradeRequest.symbol = OrderGetString(ORDER_SYMBOL);
    tradeRequest.type = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
    ResetLastError();
@@ -1292,7 +1292,7 @@ void finaticExecuteModifyOrderCommand(string commandObject)
       string failureComment = tradeResult.comment;
       if(StringLen(failureComment) < 1)
          failureComment = "pending modify failed";
-      finaticPostCommandResultDetailed(
+      connectorPostCommandResultDetailed(
          commandIdentifier,
          false,
          orderTicket,
@@ -1301,10 +1301,10 @@ void finaticExecuteModifyOrderCommand(string commandObject)
       );
       return;
      }
-   finaticPostCommandResultDetailed(commandIdentifier, true, orderTicket, tradeResult.retcode, tradeResult.comment);
+   connectorPostCommandResultDetailed(commandIdentifier, true, orderTicket, tradeResult.retcode, tradeResult.comment);
   }
 
-void finaticDrainPendingCommands(string heartbeatResponseBody)
+void connectorDrainPendingCommands(string heartbeatResponseBody)
   {
    int searchPosition = StringFind(heartbeatResponseBody, "\"pending_commands\"", 0);
    if(searchPosition < 0)
@@ -1324,32 +1324,32 @@ void finaticDrainPendingCommands(string heartbeatResponseBody)
       int objectStart = StringFind(commandsBlock, "{", commandCursor);
       if(objectStart < 0)
          break;
-      string commandObject = finaticExtractBalancedJsonObject(commandsBlock, objectStart);
+      string commandObject = connectorExtractBalancedJsonObject(commandsBlock, objectStart);
       if(StringLen(commandObject) < 2)
          break;
-      string commandKind = finaticExtractJsonStringField(commandObject, "kind");
+      string commandKind = connectorExtractJsonStringField(commandObject, "kind");
       if(commandKind == "sync_history")
-         finaticExecuteSyncHistoryCommand(commandObject);
+         connectorExecuteSyncHistoryCommand(commandObject);
       else if(commandKind == "place_order")
-         finaticExecutePlaceOrderCommand(commandObject);
+         connectorExecutePlaceOrderCommand(commandObject);
       else if(commandKind == "cancel_order")
-         finaticExecuteCancelOrderCommand(commandObject);
+         connectorExecuteCancelOrderCommand(commandObject);
       else if(commandKind == "modify_order")
-         finaticExecuteModifyOrderCommand(commandObject);
+         connectorExecuteModifyOrderCommand(commandObject);
       else
         {
-         string commandIdentifier = finaticExtractJsonStringField(commandObject, "command_id");
+         string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
          if(StringLen(commandIdentifier) > 0)
-            finaticPostCommandResultDetailed(commandIdentifier, false, 0, 0, "unsupported command kind");
+            connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "unsupported command kind");
         }
       commandCursor = objectStart + StringLen(commandObject);
      }
   }
 
-string finaticExtractJsonStringField(string jsonObjectText, string fieldName)
+string connectorExtractJsonStringField(string jsonObjectText, string fieldName)
   {
    int valuePosition = -1;
-   if(!finaticFindDirectJsonFieldValue(jsonObjectText, fieldName, valuePosition))
+   if(!connectorFindDirectJsonFieldValue(jsonObjectText, fieldName, valuePosition))
       return("");
    if(valuePosition >= StringLen(jsonObjectText) || StringGetCharacter(jsonObjectText, valuePosition) != '"')
       return("");
@@ -1367,17 +1367,17 @@ string finaticExtractJsonStringField(string jsonObjectText, string fieldName)
    return("");
   }
 
-void finaticPostCommandResult(string commandIdentifier)
+void connectorPostCommandResult(string commandIdentifier)
   {
    // Legacy helper kept for sync_history callers that still use the simple ACK.
-   finaticPostCommandResultDetailed(commandIdentifier, true, 0, 0, "ack");
+   connectorPostCommandResultDetailed(commandIdentifier, true, 0, 0, "ack");
   }
 
-string finaticBuildCanonicalPayloadJson(long sequenceNumber, int secretVersion, string platformValue, string innerPayloadJson)
+string connectorBuildCanonicalPayloadJson(long sequenceNumber, int secretVersion, string platformValue, string innerPayloadJson)
   {
    // Canonical JSON: keys sorted alphabetically, no spaces.
    return(
-      "{\"connector_version\":\"" + FINATIC_CONNECTOR_VERSION +
+      "{\"connector_version\":\"" + CONNECTOR_VERSION +
       "\",\"payload\":" + innerPayloadJson +
       ",\"platform\":\"" + platformValue +
       "\",\"secret_version\":" + IntegerToString(secretVersion) +
@@ -1385,7 +1385,7 @@ string finaticBuildCanonicalPayloadJson(long sequenceNumber, int secretVersion, 
    );
   }
 
-string finaticHmacSha256Hex(string secretValue, string messageValue)
+string connectorHmacSha256Hex(string secretValue, string messageValue)
   {
    uchar secretBytes[];
    StringToCharArray(secretValue, secretBytes, 0, WHOLE_ARRAY, CP_UTF8);
@@ -1455,7 +1455,7 @@ string finaticHmacSha256Hex(string secretValue, string messageValue)
    return(hexResult);
   }
 
-int finaticPostMinimalRouteAttempt(
+int connectorPostMinimalRouteAttempt(
    string routeSuffix,
    string innerPayloadJson,
    long sequenceValue,
@@ -1464,11 +1464,11 @@ int finaticPostMinimalRouteAttempt(
   {
    if(StringLen(g_ingestBaseUrl) < 8)
       return(-1);
-   string requestUrl = finaticBuildRouteUrl(routeSuffix);
-   string canonicalBody = finaticBuildCanonicalPayloadJson(
+   string requestUrl = connectorBuildRouteUrl(routeSuffix);
+   string canonicalBody = connectorBuildCanonicalPayloadJson(
       sequenceValue,
-      FinaticSecretVersion,
-      FinaticPlatform,
+      SecretVersion,
+      Platform,
       innerPayloadJson
    );
    uchar  postData[];
@@ -1477,14 +1477,14 @@ int finaticPostMinimalRouteAttempt(
       ArrayResize(postData, ArraySize(postData) - 1);
 
    string httpHeaders = "Content-Type: application/json\r\n";
-   httpHeaders += "X-Finatic-Connector-Id: " + FinaticConnectorId + "\r\n";
-   httpHeaders += "X-Finatic-Secret-Version: " + IntegerToString(FinaticSecretVersion) + "\r\n";
-   httpHeaders += "X-Finatic-Scheme-Version: " + IntegerToString(FinaticSigningSchemeVersion) + "\r\n";
-   httpHeaders += "X-Finatic-Timestamp: " + IntegerToString((long)TimeGMT()) + "\r\n";
-   if(FinaticSignEnvelopes)
+   httpHeaders += wireHeaderPrefix() + "Connector-Id: " + ConnectorId + "\r\n";
+   httpHeaders += wireHeaderPrefix() + "Secret-Version: " + IntegerToString(SecretVersion) + "\r\n";
+   httpHeaders += wireHeaderPrefix() + "Scheme-Version: " + IntegerToString(SigningSchemeVersion) + "\r\n";
+   httpHeaders += wireHeaderPrefix() + "Timestamp: " + IntegerToString((long)TimeGMT()) + "\r\n";
+   if(SignEnvelopes)
      {
-      string signatureHex = finaticHmacSha256Hex(FinaticConnectorSecret, canonicalBody);
-      httpHeaders += "X-Finatic-Signature: " + signatureHex + "\r\n";
+      string signatureHex = connectorHmacSha256Hex(ConnectorSecret, canonicalBody);
+      httpHeaders += wireHeaderPrefix() + "Signature: " + signatureHex + "\r\n";
      }
 
    uchar  responseData[];
@@ -1493,31 +1493,31 @@ int finaticPostMinimalRouteAttempt(
    int httpCode = WebRequest("POST", requestUrl, httpHeaders, 12000, postData, responseData, responseHeaders);
    if(httpCode == -1)
      {
-      Print("Finatic WebRequest failed route=", routeSuffix, " err=", GetLastError());
+      Print("Connector WebRequest failed route=", routeSuffix, " err=", GetLastError());
       return(-1);
      }
    responseText = CharArrayToString(responseData, 0, WHOLE_ARRAY, CP_UTF8);
    return(httpCode);
   }
 
-bool finaticTryExtractSequenceRecovery(string responseText, long &expectedSequence)
+bool connectorTryExtractSequenceRecovery(string responseText, long &expectedSequence)
   {
-   if(!finaticIsExactJsonObject(responseText))
+   if(!connectorIsExactJsonObject(responseText))
       return(false);
-   string errorObject = finaticExtractJsonObjectField(responseText, "error");
+   string errorObject = connectorExtractJsonObjectField(responseText, "error");
    if(StringLen(errorObject) < 2)
       return(false);
-   string errorCode = finaticExtractJsonStringField(errorObject, "code");
+   string errorCode = connectorExtractJsonStringField(errorObject, "code");
    if(errorCode != "MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER")
       return(false);
-   string detailsObject = finaticExtractJsonObjectField(errorObject, "details");
+   string detailsObject = connectorExtractJsonObjectField(errorObject, "details");
    if(StringLen(detailsObject) < 2)
       return(false);
    long parsedSequence = -1;
-   if(!finaticExtractJsonNonnegativeIntegerField(
+   if(!connectorExtractJsonNonnegativeIntegerField(
       detailsObject,
       "expected_sequence",
-      FINATIC_MAX_RECOVERABLE_SEQUENCE,
+      CONNECTOR_MAX_RECOVERABLE_SEQUENCE,
       parsedSequence
    ))
       return(false);
@@ -1525,14 +1525,14 @@ bool finaticTryExtractSequenceRecovery(string responseText, long &expectedSequen
    return(true);
   }
 
-bool finaticSequenceRecoveryParserSelfTest()
+bool connectorSequenceRecoveryParserSelfTest()
   {
    long parsedSequence = -1;
    string validResponse =
       "{\"meta\":[true,false,null,-1.5e+2,{\"ok\":\"yes\"}],\"error\":{" +
       "\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\",\"details\":{" +
       "\"expected_sequence\":7,\"last_acknowledged_sequence\":6}}}";
-   if(!finaticTryExtractSequenceRecovery(validResponse, parsedSequence) || parsedSequence != 7)
+   if(!connectorTryExtractSequenceRecovery(validResponse, parsedSequence) || parsedSequence != 7)
       return(false);
 
    string malformedResponses[14];
@@ -1583,21 +1583,21 @@ bool finaticSequenceRecoveryParserSelfTest()
    for(int caseIndex = 0; caseIndex < ArraySize(malformedResponses); caseIndex++)
      {
       parsedSequence = -1;
-      if(finaticTryExtractSequenceRecovery(malformedResponses[caseIndex], parsedSequence))
+      if(connectorTryExtractSequenceRecovery(malformedResponses[caseIndex], parsedSequence))
          return(false);
      }
    return(true);
   }
 
-string finaticPostMinimalRoute(string routeSuffix, string innerPayloadJson)
+string connectorPostMinimalRoute(string routeSuffix, string innerPayloadJson)
   {
-   if(g_ingestSequence > FINATIC_MAX_RECOVERABLE_SEQUENCE)
+   if(g_ingestSequence > CONNECTOR_MAX_RECOVERABLE_SEQUENCE)
      {
-      Print("Finatic sequence exhausted; refusing request before send.");
+      Print("Connector sequence exhausted; refusing request before send.");
       return("");
      }
    string responseText = "";
-   int httpCode = finaticPostMinimalRouteAttempt(
+   int httpCode = connectorPostMinimalRouteAttempt(
       routeSuffix,
       innerPayloadJson,
       g_ingestSequence,
@@ -1606,16 +1606,16 @@ string finaticPostMinimalRoute(string routeSuffix, string innerPayloadJson)
    if(httpCode >= 200 && httpCode <= 299)
      {
       g_ingestSequence++;
-      finaticPersistIngestSequence();
+      connectorPersistIngestSequence();
       return(responseText);
      }
 
    long expectedSequence = -1;
-   if(httpCode == 409 && finaticTryExtractSequenceRecovery(responseText, expectedSequence))
+   if(httpCode == 409 && connectorTryExtractSequenceRecovery(responseText, expectedSequence))
      {
       g_sequenceRecoveryCount++;
       Print(
-         "Finatic sequence recovery route=",
+         "Connector sequence recovery route=",
          routeSuffix,
          " count=",
          g_sequenceRecoveryCount,
@@ -1624,7 +1624,7 @@ string finaticPostMinimalRoute(string routeSuffix, string innerPayloadJson)
       );
       g_ingestSequence = expectedSequence;
       string retryResponseText = "";
-      int retryHttpCode = finaticPostMinimalRouteAttempt(
+      int retryHttpCode = connectorPostMinimalRouteAttempt(
          routeSuffix,
          innerPayloadJson,
          expectedSequence,
@@ -1633,13 +1633,25 @@ string finaticPostMinimalRoute(string routeSuffix, string innerPayloadJson)
       if(retryHttpCode >= 200 && retryHttpCode <= 299)
         {
          g_ingestSequence = expectedSequence + 1;
-         finaticPersistIngestSequence();
+         connectorPersistIngestSequence();
          return(retryResponseText);
         }
-      Print("Finatic sequence recovery failed route=", routeSuffix, " status=", retryHttpCode);
+      Print("Connector sequence recovery failed route=", routeSuffix, " status=", retryHttpCode);
       return("");
      }
 
-   Print("Finatic HTTP failure route=", routeSuffix, " status=", httpCode);
+   Print("Connector HTTP failure route=", routeSuffix, " status=", httpCode);
    return("");
+  }
+
+// Legacy transport and replay-state namespace remain byte-compatible.
+string wireHeaderPrefix()
+  {
+   ushort chars[] = {88,45,70,105,110,97,116,105,99,45};
+   return(ShortArrayToString(chars));
+  }
+string legacySequencePrefix()
+  {
+   ushort chars[] = {70,73,78,65,84,73,67,95,78,69,88,84,95,83,69,81,85,69,78,67,69,95};
+   return(ShortArrayToString(chars));
   }
