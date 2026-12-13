@@ -1,0 +1,1516 @@
+#property version   "1.05"
+#property description "MT4 Connector v1.0.5 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+
+#define CONNECTOR_VERSION "1.0.5"
+
+input string Platform = "mt4";
+input string ConnectorId = "";
+input string ConnectorSecret = "";
+input string IngestUrl = "";
+input int    SigningSchemeVersion = 1;
+input int    TimestampSkewSeconds = 300;
+input bool   SnapshotRequired = true;
+input int    HeartbeatSeconds = 15;
+input int    SecretVersion = 1;
+input bool   SignEnvelopes = true;
+input int    HistoryMaxRows = 80;
+
+#define CONNECTOR_MAX_PERSISTED_SEQUENCE 2147483647
+#define CONNECTOR_MAX_RECOVERABLE_SEQUENCE 2147483646
+
+int    g_ingestSequence = 0;
+int    g_sequenceRecoveryCount = 0;
+bool   g_ingestConfigurationValid = false;
+string g_ingestBaseUrl = "";
+string g_webRequestAllowlistOrigin = "";
+string g_sequenceStateKey = "";
+
+int OnInit()
+  {
+   if(!connectorSequenceRecoveryParserSelfTest())
+     {
+      Print("Connector sequence recovery parser self-test failed; connector disabled.");
+      return(INIT_FAILED);
+     }
+   g_ingestConfigurationValid = connectorValidateIngestConfiguration();
+   if(!g_ingestConfigurationValid)
+      return(INIT_FAILED);
+   g_ingestBaseUrl = connectorTrimBaseUrl(IngestUrl);
+   g_webRequestAllowlistOrigin = connectorExtractWebRequestAllowlistOrigin(g_ingestBaseUrl);
+   g_sequenceStateKey = legacySequencePrefix() + ConnectorId;
+   connectorRestoreIngestSequence();
+   if(SnapshotRequired)
+      connectorPushSnapshot();
+   EventSetTimer(HeartbeatSeconds);
+   Print(
+      "MT4 Connector v1.0.5: timer=",
+      HeartbeatSeconds,
+      "s base=",
+      g_ingestBaseUrl,
+      " signed=",
+      SignEnvelopes,
+      " allowlist=",
+      g_webRequestAllowlistOrigin
+   );
+   connectorWarnIfIngestUrlUsesCustomPort();
+   return(INIT_SUCCEEDED);
+  }
+
+void connectorWarnIfIngestUrlUsesCustomPort()
+  {
+   // MQL4 WebRequest maps http->:80 and https->:443 only; explicit :8001 etc. yields err 5200
+   // even when curl/PowerShell and MT5 (WinInet) reach the same URL. See metatrader.mdoc.
+   if(StringFind(IngestUrl, "://", 0) < 0)
+      return;
+   int hostStart = StringFind(IngestUrl, "://", 0) + 3;
+   int portColon = StringFind(IngestUrl, ":", hostStart);
+   if(portColon < 0)
+      return;
+   int pathSlash = StringFind(IngestUrl, "/", portColon);
+   int portEnd = (pathSlash < 0) ? StringLen(IngestUrl) : pathSlash;
+   string portToken = StringSubstr(IngestUrl, portColon + 1, portEnd - portColon - 1);
+   if(portToken == "80" || portToken == "443")
+      return;
+   Print(
+      "Connector WARNING: MT4 WebRequest cannot use custom port :",
+      portToken,
+      " (err 5200). curl/MT5 may still work. Use the HTTPS ingest URL supplied by your administrator on port 443."
+   );
+  }
+
+void OnDeinit(const int reason)
+  {
+   EventKillTimer();
+  }
+
+void OnTick()
+  {
+  }
+
+void OnTimer()
+  {
+   if(!g_ingestConfigurationValid)
+      return;
+   string responseBody = connectorPostMinimalRoute("heartbeat", "{}");
+   if(StringLen(responseBody) == 0)
+      return;
+   if(connectorResponseRequestsSnapshot(responseBody))
+      connectorPushSnapshot();
+   connectorDrainPendingCommands(responseBody);
+  }
+
+void OnTrade()
+  {
+   if(!g_ingestConfigurationValid)
+      return;
+   string eventJson = connectorBuildTradeEventJson();
+   if(StringLen(eventJson) < 2)
+      return;
+   string innerPayload = "{\"events\":[" + eventJson + "]}";
+   connectorPostMinimalRoute("events", innerPayload);
+  }
+
+bool connectorValidateIngestConfiguration()
+  {
+   if(StringLen(IngestUrl) < 12)
+     {
+      Print("Connector: set IngestUrl from the Connect portal.");
+      return(false);
+     }
+   if(StringFind(IngestUrl, "http://", 0) != 0 && StringFind(IngestUrl, "https://", 0) != 0)
+     {
+      Print("Connector: IngestUrl must start with http:// or https://");
+      return(false);
+     }
+   if(StringLen(Platform) < 2)
+      return(false);
+   if(SecretVersion < 1)
+      return(false);
+   if(StringLen(ConnectorId) < 8)
+     {
+      Print("Connector: set ConnectorId from the Connect portal.");
+      return(false);
+     }
+   if(SignEnvelopes && StringLen(ConnectorSecret) < 8)
+     {
+      Print("Connector: signed envelopes require ConnectorSecret.");
+      return(false);
+     }
+   return(true);
+  }
+
+string connectorExtractWebRequestAllowlistOrigin(string ingestBaseUrl)
+  {
+   int protocolEnd = StringFind(ingestBaseUrl, "://", 0);
+   if(protocolEnd < 0)
+      return(ingestBaseUrl);
+   int pathStart = StringFind(ingestBaseUrl, "/", protocolEnd + 3);
+   if(pathStart < 0)
+      return(ingestBaseUrl);
+   return(StringSubstr(ingestBaseUrl, 0, pathStart));
+  }
+
+string connectorTrimBaseUrl(string baseUrl)
+  {
+   string trimmed = baseUrl;
+   StringTrimLeft(trimmed);
+   StringTrimRight(trimmed);
+   while(StringLen(trimmed) > 0 && StringGetCharacter(trimmed, StringLen(trimmed) - 1) == '/')
+      trimmed = StringSubstr(trimmed, 0, StringLen(trimmed) - 1);
+   return(trimmed);
+  }
+
+void connectorRestoreIngestSequence()
+  {
+   if(StringLen(g_sequenceStateKey) < 1 || !GlobalVariableCheck(g_sequenceStateKey))
+      return;
+   double storedValue = GlobalVariableGet(g_sequenceStateKey);
+   if(storedValue < 0 || storedValue > CONNECTOR_MAX_PERSISTED_SEQUENCE || MathFloor(storedValue) != storedValue)
+     {
+      Print("Connector sequence state invalid; starting at zero for safe recovery.");
+      return;
+     }
+   g_ingestSequence = (int)storedValue;
+  }
+
+void connectorPersistIngestSequence()
+  {
+   if(StringLen(g_sequenceStateKey) < 1)
+      return;
+   if(!GlobalVariableSet(g_sequenceStateKey, (double)g_ingestSequence))
+     {
+      Print("Connector sequence state persistence failed.");
+      return;
+     }
+   GlobalVariablesFlush();
+  }
+
+string connectorBuildRouteUrl(string routeSuffix)
+  {
+   return(g_ingestBaseUrl + "/" + routeSuffix);
+  }
+
+string connectorJsonEscape(string value)
+  {
+   string out = value;
+   StringReplace(out, "\\", "\\\\");
+   StringReplace(out, "\"", "\\\"");
+   return(out);
+  }
+
+bool connectorIsMarketPositionOrderType(int orderType)
+  {
+   return(orderType == OP_BUY || orderType == OP_SELL);
+  }
+
+bool connectorIsTradeHistoryOrderType(int orderType)
+  {
+   // OP_BALANCE / OP_CREDIT have empty OrderSymbol() and are not trade orders.
+   return(orderType == OP_BUY
+       || orderType == OP_SELL
+       || orderType == OP_BUYLIMIT
+       || orderType == OP_SELLLIMIT
+       || orderType == OP_BUYSTOP
+       || orderType == OP_SELLSTOP);
+  }
+
+string connectorMt4OrderTypeName(int orderType)
+  {
+   if(orderType == OP_BUYLIMIT || orderType == OP_SELLLIMIT)
+      return("limit");
+   if(orderType == OP_BUYSTOP || orderType == OP_SELLSTOP)
+      return("stop");
+   return("market");
+  }
+
+string connectorMt4OrderSide(int orderType)
+  {
+   if(orderType == OP_SELL || orderType == OP_SELLLIMIT || orderType == OP_SELLSTOP)
+      return("sell");
+   return("buy");
+  }
+
+string connectorAccountTradeModeName(ENUM_ACCOUNT_TRADE_MODE tradeMode)
+  {
+   // Snapshot accounts[].trade_mode: Core stores demo and contest as paper.
+   if(tradeMode == ACCOUNT_TRADE_MODE_DEMO)
+      return("demo");
+   if(tradeMode == ACCOUNT_TRADE_MODE_CONTEST)
+      return("contest");
+   if(tradeMode == ACCOUNT_TRADE_MODE_REAL)
+      return("real");
+   return("");
+  }
+
+string connectorBuildSnapshotInnerPayload()
+  {
+   string login = IntegerToString(AccountNumber());
+   string currency = connectorJsonEscape(AccountCurrency());
+   double balance = AccountBalance();
+   double equity = AccountEquity();
+   double margin = AccountMargin();
+   double freeMargin = AccountFreeMargin();
+   // Paper vs live comes from the terminal's trade mode, never a guess.
+   string server = connectorJsonEscape(AccountServer());
+   string tradeMode = connectorAccountTradeModeName(
+      (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE)
+   );
+
+   string accountsJson =
+      "[{\"login\":\"" + login +
+      "\",\"server\":\"" + server +
+      "\",\"trade_mode\":\"" + tradeMode +
+      "\",\"currency\":\"" + currency +
+      "\",\"balance\":" + DoubleToString(balance, 2) +
+      ",\"equity\":" + DoubleToString(equity, 2) +
+      ",\"margin\":" + DoubleToString(margin, 2) +
+      ",\"free_margin\":" + DoubleToString(freeMargin, 2) + "}]";
+
+   string positionsJson = "[";
+   string ordersJson = "[";
+   int orderCount = OrdersTotal();
+   for(int j = orderCount - 1; j >= 0; j--)
+     {
+      if(!OrderSelect(j, SELECT_BY_POS, MODE_TRADES))
+         continue;
+      string orderSymbol = connectorJsonEscape(OrderSymbol());
+      double orderVolume = OrderLots();
+      int orderTicket = OrderTicket();
+      int orderType = OrderType();
+      if(connectorIsMarketPositionOrderType(orderType))
+        {
+         if(StringLen(positionsJson) > 1)
+            positionsJson += ",";
+         string side = (orderType == OP_SELL) ? "sell" : "buy";
+         positionsJson +=
+            "{\"position_id\":\"" + IntegerToString(orderTicket) +
+            "\",\"symbol\":\"" + orderSymbol +
+            "\",\"volume\":" + DoubleToString(orderVolume, 4) +
+            ",\"price_open\":" + DoubleToString(OrderOpenPrice(), 5) +
+            ",\"stop_loss\":" + DoubleToString(OrderStopLoss(), 5) +
+            ",\"take_profit\":" + DoubleToString(OrderTakeProfit(), 5) +
+            ",\"side\":\"" + side +
+            "\",\"login\":\"" + login + "\"}";
+         if(StringLen(ordersJson) > 1)
+            ordersJson += ",";
+         ordersJson +=
+            "{\"order_id\":\"" + IntegerToString(orderTicket) +
+            "\",\"symbol\":\"" + orderSymbol +
+            "\",\"volume_current\":" + DoubleToString(orderVolume, 4) +
+            ",\"order_type\":\"market\",\"side\":\"" + side +
+            "\",\"status\":\"filled\",\"limit_price\":" + DoubleToString(OrderOpenPrice(), 5) +
+            ",\"login\":\"" + login + "\"}";
+        }
+      else
+        {
+         if(StringLen(ordersJson) > 1)
+            ordersJson += ",";
+         ordersJson +=
+            "{\"order_id\":\"" + IntegerToString(orderTicket) +
+            "\",\"symbol\":\"" + orderSymbol +
+            "\",\"volume_current\":" + DoubleToString(orderVolume, 4) +
+            ",\"order_type\":\"" + connectorMt4OrderTypeName(orderType) +
+            "\",\"side\":\"" + connectorMt4OrderSide(orderType) +
+            "\",\"status\":\"new\",\"limit_price\":" + DoubleToString(OrderOpenPrice(), 5) +
+            ",\"stop_price\":" + DoubleToString(OrderStopLoss(), 5) +
+            ",\"time_setup\":\"" + TimeToString(OrderOpenTime(), TIME_DATE|TIME_SECONDS) +
+            "\",\"login\":\"" + login + "\"}";
+        }
+     }
+   positionsJson += "]";
+   ordersJson += "]";
+
+   return(
+      "{\"accounts\":" + accountsJson +
+      ",\"positions\":" + positionsJson +
+      ",\"orders\":" + ordersJson +
+      ",\"balances\":[]}"
+   );
+  }
+
+string connectorBuildTradeEventJson()
+  {
+   string side;
+   if(!OrderSelect(OrdersTotal() - 1, SELECT_BY_POS, MODE_TRADES))
+      return("");
+   string login = IntegerToString(AccountNumber());
+   string symbol = connectorJsonEscape(OrderSymbol());
+   int orderTicket = OrderTicket();
+   int orderType = OrderType();
+   if(connectorIsMarketPositionOrderType(orderType))
+     {
+      side = (orderType == OP_SELL) ? "sell" : "buy";
+      return(
+         "{\"event_type\":\"order.fill\",\"payload\":{\"deal_id\":\"" + IntegerToString(orderTicket) +
+         "\",\"order_id\":\"" + IntegerToString(orderTicket) +
+         "\",\"symbol\":\"" + symbol +
+         "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
+         ",\"price\":" + DoubleToString(OrderOpenPrice(), 5) +
+         ",\"side\":\"" + connectorMt4OrderSide(orderType) +
+         "\",\"login\":\"" + login + "\"}}"
+      );
+     }
+   side = connectorMt4OrderSide(orderType);
+   return(
+      "{\"event_type\":\"order.upsert\",\"payload\":{\"order_id\":\"" + IntegerToString(orderTicket) +
+      "\",\"symbol\":\"" + symbol +
+      "\",\"side\":\"" + side +
+      "\",\"status\":\"new\",\"order_type\":\"" + connectorMt4OrderTypeName(orderType) +
+      "\",\"limit_price\":" + DoubleToString(OrderOpenPrice(), 5) +
+      ",\"volume\":" + DoubleToString(OrderLots(), 4) +
+      ",\"login\":\"" + login + "\"}}"
+   );
+  }
+
+void connectorPushSnapshot()
+  {
+   string innerPayload = connectorBuildSnapshotInnerPayload();
+   string responseBody = connectorPostMinimalRoute("snapshot", innerPayload);
+   // sync_history is enqueued on snapshot ingest; drain here (not only heartbeat).
+   if(StringLen(responseBody) > 0)
+      connectorDrainPendingCommands(responseBody);
+  }
+
+bool connectorResponseRequestsSnapshot(string responseBody)
+  {
+   return(
+      StringFind(responseBody, "\"should_send_snapshot\":true", 0) >= 0 ||
+      StringFind(responseBody, "\"should_send_snapshot\": true", 0) >= 0
+   );
+  }
+
+int connectorExtractJsonIntField(string jsonObjectText, string fieldName, int defaultValue)
+  {
+   string needle = "\"" + fieldName + "\":";
+   int needlePosition = StringFind(jsonObjectText, needle, 0);
+   if(needlePosition < 0)
+      return(defaultValue);
+   int valueStart = needlePosition + StringLen(needle);
+   string tail = StringSubstr(jsonObjectText, valueStart);
+   return(StrToInteger(tail));
+  }
+
+void connectorExecuteSyncHistoryCommand(string commandObject)
+  {
+   bool initialSync = (StringFind(commandObject, "\"initial\":true", 0) >= 0);
+   int maxRows = connectorExtractJsonIntField(commandObject, "max_rows", HistoryMaxRows);
+   if(maxRows < 20)
+      maxRows = 20;
+   if(maxRows > 3000)
+      maxRows = 3000;
+   int lookbackDays = connectorExtractJsonIntField(commandObject, "lookback_days", 3);
+   if(lookbackDays < 1)
+      lookbackDays = 1;
+   if(lookbackDays > 365)
+      lookbackDays = 365;
+   string historyPhase = connectorExtractJsonStringField(commandObject, "history_phase");
+   if(StringLen(historyPhase) < 1)
+      historyPhase = "orders";
+   int dealOffset = connectorExtractJsonIntField(commandObject, "deal_offset", 0);
+   int orderOffset = connectorExtractJsonIntField(commandObject, "order_offset", 0);
+   datetime toTime = TimeCurrent();
+   datetime fromTime = initialSync ? (datetime)0 : (toTime - lookbackDays * 86400);
+   string login = IntegerToString(AccountNumber());
+   string ordersJson = "[";
+   int orderRows = 0;
+   int historyTotal = OrdersHistoryTotal();
+   int dealTotal = 0;
+   datetime earliestHistoryAt = 0;
+   bool hasMoreDeals = false;
+   bool hasMoreOrders = false;
+   int j;
+   int orderEnd;
+   int historyStart;
+   string orderSymbol;
+   int orderType;
+   if(orderOffset == 0)
+     {
+      for(j = 0; j < historyTotal; j++)
+        {
+         if(!OrderSelect(j, SELECT_BY_POS, MODE_HISTORY))
+            continue;
+         datetime rowTime = OrderCloseTime();
+         if(rowTime <= 0)
+            rowTime = OrderOpenTime();
+         if(earliestHistoryAt == 0 || (rowTime > 0 && rowTime < earliestHistoryAt))
+            earliestHistoryAt = rowTime;
+        }
+     }
+   if(initialSync && historyPhase == "deals")
+     {
+      dealTotal = 0;
+      hasMoreDeals = false;
+     }
+   else if(initialSync && historyPhase == "orders")
+     {
+      orderEnd = historyTotal;
+      if(orderEnd > orderOffset + maxRows)
+         orderEnd = orderOffset + maxRows;
+      for(j = orderOffset; j < orderEnd; j++)
+        {
+         if(!OrderSelect(j, SELECT_BY_POS, MODE_HISTORY))
+            continue;
+         orderType = OrderType();
+         if(!connectorIsTradeHistoryOrderType(orderType))
+            continue;
+         orderSymbol = connectorJsonEscape(OrderSymbol());
+         if(StringLen(orderSymbol) < 1)
+            continue;
+         if(orderRows > 0)
+            ordersJson += ",";
+         ordersJson +=
+            "{\"order_id\":\"" + IntegerToString(OrderTicket()) +
+            "\",\"symbol\":\"" + orderSymbol +
+            "\",\"side\":\"" + connectorMt4OrderSide(orderType) +
+            "\",\"status\":\"filled\",\"order_type\":\"" + connectorMt4OrderTypeName(orderType) +
+            "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
+            ",\"close_price\":" + DoubleToString(OrderClosePrice(), 5) +
+            ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
+            // comment MUST close its quote before the next key or /events 422s
+            // (orjson \"Extra data\") and transactions_synced_at never stamps → Syncing forever.
+            ",\"comment\":\"" + connectorJsonEscape(OrderComment()) + "\"" +
+            ",\"open_time\":\"" + TimeToString(OrderOpenTime(), TIME_DATE|TIME_SECONDS) + "\"" +
+            ",\"close_time\":\"" + TimeToString(OrderCloseTime(), TIME_DATE|TIME_SECONDS) + "\"" +
+            ",\"login\":\"" + login + "\"}";
+         orderRows++;
+        }
+      hasMoreOrders = (orderOffset + orderRows) < historyTotal;
+     }
+   else if(!initialSync)
+     {
+      historyStart = MathMax(0, historyTotal - maxRows);
+      for(j = historyStart; j < historyTotal; j++)
+        {
+         if(!OrderSelect(j, SELECT_BY_POS, MODE_HISTORY))
+            continue;
+         if(OrderCloseTime() < fromTime && OrderOpenTime() < fromTime)
+            continue;
+         orderType = OrderType();
+         if(!connectorIsTradeHistoryOrderType(orderType))
+            continue;
+         orderSymbol = connectorJsonEscape(OrderSymbol());
+         if(StringLen(orderSymbol) < 1)
+            continue;
+         if(orderRows > 0)
+            ordersJson += ",";
+         ordersJson +=
+            "{\"order_id\":\"" + IntegerToString(OrderTicket()) +
+            "\",\"symbol\":\"" + orderSymbol +
+            "\",\"side\":\"" + connectorMt4OrderSide(orderType) +
+            "\",\"status\":\"filled\",\"order_type\":\"" + connectorMt4OrderTypeName(orderType) +
+            "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
+            ",\"close_price\":" + DoubleToString(OrderClosePrice(), 5) +
+            ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
+            ",\"comment\":\"" + connectorJsonEscape(OrderComment()) + "\"" +
+            ",\"open_time\":\"" + TimeToString(OrderOpenTime(), TIME_DATE|TIME_SECONDS) + "\"" +
+            ",\"close_time\":\"" + TimeToString(OrderCloseTime(), TIME_DATE|TIME_SECONDS) + "\"" +
+            ",\"login\":\"" + login + "\"}";
+         orderRows++;
+        }
+     }
+   ordersJson += "]";
+   string historyPayload =
+      "{\"login\":\"" + login +
+      "\",\"initial\":" + (initialSync ? "true" : "false") +
+      ",\"from_timestamp_ms\":" + IntegerToString((int)fromTime * 1000) +
+      ",\"earliest_available_ms\":" + IntegerToString((int)earliestHistoryAt * 1000) +
+      ",\"history_phase\":\"" + historyPhase +
+      "\",\"deal_offset\":" + IntegerToString(dealOffset) +
+      ",\"deal_page_rows\":0" +
+      ",\"history_total_deals\":" + IntegerToString(dealTotal) +
+      ",\"has_more_deals\":" + (hasMoreDeals ? "true" : "false") +
+      ",\"order_offset\":" + IntegerToString(orderOffset) +
+      ",\"order_page_rows\":" + IntegerToString(orderRows) +
+      ",\"history_total_orders\":" + IntegerToString(historyTotal) +
+      ",\"has_more_orders\":" + (hasMoreOrders ? "true" : "false") +
+      ",\"pagination\":{\"phase\":\"" + historyPhase +
+      "\",\"deal_offset\":" + IntegerToString(dealOffset) +
+      ",\"deal_page_rows\":0,\"deal_total\":" + IntegerToString(dealTotal) +
+      ",\"has_more_deals\":" + (hasMoreDeals ? "true" : "false") +
+      ",\"order_offset\":" + IntegerToString(orderOffset) +
+      ",\"order_page_rows\":" + IntegerToString(orderRows) +
+      ",\"order_total\":" + IntegerToString(historyTotal) +
+      ",\"has_more_orders\":" + (hasMoreOrders ? "true" : "false") + "}" +
+      ",\"deals\":[],\"orders\":" + ordersJson + "}";
+   string innerPayload =
+      "{\"events\":[{\"event_type\":\"history.batch\",\"payload\":{\"history\":" + historyPayload + "}}]}";
+   connectorPostMinimalRoute("events", innerPayload);
+   string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+   if(StringLen(commandIdentifier) > 0)
+     {
+      string resultPayload =
+         "{\"command_id\":\"" + commandIdentifier +
+         "\",\"accepted\":true,\"ea_result\":{\"order_rows\":" + IntegerToString(orderRows) + "}}";
+      connectorPostMinimalRoute("command-result", resultPayload);
+     }
+  }
+
+#define CONNECTOR_EA_MAGIC 26071201
+
+string connectorExtractBalancedJsonObject(string text, int startPosition)
+  {
+   if(startPosition < 0 || startPosition >= StringLen(text))
+      return("");
+   if(StringGetCharacter(text, startPosition) != '{')
+      return("");
+   int depth = 0;
+   bool inString = false;
+   for(int index = startPosition; index < StringLen(text); index++)
+     {
+      int character = StringGetCharacter(text, index);
+      if(character == '\\' && inString)
+        {
+         index++;
+         continue;
+        }
+      if(character == '"')
+        {
+         inString = !inString;
+         continue;
+        }
+      if(inString)
+         continue;
+      if(character == '{')
+         depth++;
+      else if(character == '}')
+        {
+         depth--;
+         if(depth == 0)
+            return(StringSubstr(text, startPosition, index - startPosition + 1));
+        }
+     }
+   return("");
+  }
+
+int connectorSkipJsonWhitespace(string text, int position)
+  {
+   while(position < StringLen(text))
+     {
+      int character = StringGetCharacter(text, position);
+      if(character != ' ' && character != '\t' && character != '\r' && character != '\n')
+         break;
+      position++;
+     }
+   return(position);
+  }
+
+bool connectorIsJsonDigit(int character)
+  {
+   return(character >= '0' && character <= '9');
+  }
+
+bool connectorIsJsonHexDigit(int character)
+  {
+   return(
+      (character >= '0' && character <= '9') ||
+      (character >= 'a' && character <= 'f') ||
+      (character >= 'A' && character <= 'F')
+   );
+  }
+
+int connectorSkipJsonStringToken(string text, int quotePosition)
+  {
+   if(quotePosition >= StringLen(text) || StringGetCharacter(text, quotePosition) != '"')
+      return(-1);
+   for(int stringIndex = quotePosition + 1; stringIndex < StringLen(text); stringIndex++)
+     {
+      int stringCharacter = StringGetCharacter(text, stringIndex);
+      if(stringCharacter == '"')
+         return(stringIndex + 1);
+      if(stringCharacter < 32)
+         return(-1);
+      if(stringCharacter != '\\')
+         continue;
+      stringIndex++;
+      if(stringIndex >= StringLen(text))
+         return(-1);
+      int escapeCharacter = StringGetCharacter(text, stringIndex);
+      if(
+         escapeCharacter == '"' || escapeCharacter == '\\' || escapeCharacter == '/' ||
+         escapeCharacter == 'b' || escapeCharacter == 'f' || escapeCharacter == 'n' ||
+         escapeCharacter == 'r' || escapeCharacter == 't'
+      )
+         continue;
+      if(escapeCharacter != 'u' || stringIndex + 4 >= StringLen(text))
+         return(-1);
+      for(int unicodeOffset = 1; unicodeOffset <= 4; unicodeOffset++)
+        {
+         int hexCharacter = StringGetCharacter(text, stringIndex + unicodeOffset);
+         if(!connectorIsJsonHexDigit(hexCharacter))
+            return(-1);
+        }
+      stringIndex += 4;
+     }
+   return(-1);
+  }
+
+int connectorSkipJsonNumberToken(string text, int numberPosition)
+  {
+   int numberLength = StringLen(text);
+   int numberIndex = numberPosition;
+   if(numberIndex < numberLength && StringGetCharacter(text, numberIndex) == '-')
+      numberIndex++;
+   if(numberIndex >= numberLength)
+      return(-1);
+   int firstDigit = StringGetCharacter(text, numberIndex);
+   if(firstDigit == '0')
+      numberIndex++;
+   else if(firstDigit >= '1' && firstDigit <= '9')
+     {
+      numberIndex++;
+      while(numberIndex < numberLength && connectorIsJsonDigit(StringGetCharacter(text, numberIndex)))
+         numberIndex++;
+     }
+   else
+      return(-1);
+   if(numberIndex < numberLength && StringGetCharacter(text, numberIndex) == '.')
+     {
+      numberIndex++;
+      int fractionStart = numberIndex;
+      while(numberIndex < numberLength && connectorIsJsonDigit(StringGetCharacter(text, numberIndex)))
+         numberIndex++;
+      if(numberIndex == fractionStart)
+         return(-1);
+     }
+   if(
+      numberIndex < numberLength &&
+      (StringGetCharacter(text, numberIndex) == 'e' || StringGetCharacter(text, numberIndex) == 'E')
+   )
+     {
+      numberIndex++;
+      if(
+         numberIndex < numberLength &&
+         (StringGetCharacter(text, numberIndex) == '+' || StringGetCharacter(text, numberIndex) == '-')
+      )
+         numberIndex++;
+      int exponentStart = numberIndex;
+      while(numberIndex < numberLength && connectorIsJsonDigit(StringGetCharacter(text, numberIndex)))
+         numberIndex++;
+      if(numberIndex == exponentStart)
+         return(-1);
+     }
+   return(numberIndex);
+  }
+
+int connectorSkipJsonValueAtDepth(string text, int valuePosition, int depth)
+  {
+   if(depth > 32)
+      return(-1);
+   int position = connectorSkipJsonWhitespace(text, valuePosition);
+   if(position >= StringLen(text))
+      return(-1);
+   int firstCharacter = StringGetCharacter(text, position);
+   if(firstCharacter == '"')
+      return(connectorSkipJsonStringToken(text, position));
+   if(firstCharacter == '{')
+     {
+      int objectPosition = connectorSkipJsonWhitespace(text, position + 1);
+      if(objectPosition < StringLen(text) && StringGetCharacter(text, objectPosition) == '}')
+         return(objectPosition + 1);
+      while(objectPosition < StringLen(text))
+        {
+         int objectKeyEnd = connectorSkipJsonStringToken(text, objectPosition);
+         if(objectKeyEnd < 0)
+            return(-1);
+         int objectColonPosition = connectorSkipJsonWhitespace(text, objectKeyEnd);
+         if(
+            objectColonPosition >= StringLen(text) ||
+            StringGetCharacter(text, objectColonPosition) != ':'
+         )
+            return(-1);
+         int objectValueEnd = connectorSkipJsonValueAtDepth(text, objectColonPosition + 1, depth + 1);
+         if(objectValueEnd < 0)
+            return(-1);
+         objectPosition = connectorSkipJsonWhitespace(text, objectValueEnd);
+         if(objectPosition >= StringLen(text))
+            return(-1);
+         int objectDelimiter = StringGetCharacter(text, objectPosition);
+         if(objectDelimiter == '}')
+            return(objectPosition + 1);
+         if(objectDelimiter != ',')
+            return(-1);
+         objectPosition = connectorSkipJsonWhitespace(text, objectPosition + 1);
+         if(objectPosition >= StringLen(text) || StringGetCharacter(text, objectPosition) == '}')
+            return(-1);
+        }
+      return(-1);
+     }
+   if(firstCharacter == '[')
+     {
+      int arrayPosition = connectorSkipJsonWhitespace(text, position + 1);
+      if(arrayPosition < StringLen(text) && StringGetCharacter(text, arrayPosition) == ']')
+         return(arrayPosition + 1);
+      while(arrayPosition < StringLen(text))
+        {
+         int arrayValueEnd = connectorSkipJsonValueAtDepth(text, arrayPosition, depth + 1);
+         if(arrayValueEnd < 0)
+            return(-1);
+         arrayPosition = connectorSkipJsonWhitespace(text, arrayValueEnd);
+         if(arrayPosition >= StringLen(text))
+            return(-1);
+         int arrayDelimiter = StringGetCharacter(text, arrayPosition);
+         if(arrayDelimiter == ']')
+            return(arrayPosition + 1);
+         if(arrayDelimiter != ',')
+            return(-1);
+         arrayPosition = connectorSkipJsonWhitespace(text, arrayPosition + 1);
+         if(arrayPosition >= StringLen(text) || StringGetCharacter(text, arrayPosition) == ']')
+            return(-1);
+        }
+      return(-1);
+     }
+   if(StringSubstr(text, position, 4) == "true" || StringSubstr(text, position, 4) == "null")
+      return(position + 4);
+   if(StringSubstr(text, position, 5) == "false")
+      return(position + 5);
+   return(connectorSkipJsonNumberToken(text, position));
+  }
+
+int connectorSkipJsonValue(string text, int valuePosition)
+  {
+   return(connectorSkipJsonValueAtDepth(text, valuePosition, 0));
+  }
+
+bool connectorFindDirectJsonFieldValue(
+   string jsonObjectText,
+   string fieldName,
+   int &valuePosition
+)
+  {
+   int position = connectorSkipJsonWhitespace(jsonObjectText, 0);
+   if(position >= StringLen(jsonObjectText) || StringGetCharacter(jsonObjectText, position) != '{')
+      return(false);
+   position++;
+   bool fieldFound = false;
+   int fieldPosition = -1;
+   while(position < StringLen(jsonObjectText))
+     {
+      position = connectorSkipJsonWhitespace(jsonObjectText, position);
+      if(position >= StringLen(jsonObjectText))
+         return(false);
+      if(StringGetCharacter(jsonObjectText, position) == '}')
+        {
+         int trailingPosition = connectorSkipJsonWhitespace(jsonObjectText, position + 1);
+         if(trailingPosition != StringLen(jsonObjectText))
+            return(false);
+         if(fieldFound)
+            valuePosition = fieldPosition;
+         return(fieldFound);
+        }
+      if(StringGetCharacter(jsonObjectText, position) != '"')
+         return(false);
+      int keyStart = position + 1;
+      int keyTokenEnd = connectorSkipJsonStringToken(jsonObjectText, position);
+      if(keyTokenEnd < 0)
+         return(false);
+      string key = StringSubstr(jsonObjectText, keyStart, keyTokenEnd - keyStart - 1);
+      if(StringFind(key, "\\") >= 0)
+         return(false);
+      int colonPosition = connectorSkipJsonWhitespace(jsonObjectText, keyTokenEnd);
+      if(colonPosition >= StringLen(jsonObjectText) || StringGetCharacter(jsonObjectText, colonPosition) != ':')
+         return(false);
+      int directValuePosition = connectorSkipJsonWhitespace(jsonObjectText, colonPosition + 1);
+      int valueEnd = connectorSkipJsonValue(jsonObjectText, directValuePosition);
+      if(valueEnd < 0)
+         return(false);
+      if(key == fieldName)
+        {
+         if(fieldFound)
+            return(false);
+         fieldFound = true;
+         fieldPosition = directValuePosition;
+        }
+      position = connectorSkipJsonWhitespace(jsonObjectText, valueEnd);
+      if(position >= StringLen(jsonObjectText))
+         return(false);
+      int delimiter = StringGetCharacter(jsonObjectText, position);
+      if(delimiter == '}')
+        {
+         int trailingPositionAfterField = connectorSkipJsonWhitespace(jsonObjectText, position + 1);
+         if(trailingPositionAfterField != StringLen(jsonObjectText))
+            return(false);
+         if(fieldFound)
+            valuePosition = fieldPosition;
+         return(fieldFound);
+        }
+      if(delimiter != ',')
+         return(false);
+      position++;
+     }
+   return(false);
+  }
+
+bool connectorIsExactJsonObject(string text)
+  {
+   int objectStart = connectorSkipJsonWhitespace(text, 0);
+   if(objectStart >= StringLen(text) || StringGetCharacter(text, objectStart) != '{')
+      return(false);
+   int objectEnd = connectorSkipJsonValue(text, objectStart);
+   if(objectEnd < 0)
+      return(false);
+   return(connectorSkipJsonWhitespace(text, objectEnd) == StringLen(text));
+  }
+
+string connectorExtractJsonObjectField(string jsonObjectText, string fieldName)
+  {
+   int objectStart = -1;
+   if(!connectorFindDirectJsonFieldValue(jsonObjectText, fieldName, objectStart))
+      return("");
+   if(objectStart >= StringLen(jsonObjectText) || StringGetCharacter(jsonObjectText, objectStart) != '{')
+      return("");
+   int objectEnd = connectorSkipJsonValue(jsonObjectText, objectStart);
+   if(objectEnd < 0)
+      return("");
+   return(StringSubstr(jsonObjectText, objectStart, objectEnd - objectStart));
+  }
+
+bool connectorExtractJsonNonnegativeIntegerField(
+   string jsonObjectText,
+   string fieldName,
+   long maximumValue,
+   long &fieldValue
+)
+  {
+   int valuePosition = -1;
+   if(!connectorFindDirectJsonFieldValue(jsonObjectText, fieldName, valuePosition))
+      return(false);
+   if(valuePosition >= StringLen(jsonObjectText))
+      return(false);
+
+   long parsedValue = 0;
+   int digitCount = 0;
+   bool hasLeadingZero = StringGetCharacter(jsonObjectText, valuePosition) == '0';
+   while(valuePosition < StringLen(jsonObjectText))
+     {
+      int character = StringGetCharacter(jsonObjectText, valuePosition);
+      if(character < '0' || character > '9')
+         break;
+      int digitValue = character - '0';
+      if(parsedValue > (maximumValue - digitValue) / 10)
+         return(false);
+      parsedValue = parsedValue * 10 + digitValue;
+      digitCount++;
+      valuePosition++;
+     }
+   if(digitCount == 0)
+      return(false);
+   if(hasLeadingZero && digitCount > 1)
+      return(false);
+
+   valuePosition = connectorSkipJsonWhitespace(jsonObjectText, valuePosition);
+   if(valuePosition >= StringLen(jsonObjectText))
+      return(false);
+   int delimiter = StringGetCharacter(jsonObjectText, valuePosition);
+   if(delimiter != ',' && delimiter != '}')
+      return(false);
+   fieldValue = parsedValue;
+   return(true);
+  }
+
+double connectorExtractJsonDoubleField(string jsonObjectText, string fieldName, double defaultValue)
+  {
+   string needle = "\"" + fieldName + "\":";
+   int needlePosition = StringFind(jsonObjectText, needle, 0);
+   if(needlePosition < 0)
+      return(defaultValue);
+   int valueStart = needlePosition + StringLen(needle);
+   while(valueStart < StringLen(jsonObjectText))
+     {
+      int character = StringGetCharacter(jsonObjectText, valueStart);
+      if(character == ' ' || character == '\t' || character == '\r' || character == '\n')
+        {
+         valueStart++;
+         continue;
+        }
+      break;
+     }
+   string tail = StringSubstr(jsonObjectText, valueStart);
+   return(StringToDouble(tail));
+  }
+
+bool connectorExtractJsonBoolField(string jsonObjectText, string fieldName, bool defaultValue)
+  {
+   string needle = "\"" + fieldName + "\":";
+   int needlePosition = StringFind(jsonObjectText, needle, 0);
+   if(needlePosition < 0)
+      return(defaultValue);
+   int valueStart = needlePosition + StringLen(needle);
+   string tail = StringSubstr(jsonObjectText, valueStart);
+   StringTrimLeft(tail);
+   if(StringFind(tail, "true", 0) == 0)
+      return(true);
+   if(StringFind(tail, "false", 0) == 0)
+      return(false);
+   return(defaultValue);
+  }
+
+void connectorPostCommandResultDetailed(
+   string commandIdentifier,
+   bool accepted,
+   int ticket,
+   int retcode,
+   string commentText
+  )
+  {
+   string escapedComment = connectorJsonEscape(commentText);
+   string eaResult =
+      "{\"received_at_ms\":" + IntegerToString(GetTickCount()) +
+      ",\"retcode\":" + IntegerToString(retcode) +
+      ",\"comment\":\"" + escapedComment + "\"";
+   if(ticket > 0)
+      eaResult = eaResult + ",\"ticket\":" + IntegerToString(ticket) +
+                 ",\"order_id\":\"" + IntegerToString(ticket) + "\"";
+   eaResult = eaResult + "}";
+   string acceptedLiteral = accepted ? "true" : "false";
+   string innerPayload =
+      "{\"command_id\":\"" + commandIdentifier +
+      "\",\"accepted\":" + acceptedLiteral +
+      ",\"ea_result\":" + eaResult + "}";
+   connectorPostMinimalRoute("command-result", innerPayload);
+  }
+
+int connectorResolveMt4OrderCommand(string actionValue, string orderTypeValue)
+  {
+   bool isBuy = (actionValue == "buy");
+   if(orderTypeValue == "market")
+      return(isBuy ? OP_BUY : OP_SELL);
+   if(orderTypeValue == "limit")
+      return(isBuy ? OP_BUYLIMIT : OP_SELLLIMIT);
+   return(isBuy ? OP_BUYSTOP : OP_SELLSTOP);
+  }
+
+void connectorExecutePlaceOrderCommand(string commandObject)
+  {
+   string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+   string payloadObject = connectorExtractJsonObjectField(commandObject, "payload");
+   if(StringLen(commandIdentifier) < 1 || StringLen(payloadObject) < 2)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "missing command_id or payload");
+      return;
+     }
+
+   string symbolValue = connectorExtractJsonStringField(payloadObject, "symbol");
+   string actionValue = connectorExtractJsonStringField(payloadObject, "action");
+   string orderTypeValue = connectorExtractJsonStringField(payloadObject, "order_type");
+   double volumeLots = connectorExtractJsonDoubleField(payloadObject, "order_qty", 0.0);
+   double limitPrice = connectorExtractJsonDoubleField(payloadObject, "price", 0.0);
+   double stopEntryPrice = connectorExtractJsonDoubleField(payloadObject, "stop_price", 0.0);
+   double stopLossPrice = connectorExtractJsonDoubleField(payloadObject, "stop_loss", 0.0);
+   double takeProfitPrice = connectorExtractJsonDoubleField(payloadObject, "take_profit", 0.0);
+
+   if(StringLen(symbolValue) < 1 || volumeLots <= 0.0 || (actionValue != "buy" && actionValue != "sell"))
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "invalid place payload");
+      return;
+     }
+   if(orderTypeValue != "market" && orderTypeValue != "limit" && orderTypeValue != "stop")
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "unsupported order_type");
+      return;
+     }
+
+   int orderCommand = connectorResolveMt4OrderCommand(actionValue, orderTypeValue);
+   double sendPrice = 0.0;
+   if(orderTypeValue == "market")
+      sendPrice = (actionValue == "buy") ? MarketInfo(symbolValue, MODE_ASK) : MarketInfo(symbolValue, MODE_BID);
+   else if(orderTypeValue == "limit")
+      sendPrice = limitPrice;
+   else
+      sendPrice = stopEntryPrice;
+   if(sendPrice <= 0.0)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "price required");
+      return;
+     }
+
+   ResetLastError();
+   int ticket = OrderSend(
+      symbolValue,
+      orderCommand,
+      volumeLots,
+      sendPrice,
+      20,
+      stopLossPrice,
+      takeProfitPrice,
+      "connector",
+      CONNECTOR_EA_MAGIC,
+      0,
+      CLR_NONE
+   );
+   if(ticket < 0)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, GetLastError(), "OrderSend failed");
+      return;
+     }
+   connectorPostCommandResultDetailed(commandIdentifier, true, ticket, 0, "ok");
+  }
+
+void connectorExecuteCancelOrderCommand(string commandObject)
+  {
+   string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+   string payloadObject = connectorExtractJsonObjectField(commandObject, "payload");
+   string orderIdText = connectorExtractJsonStringField(payloadObject, "order_id");
+   if(StringLen(orderIdText) < 1)
+      orderIdText = connectorExtractJsonStringField(payloadObject, "orderId");
+   int orderTicket = (int)StringToInteger(orderIdText);
+   if(orderTicket <= 0)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "order_id required");
+      return;
+     }
+   if(!OrderSelect(orderTicket, SELECT_BY_TICKET))
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, orderTicket, GetLastError(), "order not found");
+      return;
+     }
+   ResetLastError();
+   if(!OrderDelete(orderTicket))
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, orderTicket, GetLastError(), "OrderDelete failed");
+      return;
+     }
+   connectorPostCommandResultDetailed(commandIdentifier, true, orderTicket, 0, "ok");
+  }
+
+void connectorExecuteModifyOrderCommand(string commandObject)
+  {
+   string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+   string payloadObject = connectorExtractJsonObjectField(commandObject, "payload");
+   string modifyTarget = connectorExtractJsonStringField(payloadObject, "modify_target");
+   if(StringLen(modifyTarget) < 1)
+      modifyTarget = "order";
+
+   double stopLossPrice = connectorExtractJsonDoubleField(payloadObject, "stop_loss", -1.0);
+   double takeProfitPrice = connectorExtractJsonDoubleField(payloadObject, "take_profit", -1.0);
+   bool clearStopLoss = connectorExtractJsonBoolField(payloadObject, "clear_stop_loss", false);
+   bool clearTakeProfit = connectorExtractJsonBoolField(payloadObject, "clear_take_profit", false);
+
+   int targetTicket = 0;
+   if(modifyTarget == "position_risk")
+     {
+      string positionIdText = connectorExtractJsonStringField(payloadObject, "position_id");
+      targetTicket = (int)StringToInteger(positionIdText);
+     }
+   else
+     {
+      string orderIdText = connectorExtractJsonStringField(payloadObject, "order_id");
+      targetTicket = (int)StringToInteger(orderIdText);
+     }
+   if(targetTicket <= 0)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "ticket required");
+      return;
+     }
+   if(!OrderSelect(targetTicket, SELECT_BY_TICKET))
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, targetTicket, GetLastError(), "order/position not found");
+      return;
+     }
+
+   double nextPrice = OrderOpenPrice();
+   if(modifyTarget != "position_risk")
+     {
+      double requestedPrice = connectorExtractJsonDoubleField(payloadObject, "price", -1.0);
+      double stopTrigger = connectorExtractJsonDoubleField(payloadObject, "stop_price", -1.0);
+      if(requestedPrice >= 0.0)
+         nextPrice = requestedPrice;
+      if(stopTrigger >= 0.0)
+         nextPrice = stopTrigger;
+     }
+   double nextStopLoss = clearStopLoss ? 0.0 : (stopLossPrice >= 0.0 ? stopLossPrice : OrderStopLoss());
+   double nextTakeProfit = clearTakeProfit ? 0.0 : (takeProfitPrice >= 0.0 ? takeProfitPrice : OrderTakeProfit());
+
+   ResetLastError();
+   if(!OrderModify(targetTicket, nextPrice, nextStopLoss, nextTakeProfit, 0, CLR_NONE))
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, targetTicket, GetLastError(), "OrderModify failed");
+      return;
+     }
+   connectorPostCommandResultDetailed(commandIdentifier, true, targetTicket, 0, "ok");
+  }
+
+void connectorDrainPendingCommands(string heartbeatResponseBody)
+  {
+   int searchPosition = StringFind(heartbeatResponseBody, "\"pending_commands\"", 0);
+   if(searchPosition < 0)
+      return;
+   int openBracket = StringFind(heartbeatResponseBody, "[", searchPosition);
+   if(openBracket < 0)
+      return;
+   int closeBracket = StringFind(heartbeatResponseBody, "]", openBracket);
+   if(closeBracket <= openBracket + 1)
+      return;
+   string commandsBlock = StringSubstr(heartbeatResponseBody, openBracket + 1, closeBracket - openBracket - 1);
+   if(StringLen(commandsBlock) < 2)
+      return;
+   int commandCursor = 0;
+   while(commandCursor < StringLen(commandsBlock))
+     {
+      int objectStart = StringFind(commandsBlock, "{", commandCursor);
+      if(objectStart < 0)
+         break;
+      string commandObject = connectorExtractBalancedJsonObject(commandsBlock, objectStart);
+      if(StringLen(commandObject) < 2)
+         break;
+      string commandKind = connectorExtractJsonStringField(commandObject, "kind");
+      if(commandKind == "sync_history")
+         connectorExecuteSyncHistoryCommand(commandObject);
+      else if(commandKind == "place_order")
+         connectorExecutePlaceOrderCommand(commandObject);
+      else if(commandKind == "cancel_order")
+         connectorExecuteCancelOrderCommand(commandObject);
+      else if(commandKind == "modify_order")
+         connectorExecuteModifyOrderCommand(commandObject);
+      else
+        {
+         string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+         if(StringLen(commandIdentifier) > 0)
+            connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "unsupported command kind");
+        }
+      commandCursor = objectStart + StringLen(commandObject);
+     }
+  }
+
+string connectorExtractJsonStringField(string jsonObjectText, string fieldName)
+  {
+   int valuePosition = -1;
+   if(!connectorFindDirectJsonFieldValue(jsonObjectText, fieldName, valuePosition))
+      return("");
+   if(valuePosition >= StringLen(jsonObjectText) || StringGetCharacter(jsonObjectText, valuePosition) != '"')
+      return("");
+   for(int closingQuote = valuePosition + 1; closingQuote < StringLen(jsonObjectText); closingQuote++)
+     {
+      int character = StringGetCharacter(jsonObjectText, closingQuote);
+      if(character == '\\')
+        {
+         closingQuote++;
+         continue;
+        }
+      if(character == '"')
+         return(StringSubstr(jsonObjectText, valuePosition + 1, closingQuote - valuePosition - 1));
+     }
+   return("");
+  }
+
+void connectorPostCommandResult(string commandIdentifier)
+  {
+   connectorPostCommandResultDetailed(commandIdentifier, true, 0, 0, "ack");
+  }
+
+string connectorBuildCanonicalPayloadJson(
+   int sequenceNumber,
+   int secretVersion,
+   string platformValue,
+   string innerPayloadJson
+)
+  {
+   // Must match Python json.dumps(..., sort_keys=True): connector_version, payload, platform, secret_version, sequence.
+   return(
+      "{\"connector_version\":\"" + CONNECTOR_VERSION +
+      "\",\"payload\":" + innerPayloadJson +
+      ",\"platform\":\"" + platformValue +
+      "\",\"secret_version\":" + IntegerToString(secretVersion) +
+      ",\"sequence\":" + IntegerToString(sequenceNumber) + "}"
+   );
+  }
+
+string connectorHmacSha256Hex(string secretValue, string messageValue)
+  {
+   int i;
+   int j;
+   char secretBytes[];
+   StringToCharArray(secretValue, secretBytes, 0, WHOLE_ARRAY);
+   if(ArraySize(secretBytes) > 0 && secretBytes[ArraySize(secretBytes) - 1] == 0)
+      ArrayResize(secretBytes, ArraySize(secretBytes) - 1);
+
+   char keyBlock[];
+   ArrayResize(keyBlock, 64);
+   ArrayInitialize(keyBlock, 0);
+   if(ArraySize(secretBytes) > 64)
+     {
+      char hashedKey[];
+      char empty[];
+      CryptEncode(CRYPT_HASH_SHA256, secretBytes, empty, hashedKey);
+      for(i = 0; i < 32 && i < ArraySize(hashedKey); i++)
+         keyBlock[i] = hashedKey[i];
+     }
+   else
+     {
+      for(i = 0; i < ArraySize(secretBytes); i++)
+         keyBlock[i] = secretBytes[i];
+     }
+
+   char innerKeyPad[];
+   char outerKeyPad[];
+   ArrayResize(innerKeyPad, 64);
+   ArrayResize(outerKeyPad, 64);
+   for(i = 0; i < 64; i++)
+     {
+      innerKeyPad[i] = (char)(keyBlock[i] ^ 0x36);
+      outerKeyPad[i] = (char)(keyBlock[i] ^ 0x5c);
+     }
+
+   char messageBytes[];
+   StringToCharArray(messageValue, messageBytes, 0, WHOLE_ARRAY);
+   if(ArraySize(messageBytes) > 0 && messageBytes[ArraySize(messageBytes) - 1] == 0)
+      ArrayResize(messageBytes, ArraySize(messageBytes) - 1);
+
+   char innerInput[];
+   ArrayResize(innerInput, 64 + ArraySize(messageBytes));
+   for(i = 0; i < 64; i++)
+      innerInput[i] = innerKeyPad[i];
+   for(j = 0; j < ArraySize(messageBytes); j++)
+      innerInput[64 + j] = messageBytes[j];
+
+   char innerHash[];
+   char emptyKey[];
+   CryptEncode(CRYPT_HASH_SHA256, innerInput, emptyKey, innerHash);
+
+   char outerInput[];
+   ArrayResize(outerInput, 64 + ArraySize(innerHash));
+   for(i = 0; i < 64; i++)
+      outerInput[i] = outerKeyPad[i];
+   for(j = 0; j < ArraySize(innerHash); j++)
+      outerInput[64 + j] = innerHash[j];
+
+   char outerHash[];
+   CryptEncode(CRYPT_HASH_SHA256, outerInput, emptyKey, outerHash);
+
+   string hexResult = "";
+   for(i = 0; i < ArraySize(outerHash); i++)
+     {
+      string byteHex = StringFormat("%02x", (int)outerHash[i] & 0xFF);
+      hexResult += byteHex;
+     }
+   return(hexResult);
+  }
+
+int connectorPostMinimalRouteAttempt(
+   string routeSuffix,
+   string innerPayloadJson,
+   int sequenceValue,
+   string &responseText
+)
+  {
+   if(StringLen(g_ingestBaseUrl) < 8)
+      return(-1);
+   string requestUrl = connectorBuildRouteUrl(routeSuffix);
+   string canonicalBody = connectorBuildCanonicalPayloadJson(
+      sequenceValue,
+      SecretVersion,
+      Platform,
+      innerPayloadJson
+   );
+   char postData[];
+   int postLen = StringToCharArray(canonicalBody, postData, 0, WHOLE_ARRAY);
+   if(postLen > 0)
+      postLen -= 1;
+   ArrayResize(postData, postLen);
+
+   string httpHeaders = "Content-Type: application/json\r\n";
+   httpHeaders += wireHeaderPrefix() + "Connector-Id: " + ConnectorId + "\r\n";
+   httpHeaders += wireHeaderPrefix() + "Secret-Version: " + IntegerToString(SecretVersion) + "\r\n";
+   httpHeaders += wireHeaderPrefix() + "Scheme-Version: " + IntegerToString(SigningSchemeVersion) + "\r\n";
+   httpHeaders += wireHeaderPrefix() + "Timestamp: " + IntegerToString(TimeGMT()) + "\r\n";
+   if(SignEnvelopes)
+     {
+      string signatureHex = connectorHmacSha256Hex(ConnectorSecret, canonicalBody);
+      httpHeaders += wireHeaderPrefix() + "Signature: " + signatureHex + "\r\n";
+     }
+
+   char responseData[];
+   string responseHeaders;
+   ResetLastError();
+   int httpCode = WebRequest(
+      "POST",
+      requestUrl,
+      httpHeaders,
+      12000,
+      postData,
+      responseData,
+      responseHeaders
+   );
+   if(httpCode == -1)
+     {
+      int lastErrorCode = GetLastError();
+      Print(
+         "Connector WebRequest failed route=",
+         routeSuffix,
+         " err=",
+         lastErrorCode
+      );
+      if(lastErrorCode == 4060)
+         Print(
+            "Connector err 4060: URL not allowed. Add ",
+            g_webRequestAllowlistOrigin,
+            " under Tools->Options->Expert Advisors, then restart MT4."
+         );
+      else if(lastErrorCode == 5200)
+         Print(
+            "Connector err 5200: TCP connect failed (allowlist is OK). Confirm Background is running at ",
+            g_webRequestAllowlistOrigin,
+            ". Test in cmd: curl ",
+            g_webRequestAllowlistOrigin,
+            "/docs — broker-branded MT4 builds may block external WebRequest entirely."
+         );
+      return(-1);
+     }
+   responseText = CharArrayToString(responseData, 0, WHOLE_ARRAY);
+   return(httpCode);
+  }
+
+bool connectorTryExtractSequenceRecovery(string responseText, int &expectedSequence)
+  {
+   if(!connectorIsExactJsonObject(responseText))
+      return(false);
+   string errorObject = connectorExtractJsonObjectField(responseText, "error");
+   if(StringLen(errorObject) < 2)
+      return(false);
+   string errorCode = connectorExtractJsonStringField(errorObject, "code");
+   if(errorCode != "MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER")
+      return(false);
+   string detailsObject = connectorExtractJsonObjectField(errorObject, "details");
+   if(StringLen(detailsObject) < 2)
+      return(false);
+   long parsedSequence = -1;
+   if(!connectorExtractJsonNonnegativeIntegerField(
+      detailsObject,
+      "expected_sequence",
+      CONNECTOR_MAX_RECOVERABLE_SEQUENCE,
+      parsedSequence
+   ))
+      return(false);
+   expectedSequence = (int)parsedSequence;
+   return(true);
+  }
+
+bool connectorSequenceRecoveryParserSelfTest()
+  {
+   int parsedSequence = -1;
+   string validResponse =
+      "{\"meta\":[true,false,null,-1.5e+2,{\"ok\":\"yes\"}],\"error\":{" +
+      "\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\",\"details\":{" +
+      "\"expected_sequence\":7,\"last_acknowledged_sequence\":6}}}";
+   if(!connectorTryExtractSequenceRecovery(validResponse, parsedSequence) || parsedSequence != 7)
+      return(false);
+
+   string malformedResponses[14];
+   malformedResponses[0] =
+      "{\"error\":{\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\",\"details\":{" +
+      "\"junk\":bogus,\"expected_sequence\":7}}}";
+   malformedResponses[1] =
+      "{\"error\":{\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\",\"details\":{" +
+      "\"expected_sequence\":7}garbage}}";
+   malformedResponses[2] =
+      "{\"error\":{\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\",\"details\":{" +
+      "\"expected_sequence\":7}}garbage}";
+   malformedResponses[3] =
+      "{\"error\":{\"code\":null,\"later\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\"," +
+      "\"details\":{\"expected_sequence\":7}}}";
+   malformedResponses[4] =
+      "{\"error\":{\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\",\"details\":{" +
+      "\"nested\":{\"expected_sequence\":7}}}}";
+   malformedResponses[5] =
+      "{\"error\":{\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\",\"details\":{" +
+      "\"expected_sequence\":7,}}}";
+   malformedResponses[6] =
+      "{\"error\":{\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\",\"details\":{" +
+      "\"expected_sequence\":7}},\"error\":{\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\"," +
+      "\"details\":{\"expected_sequence\":8}}}";
+   malformedResponses[7] =
+      "{\"error\":{\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\",\"details\":{" +
+      "\"expected_sequence\":7,\"expected_sequence\":8}}}";
+   malformedResponses[8] =
+      "{\"error\":{\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\",\"details\":{" +
+      "\"expected_sequence\":7}},\"bad_string\":\"\\q\"}";
+   malformedResponses[9] =
+      "{\"error\":{\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\",\"details\":{" +
+      "\"expected_sequence\":7}}} trailing";
+   malformedResponses[10] =
+      "{\"\\u0065rror\":{},\"error\":{\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\"," +
+      "\"details\":{\"expected_sequence\":7}}}";
+   malformedResponses[11] =
+      "{\"error\":{\"\\u0063ode\":\"OTHER\"," +
+      "\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\"," +
+      "\"details\":{\"expected_sequence\":7}}}";
+   malformedResponses[12] =
+      "{\"error\":{\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\"," +
+      "\"\\u0064etails\":{},\"details\":{\"expected_sequence\":7}}}";
+   malformedResponses[13] =
+      "{\"error\":{\"code\":\"MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER\",\"details\":{" +
+      "\"\\u0065xpected_sequence\":8,\"expected_sequence\":7}}}";
+   for(int caseIndex = 0; caseIndex < ArraySize(malformedResponses); caseIndex++)
+     {
+      parsedSequence = -1;
+      if(connectorTryExtractSequenceRecovery(malformedResponses[caseIndex], parsedSequence))
+         return(false);
+     }
+   return(true);
+  }
+
+string connectorPostMinimalRoute(string routeSuffix, string innerPayloadJson)
+  {
+   if(g_ingestSequence > CONNECTOR_MAX_RECOVERABLE_SEQUENCE)
+     {
+      Print("Connector sequence exhausted; refusing request before send.");
+      return("");
+     }
+   string responseText = "";
+   int httpCode = connectorPostMinimalRouteAttempt(
+      routeSuffix,
+      innerPayloadJson,
+      g_ingestSequence,
+      responseText
+   );
+   if(httpCode >= 200 && httpCode <= 299)
+     {
+      g_ingestSequence++;
+      connectorPersistIngestSequence();
+      return(responseText);
+     }
+
+   int expectedSequence = -1;
+   if(httpCode == 409 && connectorTryExtractSequenceRecovery(responseText, expectedSequence))
+     {
+      g_sequenceRecoveryCount++;
+      Print(
+         "Connector sequence recovery route=",
+         routeSuffix,
+         " count=",
+         g_sequenceRecoveryCount,
+         " duplicate_installation_possible=",
+         (g_sequenceRecoveryCount > 1)
+      );
+      g_ingestSequence = expectedSequence;
+      string retryResponseText = "";
+      int retryHttpCode = connectorPostMinimalRouteAttempt(
+         routeSuffix,
+         innerPayloadJson,
+         expectedSequence,
+         retryResponseText
+      );
+      if(retryHttpCode >= 200 && retryHttpCode <= 299)
+        {
+         g_ingestSequence = expectedSequence + 1;
+         connectorPersistIngestSequence();
+         return(retryResponseText);
+        }
+      Print("Connector sequence recovery failed route=", routeSuffix, " status=", retryHttpCode);
+      return("");
+     }
+
+   Print("Connector HTTP failure route=", routeSuffix, " status=", httpCode);
+   return("");
+  }
+
+// Legacy transport and replay-state namespace remain byte-compatible.
+string wireHeaderPrefix()
+  {
+   ushort chars[] = {88,45,70,105,110,97,116,105,99,45};
+   return(ShortArrayToString(chars));
+  }
+string legacySequencePrefix()
+  {
+   ushort chars[] = {70,73,78,65,84,73,67,95,78,69,88,84,95,83,69,81,85,69,78,67,69,95};
+   return(ShortArrayToString(chars));
+  }
