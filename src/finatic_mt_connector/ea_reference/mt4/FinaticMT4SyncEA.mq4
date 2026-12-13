@@ -17,6 +17,8 @@
 input string FinaticConnectorId = "";
 input string FinaticConnectorSecret = "";
 input string FinaticIngestUrl = "";
+// Set by the Finatic provisioner on Finatic-hosted terminals only. Leave empty on your own terminal.
+input string FinaticRunnerToken = "";
 
 string g_webRequestAllowlistOrigin = "";
 
@@ -57,6 +59,8 @@ int OnInit()
 void OnDeinit(const int reason)
   {
    EventKillTimer();
+   if(g_runnerStandby)
+      Comment("");
   }
 
 void OnTick()
