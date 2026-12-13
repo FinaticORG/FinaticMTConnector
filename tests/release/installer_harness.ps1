@@ -1,5 +1,5 @@
 param([string]$FixtureDirectory, [string]$DataDirectory, [string]$Platform,
-  [string]$ReleaseTag = 'v1.0.4', [string]$InstalledReleaseTag = '',
+  [string]$ReleaseTag = 'v1.0.5', [string]$InstalledReleaseTag = '',
   [string]$Mode = 'normal', [switch]$AllowDowngrade, [switch]$NoConfirmation)
 $ErrorActionPreference = 'Stop'
 # Load cmdlets before boundary overrides; Windows PowerShell autoload must not
@@ -81,7 +81,7 @@ function global:Get-Process {
     return @{ ProcessName = 'terminal64' }
   }
   if ($global:Mode -eq 'occupied' -and $global:ProcessCalls -gt 1) {
-    $n = if ($global:Platform -eq 'MT4') { 'MQL4/Experts/FinaticMT4ConnectorEA.ex4' } else { 'MQL5/Experts/FinaticMT5ConnectorEA.ex5' }
+    $n = if ($global:Platform -eq 'MT4') { 'MQL4/Experts/MT4ConnectorEA.ex4' } else { 'MQL5/Experts/MT5ConnectorEA.ex5' }
     Hit-Fault
     $global:Held = [IO.File]::Open((Join-Path $global:DataDirectory $n), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
   }
@@ -90,13 +90,13 @@ function global:Get-Process {
 function global:Get-FileHash {
   param($LiteralPath, $Algorithm, $ErrorAction)
   $global:HashCalls++
-  if ($global:Mode -eq 'staged-partial' -and (Split-Path -Leaf $LiteralPath) -like '.finatic-incoming-*') {
+  if ($global:Mode -eq 'staged-partial' -and (Split-Path -Leaf $LiteralPath) -like '.connector-incoming-*') {
     Hit-Fault
     [IO.File]::WriteAllText($LiteralPath, 'synthetic partial write')
   }
   $value = Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $LiteralPath -Algorithm $Algorithm
   if ($global:Mode -eq 'postverify' -and -not $global:Corrupted -and $LiteralPath -match 'ConnectorEA\.ex[45]$' -and $LiteralPath.StartsWith($global:DataDirectory)) {
-    $backups = @(Get-ChildItem -LiteralPath (Split-Path -Parent $LiteralPath) -Force -Filter '.finatic-backup-*')
+    $backups = @(Get-ChildItem -LiteralPath (Split-Path -Parent $LiteralPath) -Force -Filter '.connector-backup-*')
     if ($backups.Count -gt 0) {
       $global:PostReplace = @{
         targetHash = $value.Hash.ToLowerInvariant()
@@ -123,15 +123,15 @@ try {
   } else {
     # Supplemental core coverage, NOT Windows/entrypoint acceptance evidence.
     . (Join-Path $repo 'scripts/install/installer-core.ps1')
-    function Assert-FinaticWindows([string]$Root) {
+    function Assert-ConnectorWindows([string]$Root) {
       if (-not [IO.Path]::IsPathRooted($Root) -or $Root.Contains('..')) { throw 'Absolute path required.' }
     }
-    function New-FinaticPrivateStage {
+    function New-ConnectorPrivateStage {
       $p = Join-Path $global:FixtureDirectory ([guid]::NewGuid().ToString('N'))
       $null = [IO.Directory]::CreateDirectory($p)
       return $p
     }
-    Invoke-FinaticInstaller @params | ConvertTo-Json -Compress
+    Invoke-ConnectorInstaller @params | ConvertTo-Json -Compress
   }
 } catch {
   Save-Failure $_

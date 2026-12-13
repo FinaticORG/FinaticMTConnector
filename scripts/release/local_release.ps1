@@ -33,7 +33,7 @@ function Assert-EaVersionMarkers {
   if (($sourceText.Split($displayMarker).Count - 1) -lt 2) {
     throw "$Platform description/startup version does not match $VersionValue."
   }
-  $signedBodyMarker = "#define FINATIC_CONNECTOR_VERSION `"$VersionValue`""
+  $signedBodyMarker = "#define CONNECTOR_VERSION `"$VersionValue`""
   if (($sourceText.Split($signedBodyMarker).Count - 1) -ne 1) {
     throw "$Platform signed connector version does not match $VersionValue."
   }
@@ -55,15 +55,19 @@ function Assert-MetaEditorCompileLog {
 function Assert-ReleaseBundle {
   param([string]$DistDirectory, [string]$ReleaseTag, [string]$ReleaseCommit)
 
+  . (Join-Path $PSScriptRoot "white_label_guards.ps1")
+  Assert-WhiteLabelBundle -Directory $DistDirectory
   $assetNames = @(
-    "FinaticMT4ConnectorEA.ex4"
-    "FinaticMT5ConnectorEA.ex5"
-    "FinaticMT4ConnectorEA.mq4"
-    "FinaticMT5ConnectorEA.mq5"
-    "FinaticMT4ConnectorEA.build.log"
-    "FinaticMT5ConnectorEA.build.log"
+    "MT4ConnectorEA.ex4"
+    "MT5ConnectorEA.ex5"
+    "MT4ConnectorEA.mq4"
+    "MT5ConnectorEA.mq5"
+    "MT4ConnectorEA.build.log"
+    "MT5ConnectorEA.build.log"
     "build-provenance.txt"
     "release-notes.md"
+    "install-ea.ps1"
+    "installer-core.ps1"
   )
   $checksumPath = Join-Path $DistDirectory "checksums.sha256"
   if (-not (Test-Path $checksumPath)) {
@@ -107,19 +111,21 @@ function Publish-ReleaseBundle {
     "release"
     "create"
     $ReleaseTag
-    "$DistDirectory\FinaticMT4ConnectorEA.ex4"
-    "$DistDirectory\FinaticMT5ConnectorEA.ex5"
-    "$DistDirectory\FinaticMT4ConnectorEA.mq4"
-    "$DistDirectory\FinaticMT5ConnectorEA.mq5"
-    "$DistDirectory\FinaticMT4ConnectorEA.build.log"
-    "$DistDirectory\FinaticMT5ConnectorEA.build.log"
+    "$DistDirectory\MT4ConnectorEA.ex4"
+    "$DistDirectory\MT5ConnectorEA.ex5"
+    "$DistDirectory\MT4ConnectorEA.mq4"
+    "$DistDirectory\MT5ConnectorEA.mq5"
+    "$DistDirectory\MT4ConnectorEA.build.log"
+    "$DistDirectory\MT5ConnectorEA.build.log"
     "$DistDirectory\build-provenance.txt"
     "$DistDirectory\checksums.sha256"
     "$DistDirectory\release-notes.md"
+    "$DistDirectory\install-ea.ps1"
+    "$DistDirectory\installer-core.ps1"
     "--repo"
     "FinaticORG/FinaticMTConnector"
     "--title"
-    "Finatic MT Connector $ReleaseTag"
+    "MT Connector $ReleaseTag"
     "--notes-file"
     "$DistDirectory\release-notes.md"
   )
@@ -270,8 +276,8 @@ $mt5EditorPath = Resolve-MetaEditorPath -Candidates @(
 
 New-Item -ItemType Directory -Path $distDirectory -Force | Out-Null
 
-$mt4SourcePath = Join-Path $repoRoot "src\finatic_mt_connector\ea_reference\mt4\FinaticMT4ConnectorEA.mq4"
-$mt5SourcePath = Join-Path $repoRoot "src\finatic_mt_connector\ea_reference\mt5\FinaticMT5ConnectorEA.mq5"
+$mt4SourcePath = Join-Path $repoRoot "src\finatic_mt_connector\ea_reference\mt4\MT4ConnectorEA.mq4"
+$mt5SourcePath = Join-Path $repoRoot "src\finatic_mt_connector\ea_reference\mt5\MT5ConnectorEA.mq5"
 Assert-EaVersionMarkers -SourcePath $mt4SourcePath -VersionValue $projectVersion -Platform "MT4"
 Assert-EaVersionMarkers -SourcePath $mt5SourcePath -VersionValue $projectVersion -Platform "MT5"
 $pythonReferencePath = Join-Path $repoRoot "src\finatic_mt_connector\ea_reference\reference_connector_base.py"
@@ -289,8 +295,8 @@ $mt5TerminalRootPath = Get-TerminalRootFromMetaEditor -MetaEditorPath $mt5Editor
 $mt4ExpertsPath = Resolve-ExpertsDirectoryPath -PlatformFolderName "MQL4" -TerminalRootPath $mt4TerminalRootPath
 $mt5ExpertsPath = Resolve-ExpertsDirectoryPath -PlatformFolderName "MQL5" -TerminalRootPath $mt5TerminalRootPath
 
-$mt4CompilePath = Join-Path $mt4ExpertsPath "FinaticMT4ConnectorEA.mq4"
-$mt5CompilePath = Join-Path $mt5ExpertsPath "FinaticMT5ConnectorEA.mq5"
+$mt4CompilePath = Join-Path $mt4ExpertsPath "MT4ConnectorEA.mq4"
+$mt5CompilePath = Join-Path $mt5ExpertsPath "MT5ConnectorEA.mq5"
 $mt4BinaryPath = [System.IO.Path]::ChangeExtension($mt4CompilePath, ".ex4")
 $mt5BinaryPath = [System.IO.Path]::ChangeExtension($mt5CompilePath, ".ex5")
 
@@ -317,14 +323,14 @@ $global:LASTEXITCODE = 0
 Assert-MetaEditorCompileLog -LogPath $mt5BuildLogPath -Platform "MT5"
 Assert-FreshCompiledBinary -ExpectedPath $mt5BinaryPath -Platform "MT5" -CompileStartedAtUtc $mt5CompileStartedAtUtc
 
-Copy-Item $mt4BinaryPath (Join-Path $distDirectory "FinaticMT4ConnectorEA.ex4") -Force
-Copy-Item $mt5BinaryPath (Join-Path $distDirectory "FinaticMT5ConnectorEA.ex5") -Force
-Copy-Item $mt4SourcePath (Join-Path $distDirectory "FinaticMT4ConnectorEA.mq4") -Force
-Copy-Item $mt5SourcePath (Join-Path $distDirectory "FinaticMT5ConnectorEA.mq5") -Force
-Copy-Item $mt4BuildLogPath (Join-Path $distDirectory "FinaticMT4ConnectorEA.build.log") -Force
-Copy-Item $mt5BuildLogPath (Join-Path $distDirectory "FinaticMT5ConnectorEA.build.log") -Force
+Copy-Item $mt4BinaryPath (Join-Path $distDirectory "MT4ConnectorEA.ex4") -Force
+Copy-Item $mt5BinaryPath (Join-Path $distDirectory "MT5ConnectorEA.ex5") -Force
+Copy-Item $mt4SourcePath (Join-Path $distDirectory "MT4ConnectorEA.mq4") -Force
+Copy-Item $mt5SourcePath (Join-Path $distDirectory "MT5ConnectorEA.mq5") -Force
+Copy-Item $mt4BuildLogPath (Join-Path $distDirectory "MT4ConnectorEA.build.log") -Force
+Copy-Item $mt5BuildLogPath (Join-Path $distDirectory "MT5ConnectorEA.build.log") -Force
 
-$publishedBinaries = @("FinaticMT4ConnectorEA.ex4", "FinaticMT5ConnectorEA.ex5")
+$publishedBinaries = @("MT4ConnectorEA.ex4", "MT5ConnectorEA.ex5")
 foreach ($binaryName in $publishedBinaries) {
   $binaryPath = Join-Path $distDirectory $binaryName
   if ((Get-Item $binaryPath).Length -le 0) {
@@ -345,8 +351,8 @@ $provenanceLines = @(
   "mt5_compiler_version=$mt5EditorVersion"
   "mt4_source_sha256=$((Get-FileHash $mt4SourcePath -Algorithm SHA256).Hash.ToLower())"
   "mt5_source_sha256=$((Get-FileHash $mt5SourcePath -Algorithm SHA256).Hash.ToLower())"
-  "mt4_binary_sha256=$((Get-FileHash (Join-Path $distDirectory 'FinaticMT4ConnectorEA.ex4') -Algorithm SHA256).Hash.ToLower())"
-  "mt5_binary_sha256=$((Get-FileHash (Join-Path $distDirectory 'FinaticMT5ConnectorEA.ex5') -Algorithm SHA256).Hash.ToLower())"
+  "mt4_binary_sha256=$((Get-FileHash (Join-Path $distDirectory 'MT4ConnectorEA.ex4') -Algorithm SHA256).Hash.ToLower())"
+  "mt5_binary_sha256=$((Get-FileHash (Join-Path $distDirectory 'MT5ConnectorEA.ex5') -Algorithm SHA256).Hash.ToLower())"
 )
 [System.IO.File]::WriteAllLines($provenancePath, $provenanceLines, [System.Text.UTF8Encoding]::new($false))
 
@@ -356,15 +362,15 @@ $recentChanges = Invoke-CheckedNativeOutput `
   -Arguments @("log", "--oneline", "-n", "15") `
   -FailureMessage "Unable to read release changelog history."
 $releaseNotesLines = @(
-  "## Finatic MT Connector $releaseTag"
+  "## MT Connector $releaseTag"
   ""
   "### Included artifacts"
-  "- FinaticMT4ConnectorEA.ex4"
-  "- FinaticMT5ConnectorEA.ex5"
-  "- FinaticMT4ConnectorEA.mq4"
-  "- FinaticMT5ConnectorEA.mq5"
-  "- FinaticMT4ConnectorEA.build.log"
-  "- FinaticMT5ConnectorEA.build.log"
+  "- MT4ConnectorEA.ex4"
+  "- MT5ConnectorEA.ex5"
+  "- MT4ConnectorEA.mq4"
+  "- MT5ConnectorEA.mq5"
+  "- MT4ConnectorEA.build.log"
+  "- MT5ConnectorEA.build.log"
   "- build-provenance.txt"
   "- checksums.sha256"
   ""
@@ -373,23 +379,30 @@ $releaseNotesLines = @(
   'sha256sum -c checksums.sha256'
   '```'
   ""
-  "### Migration from v0.1.4"
-  "Replace both the executable and source with this release, verify checksums, and allowlist the exact Finatic Connect ingest scheme and host. Keep v0.1.4 available for rollback. Do not disable signature enforcement."
+  "### One-time migration from v1.0.4"
+  "Stop all terminals. Record current input values, remove the old EA from every chart, and move the old-named executable and source outside the terminal data directory. Install the neutral-named EA, re-enter the same credentials and settings using input names without the old vendor prefix, then attach once per account. Do not run old and new EAs together. Keep the prior immutable release and settings outside the terminal for rollback. Verify checksums and allowlist only the HTTPS scheme and host supplied by your administrator. Never disable signature enforcement."
   ""
   "### Recent changes"
-  $recentChanges
+  "Neutral EA names, settings and logs; Windows installer included."
 )
 [System.IO.File]::WriteAllLines($releaseNotesPath, $releaseNotesLines, [System.Text.UTF8Encoding]::new($false))
 
+Copy-Item (Join-Path $repoRoot "scripts/install/install-ea.ps1") (Join-Path $distDirectory "install-ea.ps1") -Force
+Copy-Item (Join-Path $repoRoot "scripts/install/installer-core.ps1") (Join-Path $distDirectory "installer-core.ps1") -Force
+. (Join-Path $repoRoot "scripts/release/white_label_guards.ps1")
+Assert-WhiteLabelBundle -Directory $distDirectory
+
 $checksumAssetNames = @(
-  "FinaticMT4ConnectorEA.ex4"
-  "FinaticMT5ConnectorEA.ex5"
-  "FinaticMT4ConnectorEA.mq4"
-  "FinaticMT5ConnectorEA.mq5"
-  "FinaticMT4ConnectorEA.build.log"
-  "FinaticMT5ConnectorEA.build.log"
+  "MT4ConnectorEA.ex4"
+  "MT5ConnectorEA.ex5"
+  "MT4ConnectorEA.mq4"
+  "MT5ConnectorEA.mq5"
+  "MT4ConnectorEA.build.log"
+  "MT5ConnectorEA.build.log"
   "build-provenance.txt"
   "release-notes.md"
+  "install-ea.ps1"
+  "installer-core.ps1"
 )
 $checksumLines = $checksumAssetNames | ForEach-Object {
   $publishedPath = Join-Path $distDirectory $_

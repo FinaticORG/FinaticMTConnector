@@ -17,8 +17,8 @@ MT4_EA = REF / "mt4/FinaticMT4SyncEA.mq4"
 MT5_EA = REF / "mt5/FinaticMT5SyncEA.mq5"
 MT4_CORE = REF / "mt4/FinaticSyncCore.mqh"
 MT5_CORE = REF / "mt5/FinaticSyncCore.mqh"
-LEGACY_MT4 = REF / "mt4/FinaticMT4ConnectorEA.mq4"
-LEGACY_MT5 = REF / "mt5/FinaticMT5ConnectorEA.mq5"
+LEGACY_MT4 = REF / "mt4/MT4ConnectorEA.mq4"
+LEGACY_MT5 = REF / "mt5/MT5ConnectorEA.mq5"
 
 FUNCTION_START = re.compile(r"^[A-Za-z_][\w<>:]*\s+(\w+)\s*\(")
 
@@ -46,8 +46,18 @@ VERBATIM_COMMON = (
 )
 
 
+def _source(path: Path) -> str:
+    source = path.read_text(encoding="utf-8")
+    if path in (LEGACY_MT4, LEGACY_MT5):
+        # Names and the visible order comment changed; executable semantics did not.
+        source = re.sub(r"\bconnector(?=[A-Z])", "finatic", source)
+        source = source.replace("CONNECTOR_", "FINATIC_")
+        source = source.replace('"connector",', '"finatic",')
+    return source
+
+
 def _functions(path: Path) -> dict[str, str]:
-    lines = path.read_text(encoding="utf-8").split("\n")
+    lines = _source(path).split("\n")
     found: dict[str, str] = {}
     index = 0
     while index < len(lines):
@@ -211,7 +221,7 @@ def test_command_safety_rules_present_in_core() -> None:
 @pytest.mark.parametrize("path", [LEGACY_MT5, LEGACY_MT4])
 def test_legacy_fill_event_closes_the_side_string(path: Path) -> None:
     """v1.0.3: the side value must be followed by a closing quote (v1.0.2 omitted it)."""
-    source = path.read_text()
+    source = _source(path)
     assert 'side\\":\\"" + finaticMt' in source
     assert not re.search(r'order(?:_type|Type)\) \+\n\s+",\\"login', source)
 
@@ -224,7 +234,7 @@ def test_mt5_fill_side_status_and_times_follow_the_trade_server(
     is not filled for DEAL_ADD), a filled order's ORDER_DELETE was sent as "cancelled",
     and every MQL datetime went out as trade-server wall clock (GMT+2 on
     MetaQuotes-Demo), stored as UTC two hours in the future."""
-    source = path.read_text()
+    source = _source(path)
     builder = source[source.index("string finaticBuildTransactionEventJson") :]
     builder = builder[: builder.index("\n  }\n")]
     assert "finaticMt5DealSide((long)trans.deal_type)" in builder
