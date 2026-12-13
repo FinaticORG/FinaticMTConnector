@@ -6,6 +6,8 @@
 //   FINATIC_BYTE                 uchar (MT5) / char (MT4)
 //   FINATIC_PLATFORM             "mt5" / "mt4"
 //   FINATIC_CONNECTOR_VERSION    semver string
+// and these inputs: FinaticConnectorId, FinaticConnectorSecret, FinaticRunnerToken (empty
+// unless the Finatic provisioner set it on a Finatic-hosted terminal)
 // and provide these functions:
 //   finaticStringToBytes / finaticBytesToString / finaticTerminalBuild
 //   finaticWebRequestFailureHint(int err)
@@ -62,6 +64,10 @@ int    g_failCount = 0;
 int    g_notFoundCount = 0;
 bool   g_syncBusy = false;
 bool   g_urlHintPrinted = false;
+// Single runner: true while the server answers runner:"standby" (Finatic runs this account in
+// the cloud). Standby: no commands executed, no events or snapshots sent, slow polling; the EA
+// resumes by itself when the server answers runner:"active".
+bool   g_runnerStandby = false;
 
 //--- small string helpers ---------------------------------------------------
 string finaticEscapeLine(string value)
@@ -252,6 +258,8 @@ void finaticOutboxLoad()
 // Enqueue only: no network, no HTTP. Safe to call from OnTradeTransaction / timer.
 bool finaticOutboxEnqueue(string eventRecordJson)
   {
+   if(g_runnerStandby)
+      return(false); // standby: the cloud terminal reports this account
    if(g_obCount >= FINATIC_MAX_OUTBOX_EVENTS || g_obBytes + StringLen(eventRecordJson) > FINATIC_MAX_OUTBOX_BYTES)
      {
       // Bounded storage: refuse the newest event (sequence stays gap-free) and ask the
@@ -683,7 +691,7 @@ string finaticBuildSyncBody(int holdMs, bool &includesSnapshot)
    string eventsJson = "";
    int eventCount = 0;
    int eventBytes = 0;
-   for(int index = 0; index < g_obCount && eventCount < FINATIC_MAX_BATCH_EVENTS; index++)
+   for(int index = 0; !g_runnerStandby && index < g_obCount && eventCount < FINATIC_MAX_BATCH_EVENTS; index++)
      {
       string record = g_obRec[index];
       if(eventCount > 0 && eventBytes + StringLen(record) > FINATIC_MAX_BATCH_BYTES)
@@ -705,7 +713,7 @@ string finaticBuildSyncBody(int holdMs, bool &includesSnapshot)
       resultsJson += g_resJson[resultIndex];
      }
 
-   includesSnapshot = finaticSnapshotDue();
+   includesSnapshot = !g_runnerStandby && finaticSnapshotDue();
    if(includesSnapshot)
       g_snapshotNextTick = GetTickCount() + 30000; // retry a refused snapshot at most every 30 s
    string body =
@@ -734,6 +742,8 @@ int finaticHttpPostSync(string body, int timeoutMs, string &responseText, int &e
    httpHeaders += "X-Finatic-Scheme-Version: 1\r\n";
    httpHeaders += "X-Finatic-Timestamp: " + IntegerToString((long)TimeGMT()) + "\r\n";
    httpHeaders += "X-Finatic-Signature: " + finaticHmacSha256Hex(FinaticConnectorSecret, body) + "\r\n";
+   if(StringLen(FinaticRunnerToken) > 0)
+      httpHeaders += "X-Finatic-Runner-Token: " + FinaticRunnerToken + "\r\n";
    FINATIC_BYTE responseData[];
    string responseHeaders;
    ResetLastError();
@@ -766,6 +776,30 @@ void finaticFailureBackoff(int httpCode)
    finaticApplyNextDelay(delayMs);
   }
 
+// Reads the additive "runner" field. Missing (older server) = active.
+void finaticUpdateRunnerRole(string body)
+  {
+   bool standby = (finaticExtractJsonStringField(body, "runner") == "standby");
+   if(standby == g_runnerStandby)
+      return;
+   g_runnerStandby = standby;
+   if(standby)
+     {
+      // The cloud terminal ingests this account; drop the local backlog instead of
+      // replaying stale events later. A fresh snapshot is sent on resume.
+      finaticOutboxAck(g_nextSeq - 1);
+      Print("Finatic is running this account in the cloud; this EA is on standby (no orders, no data sent).");
+      Comment("Finatic is running this account in the cloud; this EA is on standby.");
+     }
+   else
+     {
+      g_snapshotPending = true;
+      g_snapshotNextTick = GetTickCount();
+      Print("Finatic: this EA is the active connector again; resuming.");
+      Comment("");
+     }
+  }
+
 bool finaticProcessSyncResponse(string responseText, bool sentSnapshot)
   {
    string body = responseText;
@@ -788,6 +822,7 @@ bool finaticProcessSyncResponse(string responseText, bool sentSnapshot)
    long ackedSeq = finaticDirectInteger(body, "acked_seq", -1);
    if(ackedSeq >= 0)
       finaticOutboxAck(ackedSeq);
+   finaticUpdateRunnerRole(body);
 
    string ackedIds[];
    int ackedCount = finaticParseStringArray(finaticDirectValueText(body, "result_acks"), ackedIds);
@@ -805,7 +840,9 @@ bool finaticProcessSyncResponse(string responseText, bool sentSnapshot)
       g_nextMs = MathMax(g_nextMs, 500);
 
    string commandObjects[];
-   int commandCount = finaticParseObjectArray(finaticDirectValueText(body, "commands"), commandObjects);
+   int commandCount = 0;
+   if(!g_runnerStandby) // standby: never execute commands (the server withholds them too)
+      commandCount = finaticParseObjectArray(finaticDirectValueText(body, "commands"), commandObjects);
    for(int index = 0; index < commandCount; index++)
       finaticHandleCommand(commandObjects[index]);
 

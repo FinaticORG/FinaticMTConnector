@@ -10,6 +10,7 @@ v1.0.5 uses neutral file and input names. For the one-time v1.0.4 swap, follow
 - `ConnectorId` — UUID from portal `agent_configuration.connector_id`
 - `ConnectorSecret` — one-time secret from connect response
 - `IngestUrl` — Background base + path prefix from `agent_configuration.ingest_url`
+- `RunnerToken` — empty on a customer terminal; set by the provisioner on a Finatic-hosted terminal and sent as `X-Finatic-Runner-Token`
 
 ## Loop
 
@@ -30,6 +31,14 @@ Recovery accepts at most `9007199254740990`, so a successful retry can persist
 and reload `9007199254740991` as the next exactly represented terminal-global
 value. That terminal value is an exhausted sentinel and is never sent or
 incremented.
+
+## Standby (single runner)
+
+Every ingest response may carry `runner: "active" | "standby"` (missing = active). On standby the EA executes no
+commands, posts no `events` or `snapshot`, heartbeats every 60 s and shows "This account is running on a hosted
+cloud terminal; this EA is on standby." on the chart. It resumes by itself (fresh snapshot first) when the server
+answers `runner: "active"`. The server enforces the same rules for EAs that predate the field. See
+`docs/protocol/sync-v1.md`, "Single runner: standby".
 
 ## Security
 

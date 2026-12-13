@@ -96,14 +96,16 @@ def test_shared_core_is_identical_for_both_platforms() -> None:
 
 
 @pytest.mark.parametrize(("platform", "ea", "core", "legacy"), EAS)
-def test_only_three_inputs(
+def test_only_connection_inputs(
     platform: str, ea: Path, core: Path, legacy: Path
 ) -> None:
     inputs = re.findall(r"^input\s+\w+\s+(\w+)", ea.read_text(), re.M)
+    # FinaticRunnerToken stays empty except on Finatic-hosted terminals.
     assert inputs == [
         "FinaticConnectorId",
         "FinaticConnectorSecret",
         "FinaticIngestUrl",
+        "FinaticRunnerToken",
     ]
 
 

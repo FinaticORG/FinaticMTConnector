@@ -13,6 +13,8 @@ input bool   SnapshotRequired = true;
 input int    HeartbeatSeconds = 15;
 input int    SecretVersion = 1;
 input bool   SignEnvelopes = true;
+// Set only on hosted cloud terminals by the provisioner. Leave empty on your own terminal.
+input string RunnerToken = "";
 input int    HistoryMaxRows = 80;
 
 #define CONNECTOR_MAX_PERSISTED_SEQUENCE 2147483647
@@ -24,6 +26,12 @@ bool   g_ingestConfigurationValid = false;
 string g_ingestBaseUrl = "";
 string g_webRequestAllowlistOrigin = "";
 string g_sequenceStateKey = "";
+// Single runner: true while the server answers runner:"standby" (a hosted cloud terminal runs this
+// account). A standby EA executes no commands and sends no events or snapshots; it keeps a
+// slow heartbeat and resumes by itself when the server answers runner:"active".
+bool     g_runnerStandby = false;
+datetime g_lastStandbyHeartbeat = 0;
+#define CONNECTOR_STANDBY_HEARTBEAT_SECONDS 60
 
 int OnInit()
   {
@@ -81,6 +89,8 @@ void connectorWarnIfIngestUrlUsesCustomPort()
 void OnDeinit(const int reason)
   {
    EventKillTimer();
+   if(g_runnerStandby)
+      Comment("");
   }
 
 void OnTick()
@@ -91,10 +101,18 @@ void OnTimer()
   {
    if(!g_ingestConfigurationValid)
       return;
+   if(g_runnerStandby)
+     {
+      if(TimeLocal() - g_lastStandbyHeartbeat < CONNECTOR_STANDBY_HEARTBEAT_SECONDS)
+         return;
+      g_lastStandbyHeartbeat = TimeLocal();
+     }
+   bool wasStandby = g_runnerStandby;
    string responseBody = connectorPostMinimalRoute("heartbeat", "{}");
-   if(StringLen(responseBody) == 0)
+   if(StringLen(responseBody) == 0 || g_runnerStandby)
       return;
-   if(connectorResponseRequestsSnapshot(responseBody))
+   // Back from standby: send a fresh snapshot (no data was sent while on standby).
+   if(wasStandby || connectorResponseRequestsSnapshot(responseBody))
       connectorPushSnapshot();
    connectorDrainPendingCommands(responseBody);
   }
@@ -1131,6 +1149,8 @@ void connectorExecuteModifyOrderCommand(string commandObject)
 
 void connectorDrainPendingCommands(string heartbeatResponseBody)
   {
+   if(g_runnerStandby)
+      return;  // standby: never execute commands (the server withholds them too)
    int searchPosition = StringFind(heartbeatResponseBody, "\"pending_commands\"", 0);
    if(searchPosition < 0)
       return;
@@ -1317,6 +1337,8 @@ int connectorPostMinimalRouteAttempt(
       string signatureHex = connectorHmacSha256Hex(ConnectorSecret, canonicalBody);
       httpHeaders += wireHeaderPrefix() + "Signature: " + signatureHex + "\r\n";
      }
+   if(StringLen(RunnerToken) > 0)
+      httpHeaders += wireHeaderPrefix() + "Runner-Token: " + RunnerToken + "\r\n";
 
    char responseData[];
    string responseHeaders;
@@ -1448,8 +1470,30 @@ bool connectorSequenceRecoveryParserSelfTest()
    return(true);
   }
 
+// Reads the additive "runner" field of an ingest response. Missing field (older server) = active.
+void connectorUpdateRunnerRole(string responseText)
+  {
+   bool standby = (connectorExtractJsonStringField(responseText, "runner") == "standby");
+   if(standby == g_runnerStandby)
+      return;
+   g_runnerStandby = standby;
+   if(standby)
+     {
+      g_lastStandbyHeartbeat = TimeLocal();
+      Print("This account is running on a hosted cloud terminal; this EA is on standby (no orders, no data sent).");
+      Comment("This account is running on a hosted cloud terminal; this EA is on standby.");
+     }
+   else
+     {
+      Print("Connector: this EA is the active connector again; resuming.");
+      Comment("");
+     }
+  }
+
 string connectorPostMinimalRoute(string routeSuffix, string innerPayloadJson)
   {
+   if(g_runnerStandby && (routeSuffix == "events" || routeSuffix == "snapshot"))
+      return("");  // standby: the cloud terminal reports this account
    if(g_ingestSequence > CONNECTOR_MAX_RECOVERABLE_SEQUENCE)
      {
       Print("Connector sequence exhausted; refusing request before send.");
@@ -1466,6 +1510,7 @@ string connectorPostMinimalRoute(string routeSuffix, string innerPayloadJson)
      {
       g_ingestSequence++;
       connectorPersistIngestSequence();
+      connectorUpdateRunnerRole(responseText);
       return(responseText);
      }
 
@@ -1493,6 +1538,7 @@ string connectorPostMinimalRoute(string routeSuffix, string innerPayloadJson)
         {
          g_ingestSequence = expectedSequence + 1;
          connectorPersistIngestSequence();
+         connectorUpdateRunnerRole(retryResponseText);
          return(retryResponseText);
         }
       Print("Connector sequence recovery failed route=", routeSuffix, " status=", retryHttpCode);
