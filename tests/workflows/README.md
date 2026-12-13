@@ -49,3 +49,20 @@ source is effective and inspect old queued/running workflow exposure. Cancel
 specific live pre-fix runs if necessary through normal authorized operations;
 do not weaken rulesets, change broad repository settings, or merge backlog PRs
 as part of this repair. A one-time auto-merge disable is not durable containment.
+
+## Required product CI
+
+The quality job in ci.yml always performs checkout, tool setup, dependency sync
+and ci-fast, including Dependabot and same-repository chore(release) PRs. Its
+required check name is still "Lint, typecheck, tests". It uses pull_request with
+contents:read, no secrets, and checkout credentials are not persisted.
+
+The standard-library product CI tests evaluate the actual historical step
+conditions for dependency, ordinary, release-title, fork and dispatch contexts.
+The original ci.before.yml fixture reproduces the dependency/release skips; the
+current source selects all five product steps. An exact source-shape contract
+also rejects job-level skips or new execution/permission surfaces, while
+injected false conditions prove every step's skip is detected. This is offline
+selection proof, not execution of Actions or product checks. Hosted job steps
+and their logs must independently show setup, sync and ci-fast actually ran.
+Previously skipped historical runs remain skipped; these tests do not repair them.
