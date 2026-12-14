@@ -1,5 +1,9 @@
 #property version   "1.05"
+#ifdef CONNECTOR_HOSTED_BUILD
+#property description "MT5 Connector v1.0.5 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#else
 #property description "MT5 Connector v1.0.5 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#endif
 
 #define CONNECTOR_VERSION "1.0.5"
 
@@ -32,6 +36,142 @@ bool     g_runnerStandby = false;
 datetime g_lastStandbyHeartbeat = 0;
 #define CONNECTOR_STANDBY_HEARTBEAT_SECONDS 60
 
+#ifdef CONNECTOR_HOSTED_BUILD
+// ---- Hosted build: MT5ConnectorEAHosted.mq5 defines CONNECTOR_HOSTED_BUILD and includes this file.
+// It runs only on hosted cloud terminals started by the provisioner:
+// - HTTP goes through WinINet instead of WebRequest, so the terminal needs no WebRequest
+//   allow-list. The terminal must allow DLL imports ([Experts] AllowDllImport=1).
+// - RunnerToken is required (the single-runner token the provisioner registered).
+// - Market Watch stays empty: a symbol is selected only for an order and released afterwards.
+//   The terminal itself refuses to hide symbols with open positions/orders or an open chart.
+#import "wininet.dll"
+long InternetOpenW(string agent, uint accessType, string proxy, string proxyBypass, uint flags);
+long InternetConnectW(long internet, string server, ushort port, string user, string password, uint service, uint flags, long context);
+long HttpOpenRequestW(long connection, string verb, string object, string version, string referer, long acceptTypes, uint flags, long context);
+int  HttpSendRequestW(long request, string headers, uint headersLength, uchar &optional[], uint optionalLength);
+int  HttpQueryInfoW(long request, uint infoLevel, uint &buffer, uint &bufferLength, uint &index);
+int  InternetReadFile(long file, uchar &buffer[], uint toRead, uint &read);
+int  InternetSetOptionW(long internet, uint option, uint &buffer, uint bufferLength);
+int  InternetCloseHandle(long internet);
+#import
+#define HOSTED_INTERNET_OPEN_TYPE_PRECONFIG 0
+#define HOSTED_INTERNET_SERVICE_HTTP 3
+#define HOSTED_INTERNET_FLAG_SECURE 0x00800000
+#define HOSTED_INTERNET_FLAG_RELOAD 0x80000000
+#define HOSTED_INTERNET_FLAG_NO_CACHE_WRITE 0x04000000
+#define HOSTED_INTERNET_FLAG_KEEP_CONNECTION 0x00400000
+#define HOSTED_INTERNET_FLAG_NO_COOKIES 0x00080000
+#define HOSTED_HTTP_QUERY_STATUS_CODE 19
+#define HOSTED_HTTP_QUERY_FLAG_NUMBER 0x20000000
+#define HOSTED_INTERNET_OPTION_CONNECT_TIMEOUT 2
+#define HOSTED_INTERNET_OPTION_SEND_TIMEOUT 5
+#define HOSTED_INTERNET_OPTION_RECEIVE_TIMEOUT 6
+#define HOSTED_MARKET_WATCH_TRIM_SECONDS 300
+long     g_hostedInternet = 0;  // one WinINet session per EA, reused (keeps TLS connections alive)
+datetime g_hostedLastMarketWatchTrim = 0;
+
+// POSTs body to url through WinINet. Returns the HTTP status, or -1 when no response arrived.
+int connectorHostedHttpPost(string url, string headers, int timeoutMs, uchar &body[], uchar &response[])
+  {
+   ArrayResize(response, 0);
+   bool secure = (StringFind(url, "https://") == 0);
+   int schemeLength = secure ? 8 : (StringFind(url, "http://") == 0 ? 7 : -1);
+   if(schemeLength < 0)
+      return(-1);
+   string rest = StringSubstr(url, schemeLength);
+   int slash = StringFind(rest, "/");
+   string hostPort = (slash < 0) ? rest : StringSubstr(rest, 0, slash);
+   string path = (slash < 0) ? "/" : StringSubstr(rest, slash);
+   ushort port = secure ? 443 : 80;
+   string host = hostPort;
+   int colon = StringFind(hostPort, ":");
+   if(colon > 0)
+     {
+      host = StringSubstr(hostPort, 0, colon);
+      port = (ushort)StringToInteger(StringSubstr(hostPort, colon + 1));
+     }
+   if(g_hostedInternet == 0)
+     {
+      g_hostedInternet = InternetOpenW("Connector/" + CONNECTOR_VERSION + " (hosted)", HOSTED_INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+      if(g_hostedInternet == 0)
+        {
+         Print("Connector hosted HTTP: InternetOpen failed");
+         return(-1);
+        }
+      uint timeout = (uint)timeoutMs;
+      InternetSetOptionW(g_hostedInternet, HOSTED_INTERNET_OPTION_CONNECT_TIMEOUT, timeout, 4);
+      InternetSetOptionW(g_hostedInternet, HOSTED_INTERNET_OPTION_SEND_TIMEOUT, timeout, 4);
+      InternetSetOptionW(g_hostedInternet, HOSTED_INTERNET_OPTION_RECEIVE_TIMEOUT, timeout, 4);
+     }
+   long connection = InternetConnectW(g_hostedInternet, host, port, NULL, NULL, HOSTED_INTERNET_SERVICE_HTTP, 0, 0);
+   if(connection == 0)
+     {
+      Print("Connector hosted HTTP: InternetConnect failed");
+      return(-1);
+     }
+   uint flags = HOSTED_INTERNET_FLAG_RELOAD | HOSTED_INTERNET_FLAG_NO_CACHE_WRITE |
+                HOSTED_INTERNET_FLAG_KEEP_CONNECTION | HOSTED_INTERNET_FLAG_NO_COOKIES;
+   if(secure)
+      flags |= HOSTED_INTERNET_FLAG_SECURE;
+   long request = HttpOpenRequestW(connection, "POST", path, "HTTP/1.1", NULL, 0, flags, 0);
+   if(request == 0)
+     {
+      Print("Connector hosted HTTP: HttpOpenRequest failed");
+      InternetCloseHandle(connection);
+      return(-1);
+     }
+   int statusCode = -1;
+   if(HttpSendRequestW(request, headers, (uint)StringLen(headers), body, (uint)ArraySize(body)) == 0)
+      Print("Connector hosted HTTP: HttpSendRequest failed");
+   else
+     {
+      uint status = 0, statusLength = 4, index = 0;
+      if(HttpQueryInfoW(request, HOSTED_HTTP_QUERY_STATUS_CODE | HOSTED_HTTP_QUERY_FLAG_NUMBER, status, statusLength, index) != 0)
+         statusCode = (int)status;
+      uchar chunk[];
+      ArrayResize(chunk, 8192);
+      uint received = 0;
+      while(InternetReadFile(request, chunk, 8192, received) != 0 && received > 0)
+        {
+         int previous = ArraySize(response);
+         ArrayResize(response, previous + (int)received);
+         ArrayCopy(response, chunk, previous, 0, (int)received);
+        }
+     }
+   InternetCloseHandle(request);
+   InternetCloseHandle(connection);
+   return(statusCode);
+  }
+
+// Hides every Market Watch symbol the terminal lets go of. The terminal keeps the chart symbol and
+// symbols with open positions or pending orders, which is exactly what the connector still needs.
+void connectorHostedTrimMarketWatch()
+  {
+   g_hostedLastMarketWatchTrim = TimeLocal();
+   for(int index = SymbolsTotal(true) - 1; index >= 0; index--)
+     {
+      string symbolName = SymbolName(index, true);
+      if(symbolName != _Symbol)
+         SymbolSelect(symbolName, false);
+     }
+  }
+
+bool connectorHostedValidateRuntime()
+  {
+   if(StringLen(RunnerToken) < 1)
+     {
+      Print("Connector hosted build: RunnerToken is required. This build runs only on hosted cloud terminals.");
+      return(false);
+     }
+   if(!MQLInfoInteger(MQL_DLLS_ALLOWED))
+     {
+      Print("Connector hosted build: allow DLL imports for this EA ([Experts] AllowDllImport=1).");
+      return(false);
+     }
+   return(true);
+  }
+#endif
+
 int OnInit()
   {
    if(!connectorSequenceRecoveryParserSelfTest())
@@ -42,13 +182,25 @@ int OnInit()
    g_ingestConfigurationValid = connectorValidateIngestConfiguration();
    if(!g_ingestConfigurationValid)
      return(INIT_FAILED);
+#ifdef CONNECTOR_HOSTED_BUILD
+   if(!connectorHostedValidateRuntime())
+     {
+      g_ingestConfigurationValid = false;
+      return(INIT_PARAMETERS_INCORRECT);
+     }
+   connectorHostedTrimMarketWatch();
+#endif
    g_ingestBaseUrl = connectorTrimBaseUrl(IngestUrl);
    g_sequenceStateKey = legacySequencePrefix() + ConnectorId;
    connectorRestoreIngestSequence();
    if(SnapshotRequired)
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
+#ifdef CONNECTOR_HOSTED_BUILD
+   Print("MT5 Connector v1.0.5 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+#else
    Print("MT5 Connector v1.0.5: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+#endif
    return(INIT_SUCCEEDED);
   }
 
@@ -67,6 +219,10 @@ void OnTimer()
   {
    if(!g_ingestConfigurationValid)
       return;
+#ifdef CONNECTOR_HOSTED_BUILD
+   if(TimeLocal() - g_hostedLastMarketWatchTrim >= HOSTED_MARKET_WATCH_TRIM_SECONDS)
+      connectorHostedTrimMarketWatch();
+#endif
    if(g_runnerStandby)
      {
       if(TimeLocal() - g_lastStandbyHeartbeat < CONNECTOR_STANDBY_HEARTBEAT_SECONDS)
@@ -1072,6 +1228,13 @@ double connectorNormalizeMt5Price(string symbolValue, double rawPrice)
    return(NormalizeDouble(rawPrice, (int)SymbolInfoInteger(symbolValue, SYMBOL_DIGITS)));
   }
 
+// A symbol just added to Market Watch has no quote until the terminal syncs it (about 1 s).
+void connectorWaitForQuote(string symbolValue)
+  {
+   for(int attempt = 0; attempt < 30 && SymbolInfoDouble(symbolValue, SYMBOL_BID) <= 0.0; attempt++)
+      Sleep(100);
+  }
+
 void connectorExecutePlaceOrderCommand(string commandObject)
   {
    string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
@@ -1101,6 +1264,8 @@ void connectorExecutePlaceOrderCommand(string commandObject)
       connectorPostCommandResultDetailed(commandIdentifier, false, 0, GetLastError(), "symbol select failed");
       return;
      }
+   if(orderTypeValue == "market")
+      connectorWaitForQuote(symbolValue);
 
    MqlTradeRequest tradeRequest;
    MqlTradeResult tradeResult;
@@ -1364,6 +1529,9 @@ void connectorDrainPendingCommands(string heartbeatResponseBody)
         }
       commandCursor = objectStart + StringLen(commandObject);
      }
+#ifdef CONNECTOR_HOSTED_BUILD
+   connectorHostedTrimMarketWatch();  // release order symbols the terminal no longer needs
+#endif
   }
 
 string connectorExtractJsonStringField(string jsonObjectText, string fieldName)
@@ -1510,14 +1678,23 @@ int connectorPostMinimalRouteAttempt(
       httpHeaders += wireHeaderPrefix() + "Runner-Token: " + RunnerToken + "\r\n";
 
    uchar  responseData[];
-   string responseHeaders;
    ResetLastError();
+#ifdef CONNECTOR_HOSTED_BUILD
+   int httpCode = connectorHostedHttpPost(requestUrl, httpHeaders, 12000, postData, responseData);
+   if(httpCode == -1)
+     {
+      Print("Connector hosted HTTP failed route=", routeSuffix);
+      return(-1);
+     }
+#else
+   string responseHeaders;
    int httpCode = WebRequest("POST", requestUrl, httpHeaders, 12000, postData, responseData, responseHeaders);
    if(httpCode == -1)
      {
       Print("Connector WebRequest failed route=", routeSuffix, " err=", GetLastError());
       return(-1);
      }
+#endif
    responseText = CharArrayToString(responseData, 0, WHOLE_ARRAY, CP_UTF8);
    return(httpCode);
   }

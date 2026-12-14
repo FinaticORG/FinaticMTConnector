@@ -5,10 +5,20 @@ function Assert-WhiteLabelBundle {
     'MT4ConnectorEA.mq4', 'MT5ConnectorEA.mq5',
     'install-ea.ps1', 'installer-core.ps1', 'release-notes.md',
     'MT4ConnectorEA.build.log', 'MT5ConnectorEA.build.log', 'build-provenance.txt')
+  Assert-NeutralFiles -Directory $Directory -Names $names
+}
+
+# Every named file must exist, be non-empty and carry no brand text in any encoding;
+# no file name in the directory may carry it either.
+function Assert-NeutralFiles {
+  param(
+    [Parameter(Mandatory=$true)][string]$Directory,
+    [Parameter(Mandatory=$true)][string[]]$Names
+  )
   if (@(Get-ChildItem -LiteralPath $Directory -Recurse -Force | Where-Object { $_.Name -match 'finatic' }).Count -gt 0) {
     throw 'Branded release filename refused.'
   }
-  foreach ($name in $names) {
+  foreach ($name in $Names) {
     $path = Join-Path $Directory $name
     if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -le 0) {
       throw 'Missing white-label artifact.'

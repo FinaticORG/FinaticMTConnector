@@ -44,3 +44,8 @@ answers `runner: "active"`. The server enforces the same rules for EAs that pred
 Production stacks should enable signed envelopes (`FINATIC_PUSH_REQUIRE_INGEST_SIGNATURE`) once EA v0.3.x ships HMAC headers.
 
 Sequence recovery never bypasses HMAC, timestamp, replay, or rate-limit checks.
+
+## Hosted build
+
+`MT4ConnectorEAHosted` compiles this source with `CONNECTOR_HOSTED_BUILD`: WinINet instead of WebRequest, a required
+`RunnerToken`, and an empty Market Watch. See `docs/runbooks/hosted-ea-build.md`.

@@ -404,7 +404,12 @@ def test_metaeditor_is_awaited_and_judged_by_log_not_exit_code() -> None:
             " | Out-Null"
         ) in workflow
     assert "compilation command failed. Exit code" not in workflow
-    assert workflow.count("$global:LASTEXITCODE = 0") == 2
+    # Customer MT4, customer MT5, and the hosted loop (one reset per MetaEditor call).
+    assert workflow.count("$global:LASTEXITCODE = 0") == 3
+    assert (
+        '& $hostedEditorPath /compile:"$wrapperPath" /log:"$hostedLogPath"'
+        " | Out-Null"
+    ) in workflow
 
 
 def test_local_metaeditor_is_awaited_and_judged_by_outputs_not_exit_code() -> (
