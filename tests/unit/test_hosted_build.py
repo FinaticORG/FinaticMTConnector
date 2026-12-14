@@ -155,7 +155,11 @@ def test_hosted_build_is_neutral(platform: str) -> None:
     assert "finatic" not in hosted.lower()
 
 
-def test_release_workflow_builds_and_publishes_hosted_variants() -> None:
+def test_release_workflow_builds_hosted_variants_outside_the_customer_release() -> (
+    None
+):
+    """The installer accepts only the exact customer asset set, so hosted builds
+    ship as their own checksummed workflow artifact, never as release assets."""
     workflow = (ROOT / ".github/workflows/ea-build.yml").read_text()
     for platform, (_, wrapper) in PLATFORMS.items():
         env = f"{platform.upper()}_HOSTED_SOURCE_PATH: "
@@ -165,12 +169,30 @@ def test_release_workflow_builds_and_publishes_hosted_variants() -> None:
     )[0]
     assert "0 errors and 0 warnings" in step
     assert "LastWriteTimeUtc -lt $compileStartedAtUtc" in step
-    checksums = workflow.split("- name: Generate SHA-256 checksums", 1)[1]
+    assert "$env:HOSTED_DIST_DIRECTORY" in step
+    package = workflow.split("- name: Package hosted build", 1)[1].split(
+        "- name:", 1
+    )[0]
+    assert (
+        "Assert-NeutralFiles -Directory $distDirectory -Names $hostedAssets"
+        in package
+    )
+    assert "checksums.sha256" in package
+    assert "build-provenance.txt" in package
+    upload = workflow.split("- name: Upload hosted build artifacts", 1)[1]
+    assert (
+        "connector-ea-hosted-${{ steps.release-tag.outputs.release_tag }}"
+        in upload
+    )
+    assert "path: ${{ env.HOSTED_DIST_DIRECTORY }}" in upload
+    customer_checksums = workflow.split(
+        "- name: Generate SHA-256 checksums", 1
+    )[1]
+    customer_checksums = customer_checksums.split("- name:", 1)[0]
     release = workflow.split("- name: Create immutable draft release", 1)[1]
-    guard = workflow.split("Assert-WhiteLabelBundle", 1)[1].split("- name:", 1)[
-        0
-    ]
+    installer = (ROOT / "scripts/install/installer-core.ps1").read_text()
     for asset in HOSTED_ASSETS:
-        assert f'"{asset}"' in checksums.split("$checksumLines", 1)[0], asset
-        assert f"/{asset}" in release, asset
-        assert f'"{asset}"' in guard, asset
+        assert f'"{asset}"' in package, asset
+        assert asset not in customer_checksums, asset
+        assert asset not in release, asset
+        assert asset not in installer, asset

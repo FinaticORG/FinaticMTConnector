@@ -21,16 +21,20 @@ events or snapshots, a 60 s heartbeat, and a fresh snapshot on return to `active
 
 ## Artifacts
 
-`.github/workflows/ea-build.yml` compiles both builds for both platforms (0 errors and 0 warnings required) and puts
-them in the same draft release and `checksums.sha256`:
+`.github/workflows/ea-build.yml` compiles both builds for both platforms (0 errors and 0 warnings required). The hosted
+build is **not** a release asset: the customer installer accepts only the exact customer asset set. It is uploaded as
+the workflow artifact `connector-ea-hosted-<tag>` (90-day retention) containing:
 
 - `MT4ConnectorEAHosted.ex4`, `MT5ConnectorEAHosted.ex5`
 - `MT4ConnectorEAHosted.mq4`, `MT5ConnectorEAHosted.mq5` (wrappers) and `MT*ConnectorEAHosted.build.log`
-- `build-provenance.txt` records `mt{4,5}_hosted_source_sha256` and `mt{4,5}_hosted_binary_sha256`
+- `build-provenance.txt` (tag, commit, customer source hashes) and `checksums.sha256`
+
+The customer sources it was built from are the release's `MT*ConnectorEA.mq*` at the same tag and commit.
 
 ## Runner contract
 
-1. Pin a release tag. Download the hosted binary and `checksums.sha256` and verify the hash before use.
+1. Pin a release tag. Download `connector-ea-hosted-<tag>` from that tag's `ea-build` run, verify
+   `checksums.sha256`, and copy the binaries into the runner's own artifact store (the workflow artifact expires).
 2. Copy the binary to `<data dir>/MQL5/Experts/` (MT4: `MQL4/Experts/`).
 3. Write the preset (`MQL5/Presets/<name>.set`, UTF-16LE): `ConnectorId`, `ConnectorSecret`, `IngestUrl`,
    `SignEnvelopes=true`, and the `RunnerToken` the provisioner registered (only its sha256 is stored server-side).
