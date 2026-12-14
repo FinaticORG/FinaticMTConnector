@@ -338,7 +338,9 @@ if [ "$RESTART" = 1 ]; then
     open -a "$APP_NAME" && started=1
   elif [ -n "$INSTALL_DIR" ] && [ -n "$PREFIX" ] && command -v wine >/dev/null 2>&1; then
     args=""; [ "$PORTABLE" = 1 ] && args="/portable"
-    (cd "$INSTALL_DIR" && WINEPREFIX="$PREFIX" WINEDEBUG=-all nohup wine "$EXE" $args >/dev/null 2>&1 &) && started=1
+    # Detached, and holding none of this script's output streams.
+    (cd "$INSTALL_DIR" && WINEPREFIX="$PREFIX" WINEDEBUG=-all exec nohup wine "$EXE" $args) </dev/null >/dev/null 2>&1 &
+    started=1
   fi
 fi
 [ -n "${CONNECTOR_SETUP_FILE:-}" ] && [ -f "$CONNECTOR_SETUP_FILE" ] && rm -f -- "$CONNECTOR_SETUP_FILE"
