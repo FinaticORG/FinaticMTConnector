@@ -1,15 +1,15 @@
 #property version   "1.07"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT4 Connector v1.0.7 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.8 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT4 Connector v1.0.7 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.8 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT4 Connector v1.0.7 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.8 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.7"
+#define CONNECTOR_VERSION "1.0.8"
 
 input string Platform = "mt4";
 input string ConnectorId = "";
@@ -244,9 +244,9 @@ int OnInit()
    EventSetTimer(HeartbeatSeconds);
    Print(
 #ifdef CONNECTOR_HOSTED_BUILD
-      "MT4 Connector v1.0.7 (hosted build): timer=",
+      "MT4 Connector v1.0.8 (hosted build): timer=",
 #else
-      "MT4 Connector v1.0.7: timer=",
+      "MT4 Connector v1.0.8: timer=",
 #endif
       HeartbeatSeconds,
       "s base=",
