@@ -46,7 +46,7 @@ SECRET_VERSION="$(json_field secret_version)"
 case "$PLATFORM" in mt4|mt5) ;; *) fail "unknown platform in the settings." ;; esac
 printf '%s' "$INGEST_URL" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._~/%-]*$' || fail "invalid ingest URL in the settings."
 printf '%s' "$CONNECTOR_ID" | grep -Eq '^[A-Za-z0-9-]{8,64}$' || fail "invalid connector id in the settings."
-printf '%s' "$CONNECTOR_SECRET" | grep -Eq '^[A-Za-z0-9_=+/.-]{16,256}$' || fail "invalid connector secret in the settings."
+{ [ ${#CONNECTOR_SECRET} -le 256 ] && printf '%s' "$CONNECTOR_SECRET" | grep -Eq '^[A-Za-z0-9_=+/.-]{16,}$'; } || fail "invalid connector secret in the settings."
 printf '%s' "$SECRET_VERSION" | grep -Eq '^[0-9]{1,6}$' || fail "invalid secret version in the settings."
 TAG="${CONNECTOR_RELEASE_TAG:-}"
 printf '%s' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || fail "invalid release tag."
