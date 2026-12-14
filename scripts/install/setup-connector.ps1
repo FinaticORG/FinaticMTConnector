@@ -251,7 +251,11 @@ function Stop-ConnectorTerminal([string]$InstallPath, [hashtable]$Names) {
   $nextClose = Get-Date
   while (@(Get-ConnectorTerminalProcesses $InstallPath $Names.Exe).Count -gt 0 -and (Get-Date) -lt $deadline) {
     if ((Get-Date) -ge $nextClose) {
-      foreach ($process in (Get-ConnectorTerminalProcesses $InstallPath $Names.Exe)) { $null = $process.CloseMainWindow() }
+      foreach ($process in (Get-ConnectorTerminalProcesses $InstallPath $Names.Exe)) {
+        $null = $process.CloseMainWindow()
+        # Also asks every window of the process (a dialog on top of the main window blocks CloseMainWindow). Not /F.
+        $null = & taskkill.exe /PID $process.Id 2>&1
+      }
       $nextClose = (Get-Date).AddSeconds(10)
     }
     Start-Sleep -Milliseconds 500

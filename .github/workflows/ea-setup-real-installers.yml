@@ -93,7 +93,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          Get-Process terminal64 -ErrorAction SilentlyContinue | Select-Object Id, Path
+          Get-Process terminal64 -ErrorAction SilentlyContinue | Select-Object Id, Path, MainWindowHandle, MainWindowTitle, SessionId
           $root = [IO.Path]::Combine($env:APPDATA, 'MetaQuotes', 'Terminal')
           Get-ChildItem $root -Recurse -Include *.ex5 -ErrorAction SilentlyContinue | Select-Object FullName, Length
           foreach ($log in Get-ChildItem $root -Recurse -Filter *.log -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'MQL5\\Logs' }) {
