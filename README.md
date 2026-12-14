@@ -47,6 +47,12 @@ uv run poe ci-fast
 - Index: [docs/index.md](docs/index.md)
 - EA charter: [docs/ea-charter.md](docs/ea-charter.md)
 
+## One-step setup
+
+Connect offers one setup file per OS that installs the verified EA, attaches it with the trader's
+settings and DLL imports allowed for this EA only (no WebRequest allow-list), and restarts MetaTrader.
+See the [one-step setup runbook](docs/runbooks/one-step-setup.md).
+
 ## Windows installer candidate
 
 The explicit-target installer/updater is an **engineering candidate**, not yet a

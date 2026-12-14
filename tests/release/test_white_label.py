@@ -20,6 +20,8 @@ ASSETS = (
     "MT5ConnectorEA.mq5",
     "install-ea.ps1",
     "installer-core.ps1",
+    "setup-connector.ps1",
+    "setup-connector.sh",
     "release-notes.md",
     "MT4ConnectorEA.build.log",
     "MT5ConnectorEA.build.log",
@@ -46,7 +48,15 @@ def test_released_source_is_neutral_with_compatible_wire_and_state(
     assert "g_sequenceStateKey = legacySequencePrefix() + ConnectorId;" in text
 
 
-@pytest.mark.parametrize("name", ["install-ea.ps1", "installer-core.ps1"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "install-ea.ps1",
+        "installer-core.ps1",
+        "setup-connector.ps1",
+        "setup-connector.sh",
+    ],
+)
 def test_installer_bytes_and_created_names_are_neutral(name: str) -> None:
     text = (ROOT / "scripts/install" / name).read_text()
     assert "finatic" not in text.lower()
@@ -88,7 +98,12 @@ def test_both_release_paths_gate_and_checksum_installer() -> None:
     ):
         text = (ROOT / path).read_text()
         assert "Assert-WhiteLabelBundle -Directory" in text
-        for name in ("install-ea.ps1", "installer-core.ps1"):
+        for name in (
+            "install-ea.ps1",
+            "installer-core.ps1",
+            "setup-connector.ps1",
+            "setup-connector.sh",
+        ):
             assert text.count(name) >= 3
         assert "Do not run old and new EAs together" in text
 

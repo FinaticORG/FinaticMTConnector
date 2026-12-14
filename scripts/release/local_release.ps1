@@ -68,6 +68,8 @@ function Assert-ReleaseBundle {
     "release-notes.md"
     "install-ea.ps1"
     "installer-core.ps1"
+    "setup-connector.ps1"
+    "setup-connector.sh"
   )
   $checksumPath = Join-Path $DistDirectory "checksums.sha256"
   if (-not (Test-Path $checksumPath)) {
@@ -122,6 +124,8 @@ function Publish-ReleaseBundle {
     "$DistDirectory\release-notes.md"
     "$DistDirectory\install-ea.ps1"
     "$DistDirectory\installer-core.ps1"
+    "$DistDirectory\setup-connector.ps1"
+    "$DistDirectory\setup-connector.sh"
     "--repo"
     "FinaticORG/FinaticMTConnector"
     "--title"
@@ -383,12 +387,14 @@ $releaseNotesLines = @(
   "Stop all terminals. Record current input values, remove the old EA from every chart, and move the old-named executable and source outside the terminal data directory. Install the neutral-named EA, re-enter the same credentials and settings using input names without the old vendor prefix, then attach once per account. Do not run old and new EAs together. Keep the prior immutable release and settings outside the terminal for rollback. Verify checksums and allowlist only the HTTPS scheme and host supplied by your administrator. Never disable signature enforcement."
   ""
   "### Recent changes"
-  "Neutral EA names, settings and logs; Windows installer included."
+  "Neutral EA names, settings and logs; one-step setup for Windows, macOS and Linux."
 )
 [System.IO.File]::WriteAllLines($releaseNotesPath, $releaseNotesLines, [System.Text.UTF8Encoding]::new($false))
 
 Copy-Item (Join-Path $repoRoot "scripts/install/install-ea.ps1") (Join-Path $distDirectory "install-ea.ps1") -Force
 Copy-Item (Join-Path $repoRoot "scripts/install/installer-core.ps1") (Join-Path $distDirectory "installer-core.ps1") -Force
+Copy-Item (Join-Path $repoRoot "scripts/install/setup-connector.ps1") (Join-Path $distDirectory "setup-connector.ps1") -Force
+Copy-Item (Join-Path $repoRoot "scripts/install/setup-connector.sh") (Join-Path $distDirectory "setup-connector.sh") -Force
 . (Join-Path $repoRoot "scripts/release/white_label_guards.ps1")
 Assert-WhiteLabelBundle -Directory $distDirectory
 
@@ -403,6 +409,8 @@ $checksumAssetNames = @(
   "release-notes.md"
   "install-ea.ps1"
   "installer-core.ps1"
+  "setup-connector.ps1"
+  "setup-connector.sh"
 )
 $checksumLines = $checksumAssetNames | ForEach-Object {
   $publishedPath = Join-Path $distDirectory $_
