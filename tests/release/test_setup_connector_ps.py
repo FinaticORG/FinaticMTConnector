@@ -370,3 +370,129 @@ def test_start_detects_blocked_dll_imports_after_the_restart(
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "dll-blocked"
+
+
+# ---- Update mode: keep each terminal's build, replace only the EA file ----------------------------
+
+
+def connector_chart(mode: int) -> bytes:
+    return utf16(
+        "<chart>\nid=7\nsymbol=EURUSD\n\n<expert>\nname=MT5ConnectorEA\n"
+        f"path=Experts\\MT5ConnectorEA.ex5\nexpertmode={mode}\n"
+        f"<inputs>\nConnectorSecret={SECRET}\nHeartbeatSeconds=37\n</inputs>\n"
+        "</expert>\n\n<window>\nheight=100\n</window>\n</chart>\n"
+    )
+
+
+HASHES = "@{ 'MT5ConnectorEA.ex5' = ('a' * 64); 'MT5ConnectorEANoDLL.ex5' = ('b' * 64) }"
+
+
+def plan_assets(data: Path) -> list[str]:
+    result = ps(
+        f"$p = @(Get-ConnectorUpdatePlan 'mt5' '{data}' {HASHES})\n"
+        '$p | ForEach-Object { "$($_.File)|$($_.Asset)|$($_.Build)|$($_.Status)" }'
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.split()
+
+
+def test_update_plan_keeps_the_standard_build_where_dlls_are_allowed(
+    tmp_path: Path,
+) -> None:
+    data = mt5_data(tmp_path)
+    (data / "MQL5" / "Experts" / "MT5ConnectorEA.ex5").write_bytes(b"old")
+    charts = data / "MQL5" / "Profiles" / "Charts" / "Default"
+    (charts / "chart02.chr").write_bytes(connector_chart(5))
+    assert plan_assets(data) == [
+        "MT5ConnectorEA.ex5|MT5ConnectorEA.ex5|standard|update"
+    ]
+
+
+def test_update_plan_keeps_an_old_dll_free_terminal_dll_free(
+    tmp_path: Path,
+) -> None:
+    data = mt5_data(tmp_path)
+    (data / "MQL5" / "Experts" / "MT5ConnectorEA.ex5").write_bytes(b"old")
+    charts = data / "MQL5" / "Profiles" / "Charts" / "Default"
+    (charts / "chart02.chr").write_bytes(connector_chart(1))
+    assert plan_assets(data) == [
+        "MT5ConnectorEA.ex5|MT5ConnectorEANoDLL.ex5|no-DLL|update"
+    ]
+
+
+def test_update_plan_no_dll_file_and_current_file(tmp_path: Path) -> None:
+    data = mt5_data(tmp_path)
+    experts = data / "MQL5" / "Experts"
+    (experts / "MT5ConnectorEANoDLL.ex5").write_bytes(b"old")
+    assert plan_assets(data) == [
+        "MT5ConnectorEANoDLL.ex5|MT5ConnectorEANoDLL.ex5|no-DLL|update"
+    ]
+    result = ps(
+        f"$h = @{{ 'MT5ConnectorEANoDLL.ex5' = (Get-ConnectorHash '{experts / 'MT5ConnectorEANoDLL.ex5'}') }}\n"
+        f"@(Get-ConnectorUpdatePlan 'mt5' '{data}' $h)[0].Status"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "current"
+
+
+def test_update_replaces_only_the_ea_file(tmp_path: Path) -> None:
+    data = mt5_data(tmp_path)
+    experts = data / "MQL5" / "Experts"
+    (experts / "MT5ConnectorEA.ex5").write_bytes(b"old")
+    chart = data / "MQL5" / "Profiles" / "Charts" / "Default" / "chart02.chr"
+    chart.write_bytes(connector_chart(5))
+    before = chart.read_bytes()
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "MT5ConnectorEA.ex5").write_bytes(b"new release")
+    body = (
+        f"$h = @{{ 'MT5ConnectorEA.ex5' = (Get-ConnectorHash '{stage / 'MT5ConnectorEA.ex5'}') }}\n"
+        f"Install-ConnectorEaFile '{stage}' $h '{experts}' 'MT5ConnectorEA.ex5' 'MT5ConnectorEA.ex5'\n"
+        f"Install-ConnectorEaFile '{stage}' $h '{experts}' 'MT5ConnectorEA.ex5' 'MT5ConnectorEA.ex5'"
+    )
+    result = ps(body)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["installed", "current"]
+    assert (experts / "MT5ConnectorEA.ex5").read_bytes() == b"new release"
+    assert (
+        chart.read_bytes() == before
+    )  # inputs and the secret are never touched
+    backups = list(experts.glob(".connector-backup-*"))
+    assert [b.read_bytes() for b in backups] == [b"old"]
+    assert not list(experts.glob(".connector-incoming-*"))
+
+
+def test_update_entrypoint_without_a_connector_stops_cleanly(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "MetaQuotes" / "Terminal").mkdir(parents=True)
+    data = tmp_path / "MetaQuotes" / "Terminal" / ("B" * 32)
+    (data / "MQL5" / "Experts").mkdir(parents=True)
+    result = subprocess.run(
+        [
+            shell(),
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(SCRIPT),
+            "-Update",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        env={
+            **os.environ,
+            "APPDATA": str(tmp_path),
+            "ProgramFiles": str(tmp_path / "none"),
+            "ProgramFiles(x86)": str(tmp_path / "none"),
+            "CONNECTOR_RELEASE_TAG": "v1.0.7",
+            "CONNECTOR_SETUP": "",
+        },
+    )
+    assert result.returncode == 1
+    assert result.stderr.startswith(
+        "Update stopped: No MetaTrader with the connector was found."
+    )
+    assert not list((data / "MQL5" / "Experts").iterdir())

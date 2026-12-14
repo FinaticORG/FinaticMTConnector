@@ -163,12 +163,15 @@ def test_release_ships_the_no_dll_build_beside_the_standard_one() -> None:
         assert asset in release, asset
         assert local.count(asset) >= 3, asset  # bundle, publish, checksums
         assert asset in guards, asset
-    # The setup file keeps installing the standard build.
+    # The setup file keeps installing the standard build. Only the update mode may name the no-DLL files (to keep
+    # the build of a terminal that already runs it), so they stay out of the required asset list.
     installer = (ROOT / "scripts/install/installer-core.ps1").read_text()
     setup = (ROOT / "scripts/install/setup-connector.sh").read_text()
+    required = installer.split("$script:OptionalAssets", 1)[0]
     for asset in NO_DLL_ASSETS:
-        assert asset not in installer, asset
-        assert asset not in setup, asset
+        assert asset not in required, asset
+        assert "$script:OptionalAssets" in installer
+        assert "NoDLL" in setup  # update mode only
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)

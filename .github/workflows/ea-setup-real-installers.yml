@@ -7,6 +7,7 @@ on:
     branches: [develop]
     paths:
       - scripts/install/setup-connector.*
+      - scripts/install/update-connector.*
       - scripts/install/installer-core.ps1
       - .github/workflows/ea-setup-real-installers.yml
   workflow_dispatch:

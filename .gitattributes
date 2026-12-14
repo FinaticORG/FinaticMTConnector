@@ -1,0 +1,2 @@
+scripts/install/update-connector.cmd text eol=crlf
+scripts/install/update-connector.sh text eol=lf

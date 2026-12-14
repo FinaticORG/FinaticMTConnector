@@ -76,6 +76,8 @@ function Assert-ReleaseBundle {
     "installer-core.ps1"
     "setup-connector.ps1"
     "setup-connector.sh"
+    "update-connector.cmd"
+    "update-connector.sh"
   )
   $checksumPath = Join-Path $DistDirectory "checksums.sha256"
   if (-not (Test-Path $checksumPath)) {
@@ -138,6 +140,8 @@ function Publish-ReleaseBundle {
     "$DistDirectory\installer-core.ps1"
     "$DistDirectory\setup-connector.ps1"
     "$DistDirectory\setup-connector.sh"
+    "$DistDirectory\update-connector.cmd"
+    "$DistDirectory\update-connector.sh"
     "--repo"
     "FinaticORG/FinaticMTConnector"
     "--title"
@@ -429,7 +433,7 @@ $releaseNotesLines = @(
   "Stop all terminals. Record current input values, remove the old EA from every chart, and move the old-named executable and source outside the terminal data directory. Install the neutral-named EA, re-enter the same credentials and settings using input names without the old vendor prefix, then attach once per account. Do not run old and new EAs together. Keep the prior immutable release and settings outside the terminal for rollback. Verify checksums and allowlist only the HTTPS scheme and host supplied by your administrator. Never disable signature enforcement."
   ""
   "### Recent changes"
-  "One-step setup for Windows, macOS and Linux installs the standard EA (no WebRequest allow-list; allow DLL imports for it). New no-DLL build (WebRequest only) for terminals that forbid DLL imports."
+  "One-step setup for Windows, macOS and Linux installs the standard EA (no WebRequest allow-list; allow DLL imports for it). New no-DLL build (WebRequest only) for terminals that forbid DLL imports. One-click update file (update-connector.cmd for Windows, update-connector.sh for macOS and Linux): no connector secret, keeps each terminal's build and settings, verifies the release checksums, replaces only the EA file and restarts MetaTrader; open positions and orders are never touched."
 )
 [System.IO.File]::WriteAllLines($releaseNotesPath, $releaseNotesLines, [System.Text.UTF8Encoding]::new($false))
 
@@ -437,6 +441,10 @@ Copy-Item (Join-Path $repoRoot "scripts/install/install-ea.ps1") (Join-Path $dis
 Copy-Item (Join-Path $repoRoot "scripts/install/installer-core.ps1") (Join-Path $distDirectory "installer-core.ps1") -Force
 Copy-Item (Join-Path $repoRoot "scripts/install/setup-connector.ps1") (Join-Path $distDirectory "setup-connector.ps1") -Force
 Copy-Item (Join-Path $repoRoot "scripts/install/setup-connector.sh") (Join-Path $distDirectory "setup-connector.sh") -Force
+Copy-Item (Join-Path $repoRoot "scripts/install/update-connector.cmd") (Join-Path $distDirectory "update-connector.cmd") -Force
+Copy-Item (Join-Path $repoRoot "scripts/install/update-connector.sh") (Join-Path $distDirectory "update-connector.sh") -Force
+. (Join-Path $repoRoot "scripts/release/update_file_stamp.ps1")
+Set-UpdateFileTag -Directory $distDirectory -Tag $releaseTag
 . (Join-Path $repoRoot "scripts/release/white_label_guards.ps1")
 Assert-WhiteLabelBundle -Directory $distDirectory
 
