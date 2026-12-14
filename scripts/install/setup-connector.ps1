@@ -417,7 +417,7 @@ function Invoke-ConnectorSetup {
     return
   }
   $since = Get-Date
-  $arguments = if ($install.Portable) { @('/portable') } else { @() }
+  $arguments = @(if ($install.Portable) { '/portable' })
   Write-Host "Starting $($names.App)..."
   if ($arguments.Count -gt 0) {
     Start-Process -FilePath (Join-Path $install.Path $names.Exe) -WorkingDirectory $install.Path -ArgumentList $arguments

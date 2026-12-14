@@ -301,3 +301,34 @@ def test_stop_terminal_when_none_is_running() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "False"
+
+
+@pytest.mark.parametrize("portable", [True, False])
+def test_full_setup_restarts_the_terminal(
+    tmp_path: Path, portable: bool
+) -> None:
+    # The whole flow under strict mode, with the release download, the close and the start stubbed.
+    data = mt5_data(tmp_path)
+    install = data if portable else tmp_path / "MetaTrader 5"
+    install.mkdir(exist_ok=True)
+    (install / "terminal64.exe").write_bytes(b"MZ")
+    if not portable:
+        (data / "origin.txt").write_bytes(
+            b"\xff\xfe" + str(install).encode("utf-16-le")
+        )
+    result = ps(
+        f"$DataDirectory = '{data}'\n"
+        "function Install-ConnectorEa { 'installed' }\n"
+        "function Stop-ConnectorTerminal { $false }\n"
+        "function Wait-ConnectorStarted { 'direct' }\n"
+        "function Start-Process([string]$FilePath, [string]$WorkingDirectory, [string[]]$ArgumentList) {"
+        " [Console]::Out.WriteLine('START ' + [IO.Path]::GetFileName($FilePath) + ' ' + ($ArgumentList -join ' ')) }\n"
+        "Invoke-ConnectorSetup",
+        env={"CONNECTOR_SETUP": setup_b64(), "CONNECTOR_RELEASE_TAG": "v1.0.7"},
+    )
+    assert result.returncode == 0, result.stderr
+    expected = (
+        "START terminal64.exe /portable" if portable else "START terminal64.exe"
+    )
+    assert expected in [line.strip() for line in result.stdout.splitlines()]
+    assert "The connector is running in MetaTrader 5." in result.stdout

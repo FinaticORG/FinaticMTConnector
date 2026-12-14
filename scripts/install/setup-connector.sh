@@ -195,7 +195,7 @@ install_macos() {
   local app="/Applications/$APP_NAME.app" pkg sig
   mq_fetch "MetaTrader${PLATFORM#mt}.pkg.zip" "$INSTALL_WORK/mt.pkg.zip" 10000000
   [ "$(magic "$INSTALL_WORK/mt.pkg.zip" 4)" = 504b0304 ] || fail "the $APP_NAME download is not a zip archive. Nothing was installed."
-  (cd "$INSTALL_WORK" && unzip -q mt.pkg.zip -x '__MACOSX/*' '._*') || fail "the $APP_NAME download could not be unpacked."
+  (cd "$INSTALL_WORK" && unzip -q mt.pkg.zip -x '._*') || fail "the $APP_NAME download could not be unpacked."
   pkg="$INSTALL_WORK/$APP_NAME.pkg"
   [ -f "$pkg" ] || fail "the $APP_NAME download holds no installer package."
   # The package must carry a valid Apple Developer ID signature issued to MetaQuotes.
