@@ -153,12 +153,18 @@ running() {
 }
 if running; then
   say "Closing $APP_NAME so the connector can be attached..."
-  if [ "$(uname -s)" = Darwin ]; then
-    osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1 || true
-  elif [ -n "$PREFIX" ] && command -v wine >/dev/null 2>&1; then
-    WINEPREFIX="$PREFIX" WINEDEBUG=-all wine taskkill /IM "$EXE" >/dev/null 2>&1 || true
-  fi
-  i=0; while running && [ $i -lt 45 ]; do sleep 1; i=$((i + 1)); done
+  ask_close() {
+    if [ "$(uname -s)" = Darwin ]; then
+      osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1 || true
+    elif [ -n "$PREFIX" ] && command -v wine >/dev/null 2>&1; then
+      WINEPREFIX="$PREFIX" WINEDEBUG=-all wine taskkill /IM "$EXE" >/dev/null 2>&1 || true
+    fi
+  }
+  # A terminal that is still loading (login, symbol sync) can ignore the first request: repeat it.
+  i=0; while running && [ $i -lt 45 ]; do
+    [ $((i % 10)) -eq 0 ] && ask_close
+    sleep 1; i=$((i + 1))
+  done
   if running; then
     if [ "$ASSUME_YES" = 1 ] || [ ! -t 0 ]; then fail "close $APP_NAME (File > Exit), then run this again."; fi
     printf 'Please close %s (File > Exit), then press Enter. ' "$APP_NAME"; read -r _

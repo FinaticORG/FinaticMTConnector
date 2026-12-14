@@ -2,8 +2,9 @@
 
 ``MT{4,5}ConnectorEAHosted`` define ``CONNECTOR_HOSTED_BUILD`` and include the
 customer source. These checks evaluate the preprocessor branches statically so
-the customer build keeps WebRequest and no DLL import, while the hosted build
-uses WinINet, requires a runner token and keeps Market Watch empty.
+the customer build uses WinINet when DLL imports are allowed (WebRequest otherwise),
+while the hosted build always uses WinINet, requires a runner token and keeps
+Market Watch empty.
 """
 
 from __future__ import annotations
@@ -76,39 +77,49 @@ def test_wrapper_only_defines_the_flag_and_includes_the_customer_source(
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)
-def test_customer_build_keeps_webrequest_and_no_dll_import(
+def test_customer_build_uses_wininet_when_dll_imports_are_allowed(
     platform: str,
 ) -> None:
+    """No WebRequest allow-list when the EA may call DLLs; WebRequest otherwise."""
     source, _ = PLATFORMS[platform]
     customer = code_only(active_source(source.read_text(), set()))
+    assert '#import "wininet.dll"' in customer
+    init = function(customer, "OnInit")
+    assert "g_directHttp = (MQLInfoInteger(MQL_DLLS_ALLOWED) != 0);" in init
+    attempt = function(customer, "connectorPostMinimalRouteAttempt")
+    assert "if(g_directHttp)" in attempt
+    assert "connectorDirectHttpPost(requestUrl, httpHeaders, 12000" in attempt
     assert (
-        'WebRequest(\n      "POST"' in customer
-        or 'WebRequest("POST"' in customer
+        'WebRequest(\n         "POST"' in attempt
+        or 'WebRequest("POST"' in attempt
     )
-    for hosted_only in (
-        "#import",
-        "wininet",
-        "connectorHosted",
-        "(hosted build)",
-    ):
+    # The direct call is reached only when DLL imports are allowed.
+    assert attempt.index("if(g_directHttp)") < attempt.index(
+        "connectorDirectHttpPost("
+    )
+    for hosted_only in ("connectorHosted", "(hosted build)"):
         assert hosted_only not in customer, hosted_only
+    # The runner token stays optional for customers.
+    assert "StringLen(RunnerToken) < 1" not in customer
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)
-def test_hosted_build_posts_through_wininet_only(platform: str) -> None:
+def test_hosted_build_always_posts_through_wininet(platform: str) -> None:
     source, _ = PLATFORMS[platform]
     hosted = code_only(active_source(source.read_text(), {FLAG}))
-    assert "WebRequest(" not in hosted
     assert '#import "wininet.dll"' in hosted
+    assert "g_directHttp = true;" in function(hosted, "OnInit")
+    assert "MQL_DLLS_ALLOWED) != 0);" not in function(hosted, "OnInit")
     attempt = function(hosted, "connectorPostMinimalRouteAttempt")
-    assert "connectorHostedHttpPost(requestUrl, httpHeaders, 12000" in attempt
+    assert "connectorDirectHttpPost(requestUrl, httpHeaders, 12000" in attempt
     # The single-runner token (#103) still travels on every hosted request.
     assert 'wireHeaderPrefix() + "Runner-Token: " + RunnerToken' in attempt
-    post = function(hosted, "connectorHostedHttpPost")
-    assert "HOSTED_INTERNET_FLAG_SECURE" in post
+    post = function(hosted, "connectorDirectHttpPost")
+    assert "CONNECTOR_INET_FLAG_SECURE" in post
     assert (
         post.count("InternetCloseHandle(") == 3
     )  # request, connection, error path
+    assert '" (hosted)"' in function(hosted, "connectorUserAgent")
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)
@@ -158,8 +169,8 @@ def test_hosted_build_is_neutral(platform: str) -> None:
 def test_release_workflow_builds_hosted_variants_outside_the_customer_release() -> (
     None
 ):
-    """The installer accepts only the exact customer asset set, so hosted builds
-    ship as their own checksummed workflow artifact, never as release assets."""
+    """Hosted builds ship as their own checksummed workflow artifact, never as
+    customer release assets."""
     workflow = (ROOT / ".github/workflows/ea-build.yml").read_text()
     for platform, (_, wrapper) in PLATFORMS.items():
         env = f"{platform.upper()}_HOSTED_SOURCE_PATH: "

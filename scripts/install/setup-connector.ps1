@@ -246,9 +246,16 @@ function Stop-ConnectorTerminal([string]$InstallPath, [hashtable]$Names) {
   $running = Get-ConnectorTerminalProcesses $InstallPath $Names.Exe
   if ($running.Count -eq 0) { return $false }
   Write-Host "Closing $($Names.App) so the connector can be attached..."
-  foreach ($process in $running) { $null = $process.CloseMainWindow() }
+  # A terminal that is still loading (login, symbol sync) can ignore the first request: repeat it.
   $deadline = (Get-Date).AddSeconds(45)
-  while ((Get-ConnectorTerminalProcesses $InstallPath $Names.Exe).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+  $nextClose = Get-Date
+  while ((Get-ConnectorTerminalProcesses $InstallPath $Names.Exe).Count -gt 0 -and (Get-Date) -lt $deadline) {
+    if ((Get-Date) -ge $nextClose) {
+      foreach ($process in (Get-ConnectorTerminalProcesses $InstallPath $Names.Exe)) { $null = $process.CloseMainWindow() }
+      $nextClose = (Get-Date).AddSeconds(10)
+    }
+    Start-Sleep -Milliseconds 500
+  }
   if ((Get-ConnectorTerminalProcesses $InstallPath $Names.Exe).Count -gt 0) {
     $null = Read-Host "Please close $($Names.App) (File > Exit), then press Enter"
     $deadline = (Get-Date).AddSeconds(30)
