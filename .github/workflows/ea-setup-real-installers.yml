@@ -173,6 +173,8 @@ jobs:
           if not "%rc%"=="0" exit /b 1
           findstr /c:"cannot be found" "%RUNNER_TEMP%\setup-output.txt" >nul && (echo cmd.exe lost the batch file while running it & exit /b 1)
           if exist "%USERPROFILE%\Downloads\metatrader-connector-setup.cmd" (echo SETUP FILE STILL PRESENT & exit /b 1) else (echo The setup file deleted itself.)
+          rem findstr leaves errorlevel 1 when nothing matched; every check above passed.
+          exit /b 0
       - name: Evidence (EA start line and first requests)
         if: always()
         shell: pwsh
