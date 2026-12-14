@@ -84,7 +84,7 @@ list_data_dirs() {
     [ -d "$root/drive_c" ] || continue
     for d in "$root"/drive_c/users/*/AppData/Roaming/MetaQuotes/Terminal/*/ \
              "$root"/drive_c/users/*/"Application Data"/MetaQuotes/Terminal/*/ \
-             "$root"/drive_c/"Program Files"/*/ "$root"/drive_c/"Program Files (x86)"/*/; do
+             "$root/drive_c/Program Files"/*/ "$root/drive_c/Program Files (x86)"/*/; do
       d="${d%/}"
       [ -d "$d/$MQL/Experts" ] || continue
       # A portable install folder is only a data folder when it holds the terminal itself.
@@ -105,38 +105,7 @@ activity() {
   printf '%s' "$newest"
 }
 
-PREFIX=""; DATA=""
-if [ -n "$DATA_DIR_OVERRIDE" ]; then
-  DATA="${DATA_DIR_OVERRIDE%/}"
-  [ -d "$DATA/$MQL/Experts" ] || fail "$DATA is not a $APP_NAME data folder (no $MQL/Experts)."
-  PREFIX="$(printf '%s' "$DATA" | sed -n 's#^\(.*\)/drive_c/.*#\1#p')"
-else
-  best=-1; count=0
-  while IFS="$(printf '\t')" read -r root d; do
-    count=$((count + 1))
-    t="$(activity "$d")"
-    if [ "$t" -gt "$best" ]; then best="$t"; PREFIX="$root"; DATA="$d"; fi
-  done <<EOF
-$(list_data_dirs)
-EOF
-  [ -n "$DATA" ] || fail "no $APP_NAME found. Install $APP_NAME, start it once and log in to your account, then run this again."
-  [ "$count" -gt 1 ] && say "Found $count $APP_NAME data folders; using the one used most recently."
-fi
-say "$APP_NAME data folder: $DATA"
-
-# Installation folder (for restart): portable installs are their own data folder; otherwise origin.txt names it.
-INSTALL_DIR=""; PORTABLE=0
-if [ -f "$DATA/$EXE" ]; then
-  INSTALL_DIR="$DATA"; PORTABLE=1
-elif [ -f "$DATA/origin.txt" ] && [ -n "$PREFIX" ]; then
-  win="$(iconv -f UTF-16LE -t UTF-8 "$DATA/origin.txt" 2>/dev/null | tr -d '\r\n' | sed "s/^$BOM//")"
-  [ -n "$win" ] || win="$(tr -d '\r\n' < "$DATA/origin.txt")"
-  unix="$PREFIX/drive_c/$(printf '%s' "${win#?:\\}" | tr '\\' '/')"
-  [ -f "$unix/$EXE" ] && INSTALL_DIR="$unix"
-fi
-
-# ---- 3. Close MetaTrader --------------------------------------------------------------------
-# The terminal rewrites its chart profile when it exits, so the chart must be written while it is closed.
+# Is the terminal of $PREFIX running?
 running() {
   local pid env want
   # Wine shows Windows processes by their command line: "terminal64.exe ..." or "C:\\...\\terminal64.exe ...".
@@ -151,6 +120,145 @@ running() {
   done
   return 1
 }
+scan_data_dirs() {
+  local best=-1 root d t
+  PREFIX=""; DATA=""; count=0
+  while IFS="$(printf '\t')" read -r root d; do
+    [ -n "$d" ] || continue
+    count=$((count + 1))
+    t="$(activity "$d")"
+    if [ "$t" -gt "$best" ]; then best="$t"; PREFIX="$root"; DATA="$d"; fi
+  done <<EOF
+$(list_data_dirs)
+EOF
+}
+
+# ---- 2b. No MetaTrader yet: offer to install the official MetaQuotes build -------------------------
+# Downloads come straight from MetaQuotes (we never re-host their installers) and are checked before they run.
+MQ_BASE="https://download.mql5.com/cdn/web/metaquotes.software.corp/$PLATFORM"
+NOT_FOUND="no $APP_NAME found. Install $APP_NAME, start it once and log in to your account, then run this again."
+BROKER_NOTE="If your broker gives you its own $APP_NAME, answer n, install your broker's version, then run this setup file again."
+INSTALL_WORK=""
+cleanup_install() { [ -n "$INSTALL_WORK" ] && rm -rf "$INSTALL_WORK"; return 0; }
+
+mq_fetch() { # name out min_bytes
+  say "Downloading $1 from MetaQuotes..."
+  curl -fSL --proto '=https' --tlsv1.2 --retry 2 --max-time 1800 -o "$2" "$MQ_BASE/$1" \
+    || fail "could not download $APP_NAME from MetaQuotes. Check your internet connection and try again."
+  local size; size="$(wc -c < "$2" | tr -d ' ')"
+  [ "$size" -ge "$3" ] && [ "$size" -le 2000000000 ] || fail "the $APP_NAME download has an unexpected size. Nothing was installed."
+}
+magic() { head -c "$2" "$1" | od -An -tx1 | tr -d ' \n'; }
+
+# Newest terminal executable inside a prefix (the installer picks its own folder name).
+installed_terminal() {
+  local root="$1" exe best="" bt=-1 t
+  for exe in "$root/drive_c/Program Files"/*/"$EXE" "$root/drive_c/Program Files (x86)"/*/"$EXE"; do
+    [ -f "$exe" ] || continue
+    t="$(stat -c %Y "$exe" 2>/dev/null || stat -f %m "$exe" 2>/dev/null || echo 0)"
+    if [ "$t" -gt "$bt" ]; then bt="$t"; best="$exe"; fi
+  done
+  printf '%s' "$best"
+}
+
+install_linux() {
+  local prefix setup
+  if [ "$PLATFORM" = mt5 ]; then prefix="$HOME/.mt5"; setup=mt5setup.exe; else prefix="$HOME/.mt4"; setup=mt4setup.exe; fi
+  if ! command -v wine >/dev/null 2>&1; then
+    [ "$PLATFORM" = mt5 ] || fail "$APP_NAME needs Wine on Linux. Install Wine (https://www.winehq.org), then run this setup file again."
+    # MetaQuotes' own Linux script installs Wine and MetaTrader 5 into ~/.mt5 (it asks for your password for Wine).
+    mq_fetch mt5linux.sh "$INSTALL_WORK/mt5linux.sh" 1000
+    if [ "$(head -n1 "$INSTALL_WORK/mt5linux.sh")" != "#!/bin/bash" ] || ! grep -q 'MetaQuotes' "$INSTALL_WORK/mt5linux.sh" \
+      || ! grep -q "$MQ_BASE/mt5setup.exe" "$INSTALL_WORK/mt5linux.sh"; then
+      fail "the MetaQuotes Linux installer is not what we expected. Nothing was installed."
+    fi
+    say "Running the MetaQuotes installer. Follow its steps; it asks for your password to install Wine."
+    (cd "$INSTALL_WORK" && bash ./mt5linux.sh) || fail "the MetaQuotes installer did not finish. Run this setup file again to retry."
+    command -v wine >/dev/null 2>&1 || fail "Wine was not installed. Install Wine (https://www.winehq.org), then run this setup file again."
+  else
+    mq_fetch "$setup" "$INSTALL_WORK/$setup" 1000000
+    [ "$(magic "$INSTALL_WORK/$setup" 2)" = 4d5a ] || fail "the $APP_NAME installer is not a Windows program. Nothing was installed."
+    say "Running the $APP_NAME installer. Follow its steps and click Finish when it is done."
+    WINEPREFIX="$prefix" WINEDEBUG=-all wineboot -u >/dev/null 2>&1 || true
+    (cd "$INSTALL_WORK" && WINEPREFIX="$prefix" WINEDEBUG=-all wine "./$setup") >/dev/null 2>&1 \
+      || fail "the $APP_NAME installer did not finish. Run this setup file again to retry."
+  fi
+  local exe; exe="$(installed_terminal "$prefix")"
+  [ -n "$exe" ] || fail "$APP_NAME was not installed. Run this setup file again to retry."
+  PREFIX="$prefix"
+  if ! running; then
+    (cd "$(dirname "$exe")" && WINEPREFIX="$prefix" WINEDEBUG=-all exec nohup wine "$EXE") </dev/null >/dev/null 2>&1 &
+  fi
+}
+
+install_macos() {
+  local app="/Applications/$APP_NAME.app" pkg sig
+  mq_fetch "MetaTrader${PLATFORM#mt}.pkg.zip" "$INSTALL_WORK/mt.pkg.zip" 10000000
+  [ "$(magic "$INSTALL_WORK/mt.pkg.zip" 4)" = 504b0304 ] || fail "the $APP_NAME download is not a zip archive. Nothing was installed."
+  (cd "$INSTALL_WORK" && unzip -q mt.pkg.zip -x '._*') || fail "the $APP_NAME download could not be unpacked."
+  pkg="$INSTALL_WORK/$APP_NAME.pkg"
+  [ -f "$pkg" ] || fail "the $APP_NAME download holds no installer package."
+  # The package must carry a valid Apple Developer ID signature issued to MetaQuotes.
+  sig="$(pkgutil --check-signature "$pkg" 2>&1 || true)"
+  if ! printf '%s' "$sig" | grep -q 'Status: signed by a developer certificate issued by Apple' \
+    || ! printf '%s' "$sig" | grep -q 'Developer ID Installer: MetaQuotes'; then
+    fail "the $APP_NAME installer is not signed by MetaQuotes. Nothing was installed."
+  fi
+  say "Opening the $APP_NAME installer. Follow its steps and close it when it is done."
+  open -W "$pkg" || fail "the $APP_NAME installer did not finish. Run this setup file again to retry."
+  [ -d "$app" ] || fail "$APP_NAME was not installed. Run this setup file again to retry."
+  open -a "$APP_NAME" || true
+}
+
+offer_install() {
+  if [ "$ASSUME_YES" = 1 ] || [ ! -t 0 ]; then fail "$NOT_FOUND"; fi
+  say "$BROKER_NOTE"
+  printf '%s isn'"'"'t installed on this computer. Download and install it now? [Y/n] ' "$APP_NAME"
+  local answer=""; read -r answer || true
+  case "$answer" in ""|y|Y|yes|Yes|YES) ;; *) fail "$NOT_FOUND" ;; esac
+  INSTALL_WORK="$(mktemp -d "${TMPDIR:-/tmp}/metatrader-install.XXXXXX")"
+  trap cleanup_install EXIT
+  if [ "$(uname -s)" = Darwin ]; then install_macos; else install_linux; fi
+  printf 'Log in to your broker account in %s (File > Login to Trade Account), then press Enter here. ' "$APP_NAME"
+  read -r _ || true
+  # The terminal creates its data folder on first start: give it a moment.
+  local i=0
+  while [ $i -lt 60 ]; do
+    [ -n "$(list_data_dirs)" ] && break
+    sleep 2; i=$((i + 2))
+  done
+  cleanup_install; INSTALL_WORK=""; trap - EXIT
+}
+
+PREFIX=""; DATA=""
+if [ -n "$DATA_DIR_OVERRIDE" ]; then
+  DATA="${DATA_DIR_OVERRIDE%/}"
+  [ -d "$DATA/$MQL/Experts" ] || fail "$DATA is not a $APP_NAME data folder (no $MQL/Experts)."
+  PREFIX="$(printf '%s' "$DATA" | sed -n 's#^\(.*\)/drive_c/.*#\1#p')"
+else
+  scan_data_dirs
+  if [ -z "$DATA" ]; then
+    offer_install
+    scan_data_dirs
+    [ -n "$DATA" ] || fail "$APP_NAME is installed, but its data folder was not found. Start $APP_NAME once and log in to your account, then run this again."
+  fi
+  [ "$count" -gt 1 ] && say "Found $count $APP_NAME data folders; using the one used most recently."
+fi
+say "$APP_NAME data folder: $DATA"
+
+# Installation folder (for restart): portable installs are their own data folder; otherwise origin.txt names it.
+INSTALL_DIR=""; PORTABLE=0
+if [ -f "$DATA/$EXE" ]; then
+  INSTALL_DIR="$DATA"; PORTABLE=1
+elif [ -f "$DATA/origin.txt" ] && [ -n "$PREFIX" ]; then
+  win="$(iconv -f UTF-16LE -t UTF-8 "$DATA/origin.txt" 2>/dev/null | tr -d '\r\n' | sed "s/^$BOM//")"
+  [ -n "$win" ] || win="$(tr -d '\r\n' < "$DATA/origin.txt")"
+  unix="$PREFIX/drive_c/$(printf '%s' "${win#?:\\}" | tr '\\' '/')"
+  if [ -f "$unix/$EXE" ]; then INSTALL_DIR="$unix"; fi
+fi
+
+# ---- 3. Close MetaTrader --------------------------------------------------------------------
+# The terminal rewrites its chart profile when it exits, so the chart must be written while it is closed.
 if running; then
   say "Closing $APP_NAME so the connector can be attached..."
   ask_close() {

@@ -189,3 +189,146 @@ def test_entrypoint_without_settings_stops_cleanly(tmp_path: Path) -> None:
     )
     assert result.returncode == 1
     assert result.stderr.startswith("Setup stopped: No connector settings.")
+
+
+# ---- No MetaTrader yet: the offer to install it -------------------------------------------------
+
+NAMES = "$names = Get-ConnectorNames 'mt5'\n"
+
+
+def test_metaquotes_download_urls() -> None:
+    result = ps(
+        "Get-ConnectorMetaQuotesUri 'mt5'; Get-ConnectorMetaQuotesUri 'mt4'"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == [
+        "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe",
+        "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt4/mt4setup.exe",
+    ]
+
+
+def test_not_found_without_a_console_keeps_the_message() -> None:
+    result = ps(
+        NAMES + "function Test-ConnectorInteractive { $false }\n"
+        "function Invoke-WebRequest { throw 'must not download' }\n"
+        "Install-ConnectorMetaTrader $names 'mt5'"
+    )
+    assert result.returncode != 0
+    assert "No MetaTrader 5 found. Install MetaTrader 5" in result.stderr
+
+
+def test_not_found_answer_no_keeps_the_message() -> None:
+    result = ps(
+        NAMES + "function Test-ConnectorInteractive { $true }\n"
+        "function Read-Host([string]$Prompt) { [Console]::Out.WriteLine('ASKED ' + $Prompt); 'n' }\n"
+        "function Invoke-WebRequest { throw 'must not download' }\n"
+        "Install-ConnectorMetaTrader $names 'mt5'"
+    )
+    assert result.returncode != 0
+    assert (
+        "ASKED MetaTrader 5 isn't installed on this computer. Download and install it now? [Y/n]"
+        in result.stdout
+    )
+    assert "answer n, install your broker's version" in result.stdout
+    assert "No MetaTrader 5 found." in result.stderr
+    assert "must not download" not in result.stderr
+
+
+def test_installer_that_is_not_a_program_is_refused(tmp_path: Path) -> None:
+    fake = tmp_path / "mt5setup.exe"
+    fake.write_bytes(b"<html>" + b"\0" * 2_000_000)
+    result = ps(f"Assert-ConnectorMetaQuotesInstaller '{fake}' 'MetaTrader 5'")
+    assert result.returncode != 0
+    assert "not a Windows program" in result.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Authenticode needs Windows")
+def test_unsigned_installer_is_refused(tmp_path: Path) -> None:
+    fake = tmp_path / "mt5setup.exe"
+    fake.write_bytes(b"MZ" + b"\0" * 2_000_000)
+    result = ps(f"Assert-ConnectorMetaQuotesInstaller '{fake}' 'MetaTrader 5'")
+    assert result.returncode != 0
+    assert "not signed by MetaQuotes" in result.stderr
+
+
+def test_yes_downloads_verifies_runs_and_waits_for_login(
+    tmp_path: Path,
+) -> None:
+    program_files = tmp_path / "pf"
+    program_files.mkdir()
+    result = ps(
+        NAMES + "function Test-ConnectorInteractive { $true }\n"
+        "$script:asked = @()\n"
+        # The private stage uses Windows ACLs; off Windows a plain temp folder stands in.
+        "if ($PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) { function New-ConnectorPrivateStage {"
+        " $d = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory $d; $d } }\n"
+        "function Read-Host([string]$Prompt) { $script:asked += $Prompt; '' }\n"
+        "function Invoke-WebRequest([switch]$UseBasicParsing, [string]$Uri, [string]$OutFile, [int]$TimeoutSec) {"
+        " [Console]::Out.WriteLine('GET ' + $Uri); [IO.File]::WriteAllBytes($OutFile, [byte[]](0x4D,0x5A)) }\n"
+        "function Assert-ConnectorMetaQuotesInstaller([string]$Path, [string]$App) { [Console]::Out.WriteLine('VERIFIED ' + [IO.Path]::GetFileName($Path)) }\n"
+        "function Start-Process([string]$FilePath, [string]$WorkingDirectory, [switch]$PassThru, [switch]$Wait) {"
+        " [Console]::Out.WriteLine('RUN ' + [IO.Path]::GetFileName($FilePath));"
+        " if ($FilePath -like '*mt5setup.exe') { $d = Join-Path $env:ProgramFiles 'MetaTrader 5'; $null = New-Item -ItemType Directory $d;"
+        " [IO.File]::WriteAllText((Join-Path $d 'terminal64.exe'), 'x') }; [pscustomobject]@{ ExitCode = 0 } }\n"
+        "Install-ConnectorMetaTrader $names 'mt5'\n"
+        "$script:asked | ForEach-Object { [Console]::Out.WriteLine('ASKED ' + $_) }",
+        env={"ProgramFiles": str(program_files), "ProgramFiles(x86)": ""},
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert (
+        "GET https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
+        in lines
+    )
+    order = [line for line in lines if line.startswith(("VERIFIED", "RUN"))]
+    assert order == [
+        "VERIFIED mt5setup.exe",
+        "RUN mt5setup.exe",
+        "RUN terminal64.exe",
+    ]
+    assert any(
+        line.startswith("ASKED Log in to your broker account in MetaTrader 5")
+        for line in lines
+    )
+
+
+def test_stop_terminal_when_none_is_running() -> None:
+    # Strict mode: an empty process list must not break the count.
+    result = ps(
+        "$names = Get-ConnectorNames 'mt5'\n"
+        "function Get-Process { }\n"
+        "[Console]::Out.WriteLine((Stop-ConnectorTerminal '' $names))"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "False"
+
+
+@pytest.mark.parametrize("portable", [True, False])
+def test_full_setup_restarts_the_terminal(
+    tmp_path: Path, portable: bool
+) -> None:
+    # The whole flow under strict mode, with the release download, the close and the start stubbed.
+    data = mt5_data(tmp_path)
+    install = data if portable else tmp_path / "MetaTrader 5"
+    install.mkdir(exist_ok=True)
+    (install / "terminal64.exe").write_bytes(b"MZ")
+    if not portable:
+        (data / "origin.txt").write_bytes(
+            b"\xff\xfe" + str(install).encode("utf-16-le")
+        )
+    result = ps(
+        f"$DataDirectory = '{data}'\n"
+        "function Install-ConnectorEa { 'installed' }\n"
+        "function Stop-ConnectorTerminal { $false }\n"
+        "function Wait-ConnectorStarted { 'direct' }\n"
+        "function Start-Process([string]$FilePath, [string]$WorkingDirectory, [string[]]$ArgumentList) {"
+        " [Console]::Out.WriteLine('START ' + [IO.Path]::GetFileName($FilePath) + ' ' + ($ArgumentList -join ' ')) }\n"
+        "Invoke-ConnectorSetup",
+        env={"CONNECTOR_SETUP": setup_b64(), "CONNECTOR_RELEASE_TAG": "v1.0.7"},
+    )
+    assert result.returncode == 0, result.stderr
+    expected = (
+        "START terminal64.exe /portable" if portable else "START terminal64.exe"
+    )
+    assert expected in [line.strip() for line in result.stdout.splitlines()]
+    assert "The connector is running in MetaTrader 5." in result.stdout

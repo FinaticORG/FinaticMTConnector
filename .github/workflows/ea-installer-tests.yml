@@ -66,6 +66,11 @@ jobs:
           python-version: '3.12'
       - name: Install test dependencies
         run: uv sync --all-extras --dev
+      - name: Shellcheck the setup script (all OS branches)
+        if: runner.os == 'Linux'
+        run: |
+          shellcheck --version | head -n2
+          shellcheck -s bash -S warning scripts/install/setup-connector.sh
       - name: Run setup fixtures with the system bash
         run: |
           bash --version | head -n1

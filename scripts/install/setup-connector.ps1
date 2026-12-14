@@ -243,24 +243,28 @@ function Get-ConnectorTerminalProcesses([string]$InstallPath, [string]$Exe) {
 }
 
 function Stop-ConnectorTerminal([string]$InstallPath, [hashtable]$Names) {
-  $running = Get-ConnectorTerminalProcesses $InstallPath $Names.Exe
+  $running = @(Get-ConnectorTerminalProcesses $InstallPath $Names.Exe)
   if ($running.Count -eq 0) { return $false }
   Write-Host "Closing $($Names.App) so the connector can be attached..."
   # A terminal that is still loading (login, symbol sync) can ignore the first request: repeat it.
   $deadline = (Get-Date).AddSeconds(45)
   $nextClose = Get-Date
-  while ((Get-ConnectorTerminalProcesses $InstallPath $Names.Exe).Count -gt 0 -and (Get-Date) -lt $deadline) {
+  while (@(Get-ConnectorTerminalProcesses $InstallPath $Names.Exe).Count -gt 0 -and (Get-Date) -lt $deadline) {
     if ((Get-Date) -ge $nextClose) {
-      foreach ($process in (Get-ConnectorTerminalProcesses $InstallPath $Names.Exe)) { $null = $process.CloseMainWindow() }
+      foreach ($process in (Get-ConnectorTerminalProcesses $InstallPath $Names.Exe)) {
+        $null = $process.CloseMainWindow()
+        # Also asks every window of the process (a dialog on top of the main window blocks CloseMainWindow). Not /F.
+        $null = & taskkill.exe /PID $process.Id 2>&1
+      }
       $nextClose = (Get-Date).AddSeconds(10)
     }
     Start-Sleep -Milliseconds 500
   }
-  if ((Get-ConnectorTerminalProcesses $InstallPath $Names.Exe).Count -gt 0) {
+  if (@(Get-ConnectorTerminalProcesses $InstallPath $Names.Exe).Count -gt 0) {
     $null = Read-Host "Please close $($Names.App) (File > Exit), then press Enter"
     $deadline = (Get-Date).AddSeconds(30)
-    while ((Get-ConnectorTerminalProcesses $InstallPath $Names.Exe).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-    if ((Get-ConnectorTerminalProcesses $InstallPath $Names.Exe).Count -gt 0) { throw "$($Names.App) is still running. Close it, then run the setup file again." }
+    while (@(Get-ConnectorTerminalProcesses $InstallPath $Names.Exe).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    if (@(Get-ConnectorTerminalProcesses $InstallPath $Names.Exe).Count -gt 0) { throw "$($Names.App) is still running. Close it, then run the setup file again." }
   }
   return $true
 }
@@ -306,6 +310,75 @@ function Wait-ConnectorStarted([string]$Data, [hashtable]$Names, [datetime]$Sinc
   return 'unknown'
 }
 
+# ---- No MetaTrader yet: offer the official MetaQuotes installer -----------------------------------
+# Downloads come straight from MetaQuotes (we never re-host their installers) and must carry a valid
+# Authenticode signature issued to MetaQuotes before they run.
+function Get-ConnectorNotFoundMessage([hashtable]$Names) {
+  return "No $($Names.App) found. Install $($Names.App), start it once and log in to your account, then run the setup file again."
+}
+
+function Test-ConnectorInteractive {
+  return [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
+}
+
+function Get-ConnectorMetaQuotesUri([string]$Platform) {
+  $name = if ($Platform -eq 'mt5') { 'mt5setup.exe' } else { 'mt4setup.exe' }
+  return "https://download.mql5.com/cdn/web/metaquotes.software.corp/$Platform/$name"
+}
+
+function Assert-ConnectorMetaQuotesInstaller([string]$Path, [string]$App) {
+  $item = Get-Item -LiteralPath $Path
+  if ($item.Length -lt 1MB -or $item.Length -gt 500MB) { throw "The $App download has an unexpected size. Nothing was installed." }
+  $head = New-Object byte[] 2
+  $stream = [IO.File]::OpenRead($Path)
+  try { $null = $stream.Read($head, 0, 2) } finally { $stream.Dispose() }
+  if ($head[0] -ne 0x4D -or $head[1] -ne 0x5A) { throw "The $App installer is not a Windows program. Nothing was installed." }
+  $signature = Get-AuthenticodeSignature -LiteralPath $Path
+  if ($signature.Status -ne 'Valid' -or -not $signature.SignerCertificate -or
+      $signature.SignerCertificate.Subject -notmatch '(^|,\s*)O=MetaQuotes') {
+    throw "The $App installer is not signed by MetaQuotes. Nothing was installed."
+  }
+}
+
+function Find-ConnectorInstalledTerminal([hashtable]$Names) {
+  $found = @()
+  foreach ($root in @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }) {
+    foreach ($dir in Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction SilentlyContinue) {
+      $exe = Join-Path $dir.FullName $Names.Exe
+      if (Test-Path -LiteralPath $exe) { $found += Get-Item -LiteralPath $exe }
+    }
+  }
+  if ($found.Count -eq 0) { return $null }
+  return @($found | Sort-Object LastWriteTimeUtc -Descending)[0].FullName
+}
+
+function Install-ConnectorMetaTrader([hashtable]$Names, [string]$Platform) {
+  if (-not (Test-ConnectorInteractive)) { throw (Get-ConnectorNotFoundMessage $Names) }
+  Write-Host "If your broker gives you its own $($Names.App), answer n, install your broker's version, then run this setup file again."
+  $answer = Read-Host "$($Names.App) isn't installed on this computer. Download and install it now? [Y/n]"
+  if ($answer -and $answer.Trim() -notmatch '^(y|yes)$') { throw (Get-ConnectorNotFoundMessage $Names) }
+  $stage = New-ConnectorPrivateStage
+  try {
+    $installer = Join-Path $stage ([IO.Path]::GetFileName((Get-ConnectorMetaQuotesUri $Platform)))
+    Write-Host "Downloading $($Names.App) from MetaQuotes..."
+    try {
+      Invoke-WebRequest -UseBasicParsing -Uri (Get-ConnectorMetaQuotesUri $Platform) -OutFile $installer -TimeoutSec 1800
+    } catch { throw "Could not download $($Names.App) from MetaQuotes. Check your internet connection and try again." }
+    Assert-ConnectorMetaQuotesInstaller $installer $Names.App
+    Write-Host "Running the $($Names.App) installer. Follow its steps and click Finish when it is done."
+    $process = Start-Process -FilePath $installer -WorkingDirectory $stage -PassThru -Wait
+    if ($process.ExitCode -ne 0) { throw "The $($Names.App) installer did not finish. Run the setup file again to retry." }
+  } finally {
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  $exe = Find-ConnectorInstalledTerminal $Names
+  if (-not $exe) { throw "$($Names.App) was not installed. Run the setup file again to retry." }
+  if (@(Get-ConnectorTerminalProcesses (Split-Path -Parent $exe) $Names.Exe).Count -eq 0) {
+    Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe)
+  }
+  $null = Read-Host "Log in to your broker account in $($Names.App) (File > Login to Trade Account), then press Enter here"
+}
+
 function Invoke-ConnectorSetup {
   $setup = Read-ConnectorSetup $env:CONNECTOR_SETUP
   $tag = [string]$env:CONNECTOR_RELEASE_TAG
@@ -314,8 +387,18 @@ function Invoke-ConnectorSetup {
   $data = $DataDirectory
   if (-not $data) {
     $portableRoots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
-    $data = Find-ConnectorDataDirectory $setup.platform @(([IO.Path]::Combine($env:APPDATA, 'MetaQuotes', 'Terminal'))) $portableRoots
-    if (-not $data) { throw "No $($names.App) found. Install $($names.App), start it once and log in to your account, then run the setup file again." }
+    $terminalRoots = @(([IO.Path]::Combine($env:APPDATA, 'MetaQuotes', 'Terminal')))
+    $data = Find-ConnectorDataDirectory $setup.platform $terminalRoots $portableRoots
+    if (-not $data) {
+      Install-ConnectorMetaTrader $names $setup.platform
+      # The terminal creates its data folder on first start: give it a moment.
+      $deadline = (Get-Date).AddSeconds(60)
+      while (-not $data -and (Get-Date) -lt $deadline) {
+        $data = Find-ConnectorDataDirectory $setup.platform $terminalRoots $portableRoots
+        if (-not $data) { Start-Sleep -Seconds 2 }
+      }
+      if (-not $data) { throw "$($names.App) is installed, but its data folder was not found. Start $($names.App) once and log in to your account, then run the setup file again." }
+    }
   }
   if (-not (Test-Path -LiteralPath ([IO.Path]::Combine($data, $names.Mql, 'Experts')))) { throw "Not a $($names.App) data folder." }
   Write-Host "$($names.App) data folder: $data"
@@ -334,7 +417,7 @@ function Invoke-ConnectorSetup {
     return
   }
   $since = Get-Date
-  $arguments = if ($install.Portable) { @('/portable') } else { @() }
+  $arguments = @(if ($install.Portable) { '/portable' })
   Write-Host "Starting $($names.App)..."
   if ($arguments.Count -gt 0) {
     Start-Process -FilePath (Join-Path $install.Path $names.Exe) -WorkingDirectory $install.Path -ArgumentList $arguments
