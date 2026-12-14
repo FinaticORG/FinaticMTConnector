@@ -404,8 +404,8 @@ def test_metaeditor_is_awaited_and_judged_by_log_not_exit_code() -> None:
             " | Out-Null"
         ) in workflow
     assert "compilation command failed. Exit code" not in workflow
-    # Customer MT4, customer MT5, and the hosted loop (one reset per MetaEditor call).
-    assert workflow.count("$global:LASTEXITCODE = 0") == 3
+    # Customer MT4, customer MT5, the no-DLL loop and the hosted loop (one reset per MetaEditor call).
+    assert workflow.count("$global:LASTEXITCODE = 0") == 4
     assert (
         '& $hostedEditorPath /compile:"$wrapperPath" /log:"$hostedLogPath"'
         " | Out-Null"
@@ -450,7 +450,8 @@ def test_local_metaeditor_is_awaited_and_judged_by_outputs_not_exit_code() -> (
         assert compile_position < exit_code_position < reset_position
         assert reset_position < min(log_gate_position, binary_gate_position)
 
-    assert local_release.count("$global:LASTEXITCODE = 0") == 2
+    # Customer MT4, customer MT5, and the no-DLL loop.
+    assert local_release.count("$global:LASTEXITCODE = 0") == 3
     assert "$LASTEXITCODE -ne 0" not in local_release
     assert "compilation failed." not in local_release
     assert "$compiledFile.Length -le 0" in local_release

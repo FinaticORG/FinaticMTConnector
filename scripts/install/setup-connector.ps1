@@ -295,17 +295,29 @@ function Install-ConnectorEa([string]$Tag, [string]$Data, [hashtable]$Names) {
   }
 }
 
-function Wait-ConnectorStarted([string]$Data, [hashtable]$Names, [datetime]$Since) {
+# "DLL loading is not allowed" lines for the connector in the newest MQL and terminal logs.
+function Get-ConnectorDllRefusals([string]$Data, [hashtable]$Names) {
+  $count = 0
+  foreach ($dir in @([IO.Path]::Combine($Data, $Names.Mql, 'Logs'), [IO.Path]::Combine($Data, 'Logs'))) {
+    $log = Get-ChildItem -LiteralPath $dir -Filter '*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $log) { continue }
+    try { $text = (Read-ConnectorText $log.FullName).Text } catch { continue }
+    $count += @($text -split "`r?`n" | Where-Object { $_ -match 'ConnectorEA' -and $_ -match 'DLL loading is not allowed' }).Count
+  }
+  return $count
+}
+
+function Wait-ConnectorStarted([string]$Data, [hashtable]$Names, [datetime]$Since, [int]$DllRefusalsBefore = 0) {
   $logs = [IO.Path]::Combine($Data, $Names.Mql, 'Logs')
   $deadline = (Get-Date).AddSeconds(120)
   while ((Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 2
+    if ((Get-ConnectorDllRefusals $Data $Names) -gt $DllRefusalsBefore) { return 'dll-blocked' }
     $log = Get-ChildItem -LiteralPath $logs -Filter '*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not $log -or $log.LastWriteTime -lt $Since) { continue }
     try { $text = (Read-ConnectorText $log.FullName).Text } catch { continue }
     $line = @($text -split "`r?`n" | Where-Object { $_ -match 'Connector v' }) | Select-Object -Last 1
-    if ($line -match 'transport=direct') { return 'direct' }
-    if ($line -match 'transport=webrequest') { return 'webrequest' }
+    if ($line -match 'transport=') { return 'running' }
   }
   return 'unknown'
 }
@@ -416,6 +428,7 @@ function Invoke-ConnectorSetup {
     Write-Host "Done. Start $($names.App): the connector starts by itself and the connect page shows Connected."
     return
   }
+  $dllRefusals = Get-ConnectorDllRefusals $data $names
   $since = Get-Date
   $arguments = @(if ($install.Portable) { '/portable' })
   Write-Host "Starting $($names.App)..."
@@ -424,9 +437,9 @@ function Invoke-ConnectorSetup {
   } else {
     Start-Process -FilePath (Join-Path $install.Path $names.Exe) -WorkingDirectory $install.Path
   }
-  switch (Wait-ConnectorStarted $data $names $since) {
-    'direct' { Write-Host "The connector is running in $($names.App). Return to the connect page: it shows Connected within a minute." }
-    'webrequest' { Write-Host "The connector is running, but DLL imports are blocked for it. In $($names.App) open the EA's settings (Common tab), tick `"Allow DLL imports`", and click OK." }
+  switch (Wait-ConnectorStarted $data $names $since $dllRefusals) {
+    'running' { Write-Host "The connector is running in $($names.App). Return to the connect page: it shows Connected within a minute." }
+    'dll-blocked' { Write-Host "DLL imports are blocked for the connector, so $($names.App) did not start it. Run this setup file again, or open the EA's settings (Common tab), tick `"Allow DLL imports`", and click OK. If your prop firm does not allow DLLs, use the no-DLL build from the setup guide instead." }
     default { Write-Host "$($names.App) is starting. If you are asked to log in, log in to your account; the connector then starts by itself and the connect page shows Connected." }
   }
 }

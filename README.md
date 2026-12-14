@@ -22,7 +22,7 @@ continues to accept legacy connectors that omit the field.
 
 ## Who should use what
 
-- **Customers** — Download `.ex4` / `.ex5` from [Releases](https://github.com/FinaticORG/FinaticMTConnector/releases), verify `checksums.sha256`, configure inputs from Finatic Connect, and use only source files from the same release. See Finatic Docs (MetaTrader) for WebRequest allowlisting and MT4 port 80 notes.
+- **Customers** — Use the one-step setup file from Finatic Connect, or download from [Releases](https://github.com/FinaticORG/FinaticMTConnector/releases): the standard `MT5ConnectorEA.ex5` / `MT4ConnectorEA.ex4` (allow DLL imports for the EA) or, where DLLs are forbidden, `MT5ConnectorEANoDLL.ex5` / `MT4ConnectorEANoDLL.ex4` (add the ingest URL to the WebRequest allow-list). Verify `checksums.sha256`, configure inputs from Finatic Connect, and use only source files from the same release. See Finatic Docs (MetaTrader) for the manual steps and MT4 port notes.
 - **Finatic engineers** — Change protocol or EA source here; run CI; publish via the EA build workflow or local Windows release scripts.
 - **Auditors / partners** — Read source and docs; report security issues via [SECURITY.md](SECURITY.md).
 
@@ -51,7 +51,8 @@ uv run poe ci-fast
 
 Connect offers one setup file per OS that installs the verified EA, attaches it with the trader's
 settings and DLL imports allowed for this EA only (no WebRequest allow-list), and restarts MetaTrader.
-See the [one-step setup runbook](docs/runbooks/one-step-setup.md).
+It installs the standard build; the no-DLL build is a manual download for terminals that forbid DLL
+imports. See the [one-step setup runbook](docs/runbooks/one-step-setup.md).
 
 ## Windows installer candidate
 

@@ -1,13 +1,14 @@
 # Hosted EA build (cloud terminals)
 
-One codebase, two builds. `MT4ConnectorEAHosted.mq4` and `MT5ConnectorEAHosted.mq5` define
+One codebase, three builds (standard, no-DLL, hosted; see the one-step setup runbook for the two
+customer builds). `MT4ConnectorEAHosted.mq4` and `MT5ConnectorEAHosted.mq5` define
 `CONNECTOR_HOSTED_BUILD` and include the customer source (`MT4ConnectorEA.mq4`, `MT5ConnectorEA.mq5`).
 Everything outside the `#ifdef CONNECTOR_HOSTED_BUILD` blocks is the same code customers run.
 
-| | Customer build | Hosted build |
+| | Customer builds | Hosted build |
 |---|---|---|
-| HTTP | `WebRequest` (terminal allow-list needed) | WinINet via `#import "wininet.dll"` (no allow-list, any port) |
-| Terminal setting | Allow WebRequest for the ingest host | `[Experts] AllowDllImport=1` |
+| HTTP | standard: WinINet; no-DLL: `WebRequest` (allow-list needed) | WinINet via `#import "wininet.dll"` (no allow-list, any port) |
+| Terminal setting | standard: Allow DLL imports for the EA; no-DLL: Allow WebRequest for the ingest host | `[Experts] AllowDllImport=1` |
 | `RunnerToken` | empty | required; the EA refuses to start without it (`INIT_PARAMETERS_INCORRECT`) |
 | Market Watch | untouched | emptied at start, after every command batch and every 5 min |
 | Startup log | `MT5 Connector v1.0.x: ...` | `MT5 Connector v1.0.x (hosted build): ...`, User-Agent `Connector/<version> (hosted)` |

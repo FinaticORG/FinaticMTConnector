@@ -2,7 +2,11 @@
 #ifdef CONNECTOR_HOSTED_BUILD
 #property description "MT4 Connector v1.0.7 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
+#ifdef CONNECTOR_NO_DLL_BUILD
+#property description "MT4 Connector v1.0.7 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#else
 #property description "MT4 Connector v1.0.7 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#endif
 #endif
 
 #define CONNECTOR_VERSION "1.0.7"
@@ -37,10 +41,14 @@ bool     g_runnerStandby = false;
 datetime g_lastStandbyHeartbeat = 0;
 #define CONNECTOR_STANDBY_HEARTBEAT_SECONDS 60
 
-// ---- Direct HTTP transport (both builds).
-// WinINet instead of WebRequest: no WebRequest allow-list entry and any port. It needs DLL imports
-// allowed for this EA. The customer build uses it whenever DLL imports are allowed (the installer
-// enables that for this EA only) and falls back to WebRequest otherwise. The hosted build always uses it.
+// ---- Transport. Three builds from this one source:
+// - Standard build (this file): HTTP goes through WinINet, so the terminal needs no WebRequest
+//   allow-list and any port works. MetaTrader only starts it with DLL imports allowed for this EA
+//   (the one-step setup allows that for this EA only).
+// - No-DLL build (the NoDLL wrapper defines CONNECTOR_NO_DLL_BUILD): WebRequest only, no DLL import at
+//   all, for terminals that forbid DLLs. It needs the ingest URL in the WebRequest allow-list.
+// - Hosted build (CONNECTOR_HOSTED_BUILD): WinINet, hosted cloud terminals only.
+#ifndef CONNECTOR_NO_DLL_BUILD
 #import "wininet.dll"
 int InternetOpenW(string agent, int accessType, string proxy, string proxyBypass, int flags);
 int InternetConnectW(int internet, string server, int port, string user, string password, int service, int flags, int context);
@@ -150,7 +158,16 @@ int connectorDirectHttpPost(string url, string headers, int timeoutMs, char &bod
    return(statusCode);
   }
 
-bool     g_directHttp = false;  // true: WinINet transport; false: WebRequest
+#else
+// No DLL import in this build: the WinINet transport does not exist and is never selected.
+int connectorDirectHttpPost(string url, string headers, int timeoutMs, char &body[], char &response[])
+  {
+   ArrayResize(response, 0);
+   return(-1);
+  }
+#endif
+
+bool     g_directHttp = false;  // true: WinINet transport (standard and hosted builds); false: WebRequest (no-DLL build)
 
 #ifdef CONNECTOR_HOSTED_BUILD
 // ---- Hosted build: MT4ConnectorEAHosted.mq4 defines CONNECTOR_HOSTED_BUILD and includes this file.
@@ -212,7 +229,11 @@ int OnInit()
    connectorHostedTrimMarketWatch();
    g_directHttp = true;
 #else
-   g_directHttp = (MQLInfoInteger(MQL_DLLS_ALLOWED) != 0);
+#ifdef CONNECTOR_NO_DLL_BUILD
+   g_directHttp = false;
+#else
+   g_directHttp = true;
+#endif
 #endif
    g_ingestBaseUrl = connectorTrimBaseUrl(IngestUrl);
    g_webRequestAllowlistOrigin = connectorExtractWebRequestAllowlistOrigin(g_ingestBaseUrl);
@@ -1580,7 +1601,7 @@ int connectorPostMinimalRouteAttempt(
             Print(
                "Connector err 4060: URL not allowed. Add ",
                g_webRequestAllowlistOrigin,
-               " under Tools->Options->Expert Advisors, or allow DLL imports for this EA (Common tab), then restart MT4."
+               " under Tools->Options->Expert Advisors (Allow WebRequest for listed URL), then restart MT4."
             );
          else if(lastErrorCode == 5200)
             Print(
