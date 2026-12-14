@@ -226,6 +226,24 @@ def test_up_to_date_changes_nothing_and_does_not_restart(
     assert tree(data) == before
 
 
+def test_chart_in_the_profiles_folder_of_the_data_root_keeps_the_standard_build(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    """MetaTrader 5 builds that keep charts in <data>/Profiles/Charts (not MQL5/Profiles) are read too."""
+    base, directory = assets
+    home = tmp_path / "home"
+    data = mt5_data(home)
+    (data / "MQL5/Experts/MT5ConnectorEA.ex5").write_bytes(b"old standard")
+    charts = data / "Profiles/Charts/Default"
+    charts.mkdir(parents=True)
+    (charts / "chart01.chr").write_bytes(connector_chart(5))
+    result = run_update(home, base)
+    assert result.returncode == 0, result.stderr
+    assert (data / "MQL5/Experts/MT5ConnectorEA.ex5").read_bytes() == (
+        directory / "MT5ConnectorEA.ex5"
+    ).read_bytes()
+
+
 def test_checksum_mismatch_changes_nothing(
     tmp_path: Path, assets: tuple[str, Path]
 ) -> None:

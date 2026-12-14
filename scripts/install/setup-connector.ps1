@@ -420,7 +420,7 @@ function Install-ConnectorMetaTrader([hashtable]$Names, [string]$Platform) {
 # Returns $true / $false for the charts that carry the standard EA, $null when no chart carries it.
 function Get-ConnectorChartDllAllowed([string]$Data, [string]$Platform) {
   $names = Get-ConnectorNames $Platform
-  $dirs = if ($Platform -eq 'mt5') { @([IO.Path]::Combine($Data, 'MQL5', 'Profiles', 'Charts')) } else { @([IO.Path]::Combine($Data, 'profiles')) }
+  $dirs = if ($Platform -eq 'mt5') { @([IO.Path]::Combine($Data, 'MQL5', 'Profiles', 'Charts'), [IO.Path]::Combine($Data, 'Profiles', 'Charts')) } else { @([IO.Path]::Combine($Data, 'profiles')) }
   $key = if ($Platform -eq 'mt5') { 'expertmode' } else { 'flags' }
   $bit = if ($Platform -eq 'mt5') { 4 } else { 16 }
   $seen = $false

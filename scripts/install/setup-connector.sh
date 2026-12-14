@@ -383,7 +383,7 @@ close_terminal() {
 # setup file writes). Prints allowed, denied, or nothing when no chart carries the EA.
 chart_dll_allowed() { # DATA
   local root f key bit out seen=0 allowed=0
-  if [ "$PLATFORM" = mt5 ]; then key=expertmode; bit=4; root="$1/MQL5"; else key=flags; bit=16; root="$1"; fi
+  if [ "$PLATFORM" = mt5 ]; then key=expertmode; bit=4; root="$1"; else key=flags; bit=16; root="$1"; fi
   while IFS= read -r f; do
     [ -f "$f" ] || continue
     out="$(from_mt "$f" 2>/dev/null | awk -v name="$EA_NAME" -v key="$key" -v bit="$bit" '
