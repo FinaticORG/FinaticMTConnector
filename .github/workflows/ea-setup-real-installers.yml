@@ -157,6 +157,7 @@ jobs:
           if ($code -ne 1) { throw "Expected exit code 1, got $code." }
           if (-not (Test-Path -LiteralPath $file)) { throw 'A failed setup deleted the setup file.' }
           Remove-Item -LiteralPath $file
+          exit 0  # the expected exit code 1 must not fail this step
       - name: Save the setup file to Downloads (as the browser does)
         shell: pwsh
         run: |
