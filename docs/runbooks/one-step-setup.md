@@ -59,6 +59,40 @@ with `installer-core.ps1` on Windows, `setup-connector.sh` elsewhere), checks th
    allowed" for the EA instead, the script tells the trader to tick "Allow DLL imports" in the EA's
    Common tab, or to use the no-DLL build when the prop firm forbids DLLs.
 
+## Update
+
+The update file (`update-connector.cmd` for Windows, `update-connector.sh` for macOS and Linux, release
+assets from v1.0.8) lets a trader on an older EA update without the connector secret. Connect and the
+dashboard link to it from the "update available" notice (`/downloads/ea/update/windows|unix`, docs as the
+fallback). The release build writes the release tag into both files (`scripts/release/update_file_stamp.ps1`);
+a checkout names the release in `CONNECTOR_RELEASE_TAG` instead. The file downloads `checksums.sha256` and
+the setup script of that release from the release itself, checks the script against the checksums, and runs
+it in update mode (`setup-connector.ps1 -Update`, `setup-connector.sh --update`). Only a loopback address
+may replace the download address through `CONNECTOR_ASSET_BASE` (tests).
+
+Update mode:
+
+1. Finds every terminal (Windows: `%APPDATA%\MetaQuotes\Terminal\*` and portable installs; macOS/Linux: the same
+   Wine prefixes as setup) whose `MQL5/Experts` or `MQL4/Experts` holds `MT5ConnectorEA.ex5`,
+   `MT5ConnectorEANoDLL.ex5`, `MT4ConnectorEA.ex4` or `MT4ConnectorEANoDLL.ex4`. `-DataDirectory` / `--data-dir`
+   limits it to one terminal.
+2. Keeps each terminal's build. The no-DLL file stays the no-DLL build. The standard file stays standard where a
+   chart carrying the EA allows DLL imports for it (MT5 `expertmode` bit 4, MT4 `flags` bit 16); a standard
+   file without DLL permission, or without any chart, is a release before v1.0.7 (WebRequest, allow-list set), so
+   it gets the no-DLL build under the same file name. That build behaves the same way and needs no new setting.
+   MT4 flag bit 16 follows the value the setup file writes (`flags=279`) and has not been checked on a real
+   MetaTrader 4 terminal.
+3. Verifies the release (Windows: full `installer-core.ps1` verification; macOS/Linux: SHA-256 against
+   `checksums.sha256`) and compares each EA file with the release file. A terminal that is already current
+   is not touched and not restarted.
+4. Says that MetaTrader will be closed and started again, to close open manual work first, and that open
+   positions and orders are not touched, then waits for Enter (not when run without a terminal or with `--yes`).
+5. Per terminal that needs it: closes MetaTrader gracefully (never forced), replaces only the EA file (the old file stays
+   as `.connector-backup`), and starts MetaTrader again if it was running. It waits for the EA's start line
+   and reports it. Charts, inputs, ini files and the account are never read or written.
+
+A release without a no-DLL build leaves a terminal that needs it as it is.
+
 ## Connectivity
 
 Each release carries two customer builds from one source:

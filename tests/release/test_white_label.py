@@ -22,6 +22,8 @@ ASSETS = (
     "installer-core.ps1",
     "setup-connector.ps1",
     "setup-connector.sh",
+    "update-connector.cmd",
+    "update-connector.sh",
     "release-notes.md",
     "MT4ConnectorEA.build.log",
     "MT5ConnectorEA.build.log",
@@ -70,6 +72,8 @@ def test_no_dll_wrapper_is_neutral(n: int) -> None:
         "installer-core.ps1",
         "setup-connector.ps1",
         "setup-connector.sh",
+        "update-connector.cmd",
+        "update-connector.sh",
     ],
 )
 def test_installer_bytes_and_created_names_are_neutral(name: str) -> None:
@@ -118,6 +122,8 @@ def test_both_release_paths_gate_and_checksum_installer() -> None:
             "installer-core.ps1",
             "setup-connector.ps1",
             "setup-connector.sh",
+            "update-connector.cmd",
+            "update-connector.sh",
         ):
             assert text.count(name) >= 3
         assert "Do not run old and new EAs together" in text
@@ -155,3 +161,43 @@ def test_gate_rejects_branded_evidence_and_filenames(
     failed = subprocess.run(command, capture_output=True, text=True)
     assert failed.returncode != 0
     assert "Branded release filename refused" in failed.stderr
+
+
+def test_release_stamps_the_tag_into_both_update_files(tmp_path: Path) -> None:
+    shell = shutil.which(os.environ.get("CONNECTOR_TEST_POWERSHELL", "pwsh"))
+    if not shell:
+        pytest.skip("PowerShell required")
+    for name in ("update-connector.cmd", "update-connector.sh"):
+        shutil.copy(ROOT / "scripts/install" / name, tmp_path / name)
+    stamp = ROOT / "scripts/release/update_file_stamp.ps1"
+    result = subprocess.run(
+        [
+            shell,
+            "-NoProfile",
+            "-Command",
+            f". '{stamp}'; Set-UpdateFileTag -Directory '{tmp_path}' -Tag 'v1.2.3'",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    cmd = (tmp_path / "update-connector.cmd").read_bytes()
+    sh = (tmp_path / "update-connector.sh").read_bytes()
+    assert b"$tag = 'v1.2.3'" in cmd
+    assert b"TAG='v1.2.3'" in sh
+    assert b"__CONNECTOR_RELEASE_TAG__" not in cmd + sh
+    assert cmd.count(b"\r\n") == cmd.count(b"\n")  # the .cmd is CRLF only
+    assert b"\r" not in sh
+    assert b"finatic" not in (cmd + sh).lower()
+    bad = subprocess.run(
+        [
+            shell,
+            "-NoProfile",
+            "-Command",
+            f". '{stamp}'; Set-UpdateFileTag -Directory '{tmp_path}' -Tag 'v1.2'",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert bad.returncode != 0

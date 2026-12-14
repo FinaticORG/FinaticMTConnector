@@ -9,10 +9,18 @@
 #   CONNECTOR_RELEASE_TAG  release to install, for example v1.0.7
 #   CONNECTOR_SETUP_FILE   the downloaded setup file; deleted after success (it holds the secret)
 # Never prints the connector secret.
+#
+# Update mode (-Update, started by the downloaded update file; no secret, no account data):
+#   CONNECTOR_RELEASE_TAG  release to update to
+# It finds every terminal that has the connector EA, keeps each one's build (standard or no-DLL), verifies the
+# release checksums, replaces only the EA file, and restarts the terminals it had to close. Charts, inputs
+# and account data are not read or changed. Open positions and orders are never touched.
 [CmdletBinding()]
 param(
   [string]$DataDirectory = '',
-  [switch]$NoRestart
+  [switch]$NoRestart,
+  [switch]$Update,
+  [switch]$Yes
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'installer-core.ps1')
@@ -38,9 +46,9 @@ function Read-ConnectorSetup([string]$Encoded) {
 
 function Get-ConnectorNames([string]$Platform) {
   if ($Platform -eq 'mt5') {
-    return @{ Ea = 'MT5ConnectorEA'; File = 'MT5ConnectorEA.ex5'; Mql = 'MQL5'; Exe = 'terminal64.exe'; App = 'MetaTrader 5' }
+    return @{ Ea = 'MT5ConnectorEA'; File = 'MT5ConnectorEA.ex5'; NoDllFile = 'MT5ConnectorEANoDLL.ex5'; Mql = 'MQL5'; Exe = 'terminal64.exe'; App = 'MetaTrader 5' }
   }
-  return @{ Ea = 'MT4ConnectorEA'; File = 'MT4ConnectorEA.ex4'; Mql = 'MQL4'; Exe = 'terminal.exe'; App = 'MetaTrader 4' }
+  return @{ Ea = 'MT4ConnectorEA'; File = 'MT4ConnectorEA.ex4'; NoDllFile = 'MT4ConnectorEANoDLL.ex4'; Mql = 'MQL4'; Exe = 'terminal.exe'; App = 'MetaTrader 4' }
 }
 
 # Newest activity wins: the data folder whose logs changed last is the terminal the trader uses.
@@ -57,7 +65,7 @@ function Get-ConnectorActivity([string]$Directory, [string]$Mql) {
 }
 
 # Data folders: %APPDATA%\MetaQuotes\Terminal\<id> for normal installs, the installation folder for portable ones.
-function Find-ConnectorDataDirectory([string]$Platform, [string[]]$Roots, [string[]]$PortableRoots) {
+function Find-ConnectorDataDirectories([string]$Platform, [string[]]$Roots, [string[]]$PortableRoots) {
   $names = Get-ConnectorNames $Platform
   $found = @()
   foreach ($root in $Roots) {
@@ -73,8 +81,14 @@ function Find-ConnectorDataDirectory([string]$Platform, [string[]]$Roots, [strin
           (Test-Path -LiteralPath (Join-Path $dir.FullName $names.Exe))) { $found += $dir.FullName }
     }
   }
+  return @($found | Sort-Object { Get-ConnectorActivity $_ $names.Mql } -Descending)
+}
+
+# The data folder of the terminal the trader used last, or $null.
+function Find-ConnectorDataDirectory([string]$Platform, [string[]]$Roots, [string[]]$PortableRoots) {
+  $found = @(Find-ConnectorDataDirectories $Platform $Roots $PortableRoots)
   if ($found.Count -eq 0) { return $null }
-  return @($found | Sort-Object { Get-ConnectorActivity $_ $names.Mql } -Descending)[0]
+  return $found[0]
 }
 
 function Get-ConnectorInstallDirectory([string]$Data, [string]$Exe) {
@@ -269,27 +283,37 @@ function Stop-ConnectorTerminal([string]$InstallPath, [hashtable]$Names) {
   return $true
 }
 
+# Puts one verified file of a downloaded release in the terminal's Experts folder under $FileName (keeps a backup of a
+# different file there, and only the newest backup). $Asset is the release file whose bytes are installed.
+function Install-ConnectorEaFile([string]$Stage, [hashtable]$Hashes, [string]$Experts, [string]$Asset, [string]$FileName) {
+  $expected = $Hashes[$Asset]
+  $target = Join-Path $Experts $FileName
+  if ((Test-Path -LiteralPath $target) -and (Get-ConnectorHash $target) -ceq $expected) { return 'current' }
+  $incoming = Join-Path $Experts ('.connector-incoming-' + [guid]::NewGuid().ToString('N'))
+  Copy-Item -LiteralPath (Join-Path $Stage $Asset) -Destination $incoming
+  if ((Get-ConnectorHash $incoming) -cne $expected) { Remove-Item -LiteralPath $incoming -Force; throw 'Staged copy mismatch.' }
+  if (Test-Path -LiteralPath $target) {
+    $extension = [IO.Path]::GetExtension($FileName)
+    $backup = Join-Path $Experts ('.connector-backup-' + [guid]::NewGuid().ToString('N') + $extension)
+    Invoke-ConnectorReplace $incoming $target $backup
+    foreach ($old in @(Get-ChildItem -LiteralPath $Experts -Filter ('.connector-backup-*' + $extension) -File -Force | Where-Object { $_.FullName -cne $backup })) {
+      Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue
+    }
+  } else {
+    [IO.File]::Move($incoming, $target)
+  }
+  if ((Get-ConnectorHash $target) -cne $expected) { throw 'Installation verification failed.' }
+  return 'installed'
+}
+
 # Downloads the release through the verified installer core and puts the EA in place (keeps a backup of a different EA file).
 function Install-ConnectorEa([string]$Tag, [string]$Data, [hashtable]$Names) {
   $null = Assert-ConnectorTag $Tag
   $experts = [IO.Path]::Combine($Data, $Names.Mql, 'Experts')
-  $target = Join-Path $experts $Names.File
   $stage = New-ConnectorPrivateStage
   try {
     $hashes = Get-ConnectorRelease $Tag $stage
-    $expected = $hashes[$Names.File]
-    if ((Test-Path -LiteralPath $target) -and (Get-ConnectorHash $target) -ceq $expected) { return 'current' }
-    $incoming = Join-Path $experts ('.connector-incoming-' + [guid]::NewGuid().ToString('N'))
-    Copy-Item -LiteralPath (Join-Path $stage $Names.File) -Destination $incoming
-    if ((Get-ConnectorHash $incoming) -cne $expected) { Remove-Item -LiteralPath $incoming -Force; throw 'Staged copy mismatch.' }
-    if (Test-Path -LiteralPath $target) {
-      $backup = Join-Path $experts ('.connector-backup-' + [guid]::NewGuid().ToString('N') + [IO.Path]::GetExtension($Names.File))
-      Invoke-ConnectorReplace $incoming $target $backup
-    } else {
-      [IO.File]::Move($incoming, $target)
-    }
-    if ((Get-ConnectorHash $target) -cne $expected) { throw 'Installation verification failed.' }
-    return 'installed'
+    return Install-ConnectorEaFile $stage $hashes $experts $Names.File $Names.File
   } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
   }
@@ -391,6 +415,153 @@ function Install-ConnectorMetaTrader([hashtable]$Names, [string]$Platform) {
   $null = Read-Host "Log in to your broker account in $($Names.App) (File > Login to Trade Account), then press Enter here"
 }
 
+# ---- Update: keep the terminal's connector settings, replace only the EA file -----------------------
+# Which chart settings let the EA use DLLs: MT5 expertmode bit 4, MT4 flags bit 16 (what the setup file writes).
+# Returns $true / $false for the charts that carry the standard EA, $null when no chart carries it.
+function Get-ConnectorChartDllAllowed([string]$Data, [string]$Platform) {
+  $names = Get-ConnectorNames $Platform
+  $dirs = if ($Platform -eq 'mt5') { @([IO.Path]::Combine($Data, 'MQL5', 'Profiles', 'Charts')) } else { @([IO.Path]::Combine($Data, 'profiles')) }
+  $key = if ($Platform -eq 'mt5') { 'expertmode' } else { 'flags' }
+  $bit = if ($Platform -eq 'mt5') { 4 } else { 16 }
+  $seen = $false
+  foreach ($root in $dirs) {
+    if (-not (Test-Path -LiteralPath $root)) { continue }
+    foreach ($chart in @(Get-ChildItem -LiteralPath $root -Filter '*.chr' -File -Recurse -Force -ErrorAction SilentlyContinue)) {
+      try { $text = (Read-ConnectorText $chart.FullName).Text } catch { continue }
+      $inExpert = $false; $mine = $false; $value = -1
+      foreach ($line in ($text -split "`r?`n")) {
+        if ($line -ceq '<expert>') { $inExpert = $true; $mine = $false; $value = -1; continue }
+        if ($line -ceq '</expert>') {
+          if ($inExpert -and $mine) { $seen = $true; if ($value -ge 0 -and (($value -band $bit) -ne 0)) { return $true } }
+          $inExpert = $false; continue
+        }
+        if (-not $inExpert) { continue }
+        if ($line -ceq "name=$($names.Ea)") { $mine = $true }
+        elseif ($line.StartsWith("$key=")) { $parsed = 0; if ([int]::TryParse($line.Substring($key.Length + 1), [ref]$parsed)) { $value = $parsed } }
+      }
+    }
+  }
+  if ($seen) { return $false }
+  return $null
+}
+
+# The release file whose bytes belong in an installed EA file. The no-DLL file stays the no-DLL build. The standard
+# file stays standard only where its chart lets it use DLLs; releases before v1.0.7 sent through WebRequest and need
+# no DLL, so a terminal without DLL permission (or without a chart) gets the no-DLL build, which behaves the same way.
+function Resolve-ConnectorUpdateAsset([hashtable]$Names, [string]$InstalledFile, $DllAllowed) {
+  if ($InstalledFile -ceq $Names.NoDllFile) { return $Names.NoDllFile }
+  if ($DllAllowed -eq $true) { return $Names.File }
+  return $Names.NoDllFile
+}
+
+# One entry per terminal that has the connector EA: the files to look at and what to do with each.
+function Get-ConnectorUpdatePlan([string]$Platform, [string]$Data, [hashtable]$Hashes) {
+  $names = Get-ConnectorNames $Platform
+  $experts = [IO.Path]::Combine($Data, $names.Mql, 'Experts')
+  $items = @()
+  $dll = $null; $dllRead = $false
+  foreach ($file in @($names.File, $names.NoDllFile)) {
+    $path = Join-Path $experts $file
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+    if (-not $dllRead -and $file -ceq $names.File) { $dll = Get-ConnectorChartDllAllowed $Data $Platform; $dllRead = $true }
+    $asset = Resolve-ConnectorUpdateAsset $names $file $dll
+    $build = if ($asset -ceq $names.NoDllFile) { 'no-DLL' } else { 'standard' }
+    $status = if (-not $Hashes.ContainsKey($asset)) { 'unavailable' }
+      elseif ((Get-ConnectorHash $path) -ceq $Hashes[$asset]) { 'current' } else { 'update' }
+    $items += @{ File = $file; Asset = $asset; Build = $build; Status = $status }
+  }
+  return $items
+}
+
+function Get-ConnectorUpdateTerminals([string]$Only) {
+  $portableRoots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
+  $terminalRoots = @(([IO.Path]::Combine($env:APPDATA, 'MetaQuotes', 'Terminal')))
+  $terminals = @()
+  foreach ($platform in @('mt5', 'mt4')) {
+    $names = Get-ConnectorNames $platform
+    $dirs = if ($Only) {
+      if (Test-Path -LiteralPath ([IO.Path]::Combine($Only, $names.Mql, 'Experts'))) { @($Only) } else { @() }
+    } else { @(Find-ConnectorDataDirectories $platform $terminalRoots $portableRoots) }
+    foreach ($dir in $dirs) {
+      $experts = [IO.Path]::Combine($dir, $names.Mql, 'Experts')
+      if ((Test-Path -LiteralPath (Join-Path $experts $names.File)) -or (Test-Path -LiteralPath (Join-Path $experts $names.NoDllFile))) {
+        $terminals += @{ Platform = $platform; Names = $names; Data = $dir }
+      }
+    }
+  }
+  return $terminals
+}
+
+function Invoke-ConnectorUpdate {
+  $tag = [string]$env:CONNECTOR_RELEASE_TAG
+  $null = Assert-ConnectorTag $tag
+  $terminals = @(Get-ConnectorUpdateTerminals $DataDirectory)
+  if ($terminals.Count -eq 0) {
+    throw 'No MetaTrader with the connector was found. Use the setup file from the connect page to install it.'
+  }
+  $stage = New-ConnectorPrivateStage
+  try {
+    $hashes = Get-ConnectorRelease $tag $stage
+    $work = @()
+    foreach ($terminal in $terminals) {
+      Write-Host "$($terminal.Names.App): $($terminal.Data)"
+      $plan = @(Get-ConnectorUpdatePlan $terminal.Platform $terminal.Data $hashes)
+      foreach ($item in $plan) {
+        $text = switch ($item.Status) {
+          'update' { "will be updated to $tag" }
+          'current' { "is already $tag" }
+          default { "has no $($item.Build) build in $tag and stays as it is" }
+        }
+        Write-Host "  $($item.File) ($($item.Build) build) $text."
+      }
+      if (@($plan | Where-Object { $_.Status -eq 'update' }).Count -gt 0) { $work += @{ Terminal = $terminal; Plan = $plan } }
+    }
+    if ($work.Count -eq 0) { Write-Host "Nothing to update: the connector is already $tag."; return }
+    Write-Host ''
+    Write-Host 'MetaTrader will be closed and started again to load the new connector (about a minute).'
+    Write-Host 'Close any open manual work in it first, such as an order window you are filling in.'
+    Write-Host 'Your open positions and orders are not touched: they stay with your broker. Your connector settings are kept.'
+    if (-not $Yes -and (Test-ConnectorInteractive)) {
+      $null = Read-Host 'Press Enter to update now, or close this window to cancel'
+    }
+    $failed = 0
+    foreach ($entry in $work) {
+      $terminal = $entry.Terminal
+      $names = $terminal.Names
+      $install = Get-ConnectorInstallDirectory $terminal.Data $names.Exe
+      $installPath = if ($install) { $install.Path } else { '' }
+      $wasRunning = @(Get-ConnectorTerminalProcesses $installPath $names.Exe).Count -gt 0
+      $null = Stop-ConnectorTerminal $installPath $names
+      $experts = [IO.Path]::Combine($terminal.Data, $names.Mql, 'Experts')
+      foreach ($item in ($entry.Plan | Where-Object { $_.Status -eq 'update' })) {
+        $null = Install-ConnectorEaFile $stage $hashes $experts $item.Asset $item.File
+        Write-Host "Updated $($item.File) ($($item.Build) build) to $tag."
+      }
+      if ($NoRestart -or -not $install -or -not $wasRunning) {
+        Write-Host "Done. The new connector loads the next time $($names.App) starts."
+        continue
+      }
+      $dllRefusals = Get-ConnectorDllRefusals $terminal.Data $names
+      $since = Get-Date
+      Write-Host "Starting $($names.App)..."
+      $arguments = @(if ($install.Portable) { '/portable' })
+      if ($arguments.Count -gt 0) {
+        Start-Process -FilePath (Join-Path $install.Path $names.Exe) -WorkingDirectory $install.Path -ArgumentList $arguments
+      } else {
+        Start-Process -FilePath (Join-Path $install.Path $names.Exe) -WorkingDirectory $install.Path
+      }
+      switch (Wait-ConnectorStarted $terminal.Data $names $since $dllRefusals) {
+        'running' { Write-Host "The connector $tag is running in $($names.App). The connect page shows the new version within a minute." }
+        'dll-blocked' { $failed++; Write-Host "DLL imports are blocked for the connector, so $($names.App) did not start it. Open the EA's settings (Common tab), tick `"Allow DLL imports`", and click OK, or use the no-DLL build from the setup guide if your prop firm does not allow DLLs." }
+        default { Write-Host "$($names.App) is starting. If you are asked to log in, log in to your account; the connector then starts by itself." }
+      }
+    }
+    if ($failed -gt 0) { throw 'The connector did not start in every terminal. See the message above.' }
+  } finally {
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
 function Invoke-ConnectorSetup {
   $setup = Read-ConnectorSetup $env:CONNECTOR_SETUP
   $tag = [string]$env:CONNECTOR_RELEASE_TAG
@@ -447,10 +618,10 @@ function Invoke-ConnectorSetup {
 # Dot-sourcing (tests) loads the functions only.
 if ($MyInvocation.InvocationName -ne '.') {
   try {
-    Invoke-ConnectorSetup
+    if ($Update) { Invoke-ConnectorUpdate } else { Invoke-ConnectorSetup }
   } catch {
     # Messages are ours and never contain the secret.
-    [Console]::Error.WriteLine("Setup stopped: $($_.Exception.Message)")
+    [Console]::Error.WriteLine($(if ($Update) { "Update stopped: $($_.Exception.Message)" } else { "Setup stopped: $($_.Exception.Message)" }))
     exit 1
   }
 }

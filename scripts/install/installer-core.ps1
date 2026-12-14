@@ -6,6 +6,8 @@ $script:Assets = @(
   'MT4ConnectorEA.build.log', 'MT5ConnectorEA.build.log',
   'build-provenance.txt', 'release-notes.md', 'install-ea.ps1', 'installer-core.ps1'
 )
+# Built when the release carries them (v1.0.7+): the no-DLL builds. Verified like the rest, never required.
+$script:OptionalAssets = @('MT4ConnectorEANoDLL.ex4', 'MT5ConnectorEANoDLL.ex5')
 $script:Repository = ('https://api.github.com/repos/' + (-join [char[]](70,105,110,97,116,105,99,79,82,71,47,70,105,110,97,116,105,99,77,84,67,111,110,110,101,99,116,111,114)))
 
 function Assert-ConnectorTag([string]$Tag) {
@@ -89,6 +91,8 @@ function Get-ConnectorRelease([string]$Tag, [string]$Directory) {
     if ($asset.browser_download_url -cne $expectedUrl) { throw 'Noncanonical asset URL.' }
   }
   if (@($names | Where-Object { $seen.ContainsKey($_) }).Count -ne $names.Count) { throw 'Unexpected release asset set.' }
+  $optional = @($script:OptionalAssets | Where-Object { $seen.ContainsKey($_) })
+  $names = @($names) + $optional
   foreach ($asset in $release.assets) {
     $name = [string]$asset.name
     if ($name -cnotin $names) { continue }
@@ -107,8 +111,8 @@ function Get-ConnectorRelease([string]$Tag, [string]$Directory) {
     if ($name -ceq 'checksums.sha256' -or -not $seen.ContainsKey($name) -or $hashes.ContainsKey($name)) { throw 'Invalid checksum asset.' }
     $hashes[$name] = $hash
   }
-  if (@($script:Assets | Where-Object { $hashes.ContainsKey($_) }).Count -ne $script:Assets.Count) { throw 'Incomplete checksum manifest.' }
-  foreach ($name in $script:Assets) {
+  if (@(@($script:Assets) + $optional | Where-Object { $hashes.ContainsKey($_) }).Count -ne ($script:Assets.Count + $optional.Count)) { throw 'Incomplete checksum manifest.' }
+  foreach ($name in (@($script:Assets) + $optional)) {
     if ((Get-ConnectorHash (Join-Path $Directory $name)) -cne $hashes[$name]) { throw 'Checksum mismatch.' }
   }
   $provenance = [IO.File]::ReadAllLines((Join-Path $Directory 'build-provenance.txt'))

@@ -424,7 +424,7 @@ jobs:
         run: |
           $releaseNotesPath = "$env:GITHUB_WORKSPACE\$env:DIST_DIRECTORY\release-notes.md"
           $tagName = "${{ steps.release-tag.outputs.release_tag }}"
-          $changelogItems = "One-step setup for Windows, macOS and Linux that installs the standard EA (no WebRequest allow-list; it offers to install MetaTrader when none is found). New no-DLL build for terminals that forbid DLL imports."
+          $changelogItems = "One-step setup for Windows, macOS and Linux that installs the standard EA (no WebRequest allow-list; it offers to install MetaTrader when none is found). New no-DLL build for terminals that forbid DLL imports. One-click update file (update-connector.cmd for Windows, update-connector.sh for macOS and Linux): it needs no connector secret, keeps each terminal's build and settings, verifies the release checksums, replaces only the EA file and restarts MetaTrader; open positions and orders are never touched."
           @"
           ## MT Connector $tagName
 
@@ -446,6 +446,7 @@ jobs:
           - MT4ConnectorEANoDLL.build.log
           - MT5ConnectorEANoDLL.build.log
           - install-ea.ps1, installer-core.ps1, setup-connector.ps1, setup-connector.sh
+          - update-connector.cmd (Windows), update-connector.sh (macOS and Linux): the update file, no secret
           - build-provenance.txt
           - checksums.sha256
 
@@ -471,6 +472,10 @@ jobs:
           Copy-Item "scripts/install/installer-core.ps1" "$distDirectory\installer-core.ps1"
           Copy-Item "scripts/install/setup-connector.ps1" "$distDirectory\setup-connector.ps1"
           Copy-Item "scripts/install/setup-connector.sh" "$distDirectory\setup-connector.sh"
+          Copy-Item "scripts/install/update-connector.cmd" "$distDirectory\update-connector.cmd"
+          Copy-Item "scripts/install/update-connector.sh" "$distDirectory\update-connector.sh"
+          . "scripts/release/update_file_stamp.ps1"
+          Set-UpdateFileTag -Directory $distDirectory -Tag "${{ steps.release-tag.outputs.release_tag }}"
           . "scripts/release/white_label_guards.ps1"
           Assert-WhiteLabelBundle -Directory $distDirectory
 
@@ -497,7 +502,9 @@ jobs:
             "install-ea.ps1",
             "installer-core.ps1",
             "setup-connector.ps1",
-            "setup-connector.sh"
+            "setup-connector.sh",
+            "update-connector.cmd",
+            "update-connector.sh"
           )
           $checksumLines = $assetNames | ForEach-Object {
             $publishedPath = Join-Path $distDirectory $_
@@ -556,3 +563,5 @@ jobs:
             ${{ env.DIST_DIRECTORY }}/installer-core.ps1
             ${{ env.DIST_DIRECTORY }}/setup-connector.ps1
             ${{ env.DIST_DIRECTORY }}/setup-connector.sh
+            ${{ env.DIST_DIRECTORY }}/update-connector.cmd
+            ${{ env.DIST_DIRECTORY }}/update-connector.sh

@@ -54,6 +54,15 @@ settings and DLL imports allowed for this EA only (no WebRequest allow-list), an
 It installs the standard build; the no-DLL build is a manual download for terminals that forbid DLL
 imports. See the [one-step setup runbook](docs/runbooks/one-step-setup.md).
 
+## One-click update
+
+Each release also carries an update file, `update-connector.cmd` (Windows) and `update-connector.sh`
+(macOS and Linux). It holds no connector secret and no account data: it finds the terminals that have
+the connector, keeps each one's build (standard or no-DLL), verifies the release checksums, replaces only
+the EA file and restarts MetaTrader. Charts, inputs and open positions or orders are not touched. The
+update runs the setup script in update mode (`setup-connector.ps1 -Update`, `setup-connector.sh --update`).
+See the [update section of the setup runbook](docs/runbooks/one-step-setup.md#update).
+
 ## Windows installer candidate
 
 The explicit-target installer/updater is an **engineering candidate**, not yet a

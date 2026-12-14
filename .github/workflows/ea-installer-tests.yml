@@ -70,7 +70,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           shellcheck --version | head -n2
-          shellcheck -s bash -S warning scripts/install/setup-connector.sh
+          shellcheck -s bash -S warning scripts/install/setup-connector.sh scripts/install/update-connector.sh
       - name: Run setup fixtures with the system bash
         run: |
           bash --version | head -n1

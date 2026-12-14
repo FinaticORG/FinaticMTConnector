@@ -10,6 +10,12 @@
 #   CONNECTOR_ASSET_BASE   https URL of that release's assets (checksums.sha256, MT4/MT5 EA)
 #   CONNECTOR_SETUP_FILE   the downloaded setup file; deleted after success (it holds the secret)
 # Options: --data-dir DIR (pick the terminal data folder), --no-restart, --yes (no questions).
+#
+# Update mode (--update, started by the downloaded update file; no secret, no account data) needs only
+# CONNECTOR_RELEASE_TAG and CONNECTOR_ASSET_BASE. It finds every terminal that has the connector EA, keeps each
+# one's build (standard or no-DLL), verifies the release checksums, replaces only the EA file, and restarts the
+# terminals it had to close. Charts, inputs and account data are not read or changed. Open positions and
+# orders are never touched.
 # Bash 3.2 compatible (macOS). Never prints the connector secret.
 set -euo pipefail
 umask 077
@@ -17,11 +23,13 @@ umask 077
 DATA_DIR_OVERRIDE=""
 RESTART=1
 ASSUME_YES=0
+UPDATE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --data-dir) DATA_DIR_OVERRIDE="${2:-}"; shift 2 ;;
     --no-restart) RESTART=0; shift ;;
     --yes) ASSUME_YES=1; shift ;;
+    --update) UPDATE=1; shift ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -32,6 +40,21 @@ crlf() { awk '{printf "%s\r\n", $0}'; }   # portable (BSD sed has no \r)
 fail() { printf 'Setup stopped: %s\n' "$*" >&2; exit 1; }
 
 # ---- 1. Settings -----------------------------------------------------------------------------
+TAG="${CONNECTOR_RELEASE_TAG:-}"
+printf '%s' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || fail "invalid release tag."
+ASSET_BASE="${CONNECTOR_ASSET_BASE:-}"
+printf '%s' "$ASSET_BASE" | grep -Eq '^https?://[^[:space:]]+$' || fail "invalid download address."
+case "$ASSET_BASE" in http://127.0.0.1*|http://localhost*|https://*) ;; *) fail "downloads must use https." ;; esac
+
+set_platform() { # PLATFORM -> EA_NAME EA_FILE NODLL_FILE MQL EXE APP_NAME
+  if [ "$PLATFORM" = mt5 ]; then
+    EA_NAME=MT5ConnectorEA; EA_FILE=MT5ConnectorEA.ex5; NODLL_FILE=MT5ConnectorEANoDLL.ex5; MQL=MQL5; EXE=terminal64.exe; APP_NAME="MetaTrader 5"
+  else
+    EA_NAME=MT4ConnectorEA; EA_FILE=MT4ConnectorEA.ex4; NODLL_FILE=MT4ConnectorEANoDLL.ex4; MQL=MQL4; EXE=terminal.exe; APP_NAME="MetaTrader 4"
+  fi
+}
+
+if [ "$UPDATE" = 0 ]; then
 [ -n "${CONNECTOR_SETUP:-}" ] || fail "no connector settings. Download the setup file again from the connect page."
 CONFIG="$(printf '%s' "$CONNECTOR_SETUP" | base64 --decode 2>/dev/null || printf '%s' "$CONNECTOR_SETUP" | base64 -D 2>/dev/null)" \
   || fail "the connector settings are damaged. Download the setup file again."
@@ -48,16 +71,9 @@ printf '%s' "$INGEST_URL" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Z
 printf '%s' "$CONNECTOR_ID" | grep -Eq '^[A-Za-z0-9-]{8,64}$' || fail "invalid connector id in the settings."
 { [ ${#CONNECTOR_SECRET} -le 256 ] && printf '%s' "$CONNECTOR_SECRET" | grep -Eq '^[A-Za-z0-9_=+/.-]{16,}$'; } || fail "invalid connector secret in the settings."
 printf '%s' "$SECRET_VERSION" | grep -Eq '^[0-9]{1,6}$' || fail "invalid secret version in the settings."
-TAG="${CONNECTOR_RELEASE_TAG:-}"
-printf '%s' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || fail "invalid release tag."
-ASSET_BASE="${CONNECTOR_ASSET_BASE:-}"
-printf '%s' "$ASSET_BASE" | grep -Eq '^https?://[^[:space:]]+$' || fail "invalid download address."
-case "$ASSET_BASE" in http://127.0.0.1*|http://localhost*|https://*) ;; *) fail "downloads must use https." ;; esac
-
-if [ "$PLATFORM" = mt5 ]; then
-  EA_NAME=MT5ConnectorEA; EA_FILE=MT5ConnectorEA.ex5; MQL=MQL5; EXE=terminal64.exe; APP_NAME="MetaTrader 5"
+set_platform
 else
-  EA_NAME=MT4ConnectorEA; EA_FILE=MT4ConnectorEA.ex4; MQL=MQL4; EXE=terminal.exe; APP_NAME="MetaTrader 4"
+  PLATFORM=mt5; set_platform   # run_update goes through both platforms
 fi
 
 # ---- 2. Find the terminal data folder -------------------------------------------------------
@@ -131,6 +147,51 @@ scan_data_dirs() {
   done <<EOF
 $(list_data_dirs)
 EOF
+}
+
+# ---- Text helpers (profiles and ini files keep their own encoding) ---------------------------------
+# MT5 profiles are UTF-16LE text (MQL5/Profiles/Charts/<profile>); MT4 profiles are ANSI text (profiles/<profile>).
+from_mt() { if [ "$PLATFORM" = mt5 ]; then iconv -f UTF-16LE -t UTF-8 "$1" | sed "1s/^$BOM//" | tr -d '\r'; else tr -d '\r' < "$1"; fi; }
+to_mt() { # stdin (UTF-8, LF) -> $1 in the terminal's encoding, CRLF
+  if [ "$PLATFORM" = mt5 ]; then
+    { printf '%s' "$BOM"; crlf; } | iconv -f UTF-8 -t UTF-16LE > "$1.tmp"
+  else
+    crlf > "$1.tmp"
+  fi
+  mv -f "$1.tmp" "$1"
+}
+ini_get() { # file section key
+  from_ini "$1" | awk -v s="[$2]" -v k="$3" -F= '$0==s{f=1;next} /^\[/{f=0} f&&$1==k{print substr($0,length(k)+2);exit}'
+}
+from_ini() { if [ "$(head -c 2 "$1" | od -An -tx1 | tr -d ' ')" = fffe ]; then iconv -f UTF-16LE -t UTF-8 "$1" | sed "1s/^$BOM//" | tr -d '\r'; else tr -d '\r' < "$1"; fi; }
+ini_set() { # file section key value (keeps the file's encoding; creates the section when missing)
+  local f="$1" utf16=0 body
+  [ -f "$f" ] && [ "$(head -c 2 "$f" | od -An -tx1 | tr -d ' ')" = fffe ] && utf16=1
+  body="$( { [ -f "$f" ] && from_ini "$f"; } || true)"
+  body="$(printf '%s\n' "$body" | awk -v s="[$2]" -v k="$3" -v v="$4" -F= '
+    $0==s {print; f=1; seen=1; next}
+    /^\[/ { if (f && !done) {print k"="v; done=1} f=0 }
+    f && $1==k { if (!done) {print k"="v; done=1}; next }
+    {print}
+    END { if (!seen) {print s; print k"="v} else if (f && !done) print k"="v }')"
+  if [ "$utf16" = 1 ]; then
+    { printf '%s' "$BOM"; printf '%s\n' "$body" | sed '/^$/d' | crlf; } | iconv -f UTF-8 -t UTF-16LE > "$f.tmp"
+  else
+    printf '%s\n' "$body" | sed '/^$/d' | crlf > "$f.tmp"
+  fi
+  mv -f "$f.tmp" "$f"
+}
+
+# Wine keeps the case the terminal created (config or Config, Logs or logs).
+pick_dir() { local c; for c in "$@"; do [ -d "$c" ] && { printf '%s' "$c"; return 0; }; done; printf '%s' "$1"; }
+# Windows names are case-insensitive: reuse an existing folder whose name differs only in case.
+ci_child() {
+  local c lc; lc="$(printf '%s' "$2" | tr 'A-Z' 'a-z')"
+  for c in "$1"/*/; do
+    c="${c%/}"
+    [ "$(basename "$c" | tr 'A-Z' 'a-z')" = "$lc" ] && { printf '%s' "$c"; return 0; }
+  done
+  printf '%s/%s' "$1" "$2"
 }
 
 # ---- 2b. No MetaTrader yet: offer to install the official MetaQuotes build -------------------------
@@ -231,6 +292,239 @@ offer_install() {
   cleanup_install; INSTALL_WORK=""; trap - EXIT
 }
 
+# Installation folder (for restart): portable installs are their own data folder; otherwise origin.txt names it.
+find_install_dir() { # DATA PREFIX -> INSTALL_DIR PORTABLE
+  INSTALL_DIR=""; PORTABLE=0
+  local win unix
+  if [ -f "$1/$EXE" ]; then
+    INSTALL_DIR="$1"; PORTABLE=1
+  elif [ -f "$1/origin.txt" ] && [ -n "$2" ]; then
+    win="$(iconv -f UTF-16LE -t UTF-8 "$1/origin.txt" 2>/dev/null | tr -d '\r\n' | sed "s/^$BOM//")"
+    [ -n "$win" ] || win="$(tr -d '\r\n' < "$1/origin.txt")"
+    unix="$2/drive_c/$(printf '%s' "${win#?:\\}" | tr '\\' '/')"
+    if [ -f "$unix/$EXE" ]; then INSTALL_DIR="$unix"; fi
+  fi
+}
+
+# Starts the terminal in INSTALL_DIR again (detached). Returns 1 when it cannot be started from here.
+start_terminal() {
+  if [ "$(uname -s)" = Darwin ] && open -Ra "$APP_NAME" >/dev/null 2>&1; then
+    open -a "$APP_NAME" && return 0
+  elif [ -n "$INSTALL_DIR" ] && [ -n "$PREFIX" ] && command -v wine >/dev/null 2>&1; then
+    local args=""; [ "$PORTABLE" = 1 ] && args="/portable"
+    # Detached, and holding none of this script's output streams.
+    # shellcheck disable=SC2086
+    (cd "$INSTALL_DIR" && WINEPREFIX="$PREFIX" WINEDEBUG=-all exec nohup wine "$EXE" $args) </dev/null >/dev/null 2>&1 &
+    return 0
+  fi
+  return 1
+}
+
+# "DLL loading is not allowed" lines for this EA already in the logs (today's files are appended to).
+dll_refusals() { # DATA
+  local dir log n=0
+  for dir in "$(pick_dir "$1/$MQL/Logs" "$1/$MQL/logs")" "$(pick_dir "$1/Logs" "$1/logs")"; do
+    log="$(ls -t "$dir"/*.log 2>/dev/null | head -n1 || true)"
+    [ -n "$log" ] || continue
+    n=$((n + $(from_mt "$log" 2>/dev/null | grep -a "ConnectorEA" | grep -ac "DLL loading is not allowed" || true)))
+  done
+  printf '%s' "$n"
+}
+
+# Waits up to 2 minutes for the EA's start line in this terminal's MQL log. Prints running, dll-blocked or unknown.
+wait_connector_start() { # DATA DLL_REFUSALS_BEFORE STARTED_AT
+  local log_dir line log i=0
+  log_dir="$(pick_dir "$1/$MQL/Logs" "$1/$MQL/logs")"
+  while [ $i -lt 120 ]; do
+    sleep 2; i=$((i + 2))
+    if [ "$(dll_refusals "$1")" -gt "$2" ]; then printf 'dll-blocked'; return 0; fi
+    log="$(ls -t "$log_dir"/*.log 2>/dev/null | head -n1 || true)"
+    [ -n "$log" ] || continue
+    [ "$(stat -c %Y "$log" 2>/dev/null || stat -f %m "$log")" -ge "$3" ] || continue
+    line="$(from_mt "$log" 2>/dev/null | grep -a "Connector v" | tail -n1 || true)"
+    case "$line" in
+      *transport=*) printf 'running'; return 0 ;;
+    esac
+  done
+  printf 'unknown'
+}
+
+
+# ---- Close MetaTrader --------------------------------------------------------------------
+# The terminal rewrites its chart profile when it exits, so the chart must be written while it is closed.
+# Closes the terminal of $PREFIX gracefully (never forced). Returns 0 when it was running and is now closed, 1 when it was not running.
+close_terminal() {
+  running || return 1
+  if [ "$UPDATE" = 1 ]; then say "Closing $APP_NAME..."; else say "Closing $APP_NAME so the connector can be attached..."; fi
+  ask_close() {
+    if [ "$(uname -s)" = Darwin ]; then
+      osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1 || true
+    elif [ -n "$PREFIX" ] && command -v wine >/dev/null 2>&1; then
+      WINEPREFIX="$PREFIX" WINEDEBUG=-all wine taskkill /IM "$EXE" >/dev/null 2>&1 || true
+    fi
+  }
+  # A terminal that is still loading (login, symbol sync) can ignore the first request: repeat it.
+  local i=0; while running && [ $i -lt 45 ]; do
+    [ $((i % 10)) -eq 0 ] && ask_close
+    sleep 1; i=$((i + 1))
+  done
+  if running; then
+    if [ "$ASSUME_YES" = 1 ] || [ ! -t 0 ]; then fail "close $APP_NAME (File > Exit), then run this again."; fi
+    printf 'Please close %s (File > Exit), then press Enter. ' "$APP_NAME"; read -r _
+    i=0; while running && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+    running && fail "$APP_NAME is still running. Close it, then run this again."
+  fi
+  return 0
+}
+
+
+# ---- Update mode ---------------------------------------------------------------------------------
+# Does a chart that carries the standard EA let it use DLLs? MT5 expertmode bit 4, MT4 flags bit 16 (what the
+# setup file writes). Prints allowed, denied, or nothing when no chart carries the EA.
+chart_dll_allowed() { # DATA
+  local root f key bit out seen=0 allowed=0
+  if [ "$PLATFORM" = mt5 ]; then key=expertmode; bit=4; root="$1/MQL5"; else key=flags; bit=16; root="$1"; fi
+  while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    out="$(from_mt "$f" 2>/dev/null | awk -v name="$EA_NAME" -v key="$key" -v bit="$bit" '
+      /^<expert>$/ {inx=1; mine=0; val=-1; next}
+      /^<\/expert>$/ { if (inx && mine) { print "seen"; if (val >= 0 && int(val / bit) % 2 == 1) print "allowed" } inx=0; next }
+      inx && $0 == "name=" name {mine=1; next}
+      inx && index($0, key "=") == 1 { val = substr($0, length(key) + 2) + 0 }' || true)"
+    case "$out" in *seen*) seen=1 ;; esac
+    case "$out" in *allowed*) allowed=1 ;; esac
+  done <<EOF
+$(find "$root" -maxdepth 5 -iname '*.chr' -ipath "$root/*profiles*" 2>/dev/null)
+EOF
+  if [ "$allowed" = 1 ]; then printf allowed; elif [ "$seen" = 1 ]; then printf denied; fi
+}
+
+file_sha() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
+release_sha() { sed -n "s/^\([0-9a-f]\{64\}\)  $1\$/\1/p" "$WORK/checksums.sha256" | head -n1; }
+
+# One tab-separated line per installed connector file: platform prefix data file asset build status.
+# The no-DLL file stays the no-DLL build. The standard file stays standard only where its chart lets it use
+# DLLs: releases before v1.0.7 sent through WebRequest and need no DLL, so a terminal without DLL permission
+# (or without a chart) gets the no-DLL build, which behaves the same way.
+plan_terminal() { # PREFIX DATA
+  local experts="$2/$MQL/Experts" file asset build status want have dll=""
+  for file in "$EA_FILE" "$NODLL_FILE"; do
+    [ -f "$experts/$file" ] || continue
+    if [ "$file" = "$NODLL_FILE" ]; then
+      asset="$NODLL_FILE"
+    else
+      [ -n "$dll" ] || dll="$(chart_dll_allowed "$2")"
+      if [ "$dll" = allowed ]; then asset="$EA_FILE"; else asset="$NODLL_FILE"; fi
+    fi
+    if [ "$asset" = "$NODLL_FILE" ]; then build="no-DLL"; else build=standard; fi
+    want="$(release_sha "$asset")"
+    if [ -z "$want" ]; then
+      status=unavailable
+    else
+      have="$(file_sha "$experts/$file")"
+      if [ "$have" = "$want" ]; then status=current; else status=update; fi
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$PLATFORM" "$1" "$2" "$file" "$asset" "$build" "$status"
+  done
+}
+
+run_update() {
+  local plan="$WORK/plan.tsv" groups="$WORK/groups.tsv" root d plat updates=0
+  local pf pr data file asset build status g_pf g_pr was failed=0 state refusals started=""
+  : > "$plan"
+  fetch checksums.sha256 "$WORK/checksums.sha256"
+  for plat in mt5 mt4; do
+    PLATFORM="$plat"; set_platform
+    if [ -n "$DATA_DIR_OVERRIDE" ]; then
+      d="${DATA_DIR_OVERRIDE%/}"
+      [ -d "$d/$MQL/Experts" ] || continue
+      root="$(printf '%s' "$d" | sed -n 's#^\(.*\)/drive_c/.*#\1#p')"
+      plan_terminal "$root" "$d" >> "$plan"
+    else
+      while IFS="$(printf '\t')" read -r root d; do
+        [ -n "$d" ] || continue
+        plan_terminal "$root" "$d" >> "$plan"
+      done <<EOF
+$(list_data_dirs | awk -F'\t' '!seen[$2]++')
+EOF
+    fi
+  done
+  [ -s "$plan" ] || fail "no MetaTrader with the connector was found. Use the setup file from the connect page to install it."
+  while IFS="$(printf '\t')" read -r pf pr data file asset build status; do
+    PLATFORM="$pf"; set_platform
+    case "$status" in
+      update) say "$APP_NAME $data: $file ($build build) will be updated to $TAG."; updates=$((updates + 1)) ;;
+      current) say "$APP_NAME $data: $file ($build build) is already $TAG." ;;
+      *) say "$APP_NAME $data: $file has no $build build in $TAG and stays as it is." ;;
+    esac
+  done < "$plan"
+  if [ "$updates" = 0 ]; then say "Nothing to update: the connector is already $TAG."; return 0; fi
+  say ""
+  say "MetaTrader will be closed and started again to load the new connector (about a minute)."
+  say "Close any open manual work in it first, such as an order window you are filling in."
+  say "Your open positions and orders are not touched: they stay with your broker. Your connector settings are kept."
+  if [ "$ASSUME_YES" != 1 ] && [ -t 0 ]; then
+    printf 'Press Enter to update now, or close this window to cancel. '; read -r _ || true
+  fi
+  # Download and verify everything before MetaTrader is touched.
+  while IFS="$(printf '\t')" read -r pf pr data file asset build status; do
+    [ "$status" = update ] || continue
+    if [ ! -f "$WORK/$asset" ]; then
+      fetch "$asset" "$WORK/$asset"
+      [ "$(file_sha "$WORK/$asset")" = "$(release_sha "$asset")" ] || fail "the downloaded $asset failed its checksum. Nothing was changed."
+    fi
+  done < "$plan"
+  # One close/restart per terminal program of a Wine prefix: the close request names the program, not a data folder.
+  awk -F'\t' '$7 == "update" {print $1 "\t" $2}' "$plan" | sort -u > "$groups"
+  while IFS="$(printf '\t')" read -r g_pf g_pr <&3; do
+    PLATFORM="$g_pf"; set_platform; PREFIX="$g_pr"
+    was=0; if close_terminal; then was=1; fi
+    while IFS="$(printf '\t')" read -r pf pr data file asset build status <&4; do
+      if [ "$pf" = "$g_pf" ] && [ "$pr" = "$g_pr" ] && [ "$status" = update ]; then
+        cp "$WORK/$asset" "$data/$MQL/Experts/.connector-incoming"
+        chmod 644 "$data/$MQL/Experts/.connector-incoming"
+        cp -p "$data/$MQL/Experts/$file" "$data/$MQL/Experts/.connector-backup.${file##*.}"
+        mv -f "$data/$MQL/Experts/.connector-incoming" "$data/$MQL/Experts/$file"
+        say "Updated $file ($build build) to $TAG."
+      fi
+    done 4< "$plan"
+    if [ "$RESTART" = 0 ] || [ "$was" = 0 ]; then
+      say "Done. The new connector loads the next time $APP_NAME starts."
+      continue
+    fi
+    # Restart every terminal of this program that has the connector (the close request stopped them all).
+    while IFS="$(printf '\t')" read -r pf pr data file asset build status <&4; do
+      if [ "$pf" = "$g_pf" ] && [ "$pr" = "$g_pr" ]; then
+        case " $started " in *" $data "*) continue ;; esac
+        started="$started $data"
+        find_install_dir "$data" "$g_pr"
+        refusals="$(dll_refusals "$data")"
+        STARTED_AT="$(date +%s)"
+        if start_terminal; then
+          say "Starting $APP_NAME..."
+          state="$(wait_connector_start "$data" "$refusals" "$STARTED_AT")"
+          case "$state" in
+            running) say "The connector $TAG is running in $APP_NAME. The connect page shows the new version within a minute." ;;
+            dll-blocked) failed=1; say "DLL imports are blocked for the connector, so $APP_NAME did not start it. Open the EA's settings (Common tab), tick \"Allow DLL imports\", and click OK, or use the no-DLL build from the setup guide if your prop firm does not allow DLLs." ;;
+            *) say "$APP_NAME is starting. If you are asked to log in, log in to your account; the connector then starts by itself." ;;
+          esac
+        else
+          say "Start $APP_NAME again: the new connector loads when it starts."
+        fi
+      fi
+    done 4< "$plan"
+  done 3< "$groups"
+  [ "$failed" = 0 ] || fail "the connector did not start in every terminal. See the message above."
+}
+
+if [ "$UPDATE" = 1 ]; then
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/connector-update.XXXXXX")"
+  trap 'rm -rf "$WORK"' EXIT
+  fetch() { curl -fsSL --proto '=https,http' --retry 2 --max-time 120 -o "$2" "$ASSET_BASE/$1" || fail "download failed ($1). Check your internet connection and try again."; }
+  run_update
+  exit 0
+fi
+
 PREFIX=""; DATA=""
 if [ -n "$DATA_DIR_OVERRIDE" ]; then
   DATA="${DATA_DIR_OVERRIDE%/}"
@@ -247,40 +541,10 @@ else
 fi
 say "$APP_NAME data folder: $DATA"
 
-# Installation folder (for restart): portable installs are their own data folder; otherwise origin.txt names it.
-INSTALL_DIR=""; PORTABLE=0
-if [ -f "$DATA/$EXE" ]; then
-  INSTALL_DIR="$DATA"; PORTABLE=1
-elif [ -f "$DATA/origin.txt" ] && [ -n "$PREFIX" ]; then
-  win="$(iconv -f UTF-16LE -t UTF-8 "$DATA/origin.txt" 2>/dev/null | tr -d '\r\n' | sed "s/^$BOM//")"
-  [ -n "$win" ] || win="$(tr -d '\r\n' < "$DATA/origin.txt")"
-  unix="$PREFIX/drive_c/$(printf '%s' "${win#?:\\}" | tr '\\' '/')"
-  if [ -f "$unix/$EXE" ]; then INSTALL_DIR="$unix"; fi
-fi
+find_install_dir "$DATA" "$PREFIX"
 
-# ---- 3. Close MetaTrader --------------------------------------------------------------------
-# The terminal rewrites its chart profile when it exits, so the chart must be written while it is closed.
-if running; then
-  say "Closing $APP_NAME so the connector can be attached..."
-  ask_close() {
-    if [ "$(uname -s)" = Darwin ]; then
-      osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1 || true
-    elif [ -n "$PREFIX" ] && command -v wine >/dev/null 2>&1; then
-      WINEPREFIX="$PREFIX" WINEDEBUG=-all wine taskkill /IM "$EXE" >/dev/null 2>&1 || true
-    fi
-  }
-  # A terminal that is still loading (login, symbol sync) can ignore the first request: repeat it.
-  i=0; while running && [ $i -lt 45 ]; do
-    [ $((i % 10)) -eq 0 ] && ask_close
-    sleep 1; i=$((i + 1))
-  done
-  if running; then
-    if [ "$ASSUME_YES" = 1 ] || [ ! -t 0 ]; then fail "close $APP_NAME (File > Exit), then run this again."; fi
-    printf 'Please close %s (File > Exit), then press Enter. ' "$APP_NAME"; read -r _
-    i=0; while running && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
-    running && fail "$APP_NAME is still running. Close it, then run this again."
-  fi
-fi
+# ---- 3. Close MetaTrader (close_terminal, defined above) ----------------------------------------
+close_terminal || true
 
 # ---- 4. Download and verify the EA ------------------------------------------------------------
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/connector-setup.XXXXXX")"
@@ -306,49 +570,6 @@ else
 fi
 
 # ---- 5. Attach it to a chart with the settings ------------------------------------------------
-# MT5 profiles are UTF-16LE text (MQL5/Profiles/Charts/<profile>); MT4 profiles are ANSI text (profiles/<profile>).
-from_mt() { if [ "$PLATFORM" = mt5 ]; then iconv -f UTF-16LE -t UTF-8 "$1" | sed "1s/^$BOM//" | tr -d '\r'; else tr -d '\r' < "$1"; fi; }
-to_mt() { # stdin (UTF-8, LF) -> $1 in the terminal's encoding, CRLF
-  if [ "$PLATFORM" = mt5 ]; then
-    { printf '%s' "$BOM"; crlf; } | iconv -f UTF-8 -t UTF-16LE > "$1.tmp"
-  else
-    crlf > "$1.tmp"
-  fi
-  mv -f "$1.tmp" "$1"
-}
-ini_get() { # file section key
-  from_ini "$1" | awk -v s="[$2]" -v k="$3" -F= '$0==s{f=1;next} /^\[/{f=0} f&&$1==k{print substr($0,length(k)+2);exit}'
-}
-from_ini() { if [ "$(head -c 2 "$1" | od -An -tx1 | tr -d ' ')" = fffe ]; then iconv -f UTF-16LE -t UTF-8 "$1" | sed "1s/^$BOM//" | tr -d '\r'; else tr -d '\r' < "$1"; fi; }
-ini_set() { # file section key value (keeps the file's encoding; creates the section when missing)
-  local f="$1" utf16=0 body
-  [ -f "$f" ] && [ "$(head -c 2 "$f" | od -An -tx1 | tr -d ' ')" = fffe ] && utf16=1
-  body="$( { [ -f "$f" ] && from_ini "$f"; } || true)"
-  body="$(printf '%s\n' "$body" | awk -v s="[$2]" -v k="$3" -v v="$4" -F= '
-    $0==s {print; f=1; seen=1; next}
-    /^\[/ { if (f && !done) {print k"="v; done=1} f=0 }
-    f && $1==k { if (!done) {print k"="v; done=1}; next }
-    {print}
-    END { if (!seen) {print s; print k"="v} else if (f && !done) print k"="v }')"
-  if [ "$utf16" = 1 ]; then
-    { printf '%s' "$BOM"; printf '%s\n' "$body" | sed '/^$/d' | crlf; } | iconv -f UTF-8 -t UTF-16LE > "$f.tmp"
-  else
-    printf '%s\n' "$body" | sed '/^$/d' | crlf > "$f.tmp"
-  fi
-  mv -f "$f.tmp" "$f"
-}
-
-# Wine keeps the case the terminal created (config or Config, Logs or logs).
-pick_dir() { local c; for c in "$@"; do [ -d "$c" ] && { printf '%s' "$c"; return 0; }; done; printf '%s' "$1"; }
-# Windows names are case-insensitive: reuse an existing folder whose name differs only in case.
-ci_child() {
-  local c lc; lc="$(printf '%s' "$2" | tr 'A-Z' 'a-z')"
-  for c in "$1"/*/; do
-    c="${c%/}"
-    [ "$(basename "$c" | tr 'A-Z' 'a-z')" = "$lc" ] && { printf '%s' "$c"; return 0; }
-  done
-  printf '%s/%s' "$1" "$2"
-}
 CONFIG_DIR="$(pick_dir "$DATA/config" "$DATA/Config")"
 if [ "$PLATFORM" = mt5 ]; then
   PROFILE="$( [ -f "$CONFIG_DIR/common.ini" ] && ini_get "$CONFIG_DIR/common.ini" Charts ProfileLast || true)"
@@ -439,30 +660,11 @@ else
 fi
 
 # ---- 6. Start MetaTrader and confirm the connector started -------------------------------------
-LOG_DIR="$(pick_dir "$DATA/$MQL/Logs" "$DATA/$MQL/logs")"
-JOURNAL_DIR="$(pick_dir "$DATA/Logs" "$DATA/logs")"
-# "DLL loading is not allowed" lines for this EA already in the logs (today's files are appended to).
-dll_refusals() {
-  local dir log n=0
-  for dir in "$LOG_DIR" "$JOURNAL_DIR"; do
-    log="$(ls -t "$dir"/*.log 2>/dev/null | head -n1 || true)"
-    [ -n "$log" ] || continue
-    n=$((n + $(from_mt "$log" 2>/dev/null | grep -a "ConnectorEA" | grep -ac "DLL loading is not allowed" || true)))
-  done
-  printf '%s' "$n"
-}
-DLL_REFUSALS_BEFORE="$(dll_refusals)"
+DLL_REFUSALS_BEFORE="$(dll_refusals "$DATA")"
 STARTED_AT="$(date +%s)"
 started=0
 if [ "$RESTART" = 1 ]; then
-  if [ "$(uname -s)" = Darwin ] && open -Ra "$APP_NAME" >/dev/null 2>&1; then
-    open -a "$APP_NAME" && started=1
-  elif [ -n "$INSTALL_DIR" ] && [ -n "$PREFIX" ] && command -v wine >/dev/null 2>&1; then
-    args=""; [ "$PORTABLE" = 1 ] && args="/portable"
-    # Detached, and holding none of this script's output streams.
-    (cd "$INSTALL_DIR" && WINEPREFIX="$PREFIX" WINEDEBUG=-all exec nohup wine "$EXE" $args) </dev/null >/dev/null 2>&1 &
-    started=1
-  fi
+  if start_terminal; then started=1; fi
 fi
 [ -n "${CONNECTOR_SETUP_FILE:-}" ] && [ -f "$CONNECTOR_SETUP_FILE" ] && rm -f -- "$CONNECTOR_SETUP_FILE"
 if [ "$started" = 0 ]; then
@@ -471,16 +673,8 @@ if [ "$started" = 0 ]; then
 fi
 say "Starting $APP_NAME..."
 NO_DLL_HINT="DLL imports are blocked for the connector, so $APP_NAME did not start it. Run this setup file again, or open the EA's settings (Common tab), tick \"Allow DLL imports\", and click OK. If your prop firm does not allow DLLs, use the no-DLL build from the setup guide instead."
-i=0
-while [ $i -lt 120 ]; do
-  sleep 2; i=$((i + 2))
-  if [ "$(dll_refusals)" -gt "$DLL_REFUSALS_BEFORE" ]; then say "$NO_DLL_HINT"; exit 0; fi
-  log="$(ls -t "$LOG_DIR"/*.log 2>/dev/null | head -n1 || true)"
-  [ -n "$log" ] || continue
-  [ "$(stat -c %Y "$log" 2>/dev/null || stat -f %m "$log")" -ge "$STARTED_AT" ] || continue
-  line="$(from_mt "$log" 2>/dev/null | grep -a "Connector v" | tail -n1 || true)"
-  case "$line" in
-    *transport=*) say "The connector is running in $APP_NAME. Return to the connect page: it shows Connected within a minute."; exit 0 ;;
-  esac
-done
-say "$APP_NAME is starting. If you are asked to log in, log in to your account; the connector then starts by itself and the connect page shows Connected."
+case "$(wait_connector_start "$DATA" "$DLL_REFUSALS_BEFORE" "$STARTED_AT")" in
+  dll-blocked) say "$NO_DLL_HINT" ;;
+  running) say "The connector is running in $APP_NAME. Return to the connect page: it shows Connected within a minute." ;;
+  *) say "$APP_NAME is starting. If you are asked to log in, log in to your account; the connector then starts by itself and the connect page shows Connected." ;;
+esac
