@@ -259,7 +259,7 @@ function Get-ConnectorTerminalProcesses([string]$InstallPath, [string]$Exe) {
 function Stop-ConnectorTerminal([string]$InstallPath, [hashtable]$Names) {
   $running = @(Get-ConnectorTerminalProcesses $InstallPath $Names.Exe)
   if ($running.Count -eq 0) { return $false }
-  Write-Host "Closing $($Names.App) so the connector can be attached..."
+  if ($Update) { Write-Host "Closing $($Names.App)..." } else { Write-Host "Closing $($Names.App) so the connector can be attached..." }
   # A terminal that is still loading (login, symbol sync) can ignore the first request: repeat it.
   $deadline = (Get-Date).AddSeconds(45)
   $nextClose = Get-Date
