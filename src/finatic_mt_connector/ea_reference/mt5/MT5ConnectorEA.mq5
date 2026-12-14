@@ -1,11 +1,11 @@
-#property version   "1.05"
+#property version   "1.06"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT5 Connector v1.0.5 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.6 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT5 Connector v1.0.5 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.6 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 
-#define CONNECTOR_VERSION "1.0.5"
+#define CONNECTOR_VERSION "1.0.6"
 
 input string Platform = "mt5";
 input string ConnectorId = "";
@@ -197,9 +197,9 @@ int OnInit()
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
 #ifdef CONNECTOR_HOSTED_BUILD
-   Print("MT5 Connector v1.0.5 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.6 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #else
-   Print("MT5 Connector v1.0.5: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.6: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #endif
    return(INIT_SUCCEEDED);
   }
