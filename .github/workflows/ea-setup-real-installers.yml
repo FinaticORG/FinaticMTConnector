@@ -16,6 +16,11 @@ on:
         required: false
         default: v1.0.6
         type: string
+      setup_file_b64:
+        description: "Optional: base64 of a generated metatrader-connector-setup.cmd (placeholder secret, origin http://127.0.0.1:8765) to run on Windows"
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -104,3 +109,57 @@ jobs:
             if ($text -match 'ConnectorEA') { "== $($chart.FullName)"; ($text -split "`r?`n" | Where-Object { $_ -match '^(name|path|expertmode|symbol)=' }) }
           }
           Get-Content ([IO.Path]::Combine($root, '*', 'config', 'common.ini')) -Encoding Unicode -ErrorAction SilentlyContinue | Select-String -Pattern '^\[Experts\]|^Enabled='
+
+  windows-setup-file:
+    name: Windows - the downloaded setup file (.cmd) end to end
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.setup_file_b64 != ''
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+      SETUP_FILE_B64: ${{ github.event.inputs.setup_file_b64 }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: MetaTrader 5 installed and started once (CI stand-in for the trader)
+        shell: pwsh
+        run: |
+          . ./scripts/install/setup-connector.ps1
+          $stage = New-ConnectorPrivateStage
+          $exe = Join-Path $stage 'mt5setup.exe'
+          Invoke-WebRequest -UseBasicParsing -Uri (Get-ConnectorMetaQuotesUri 'mt5') -OutFile $exe
+          Assert-ConnectorMetaQuotesInstaller $exe 'MetaTrader 5'
+          Start-Process -FilePath $exe -ArgumentList '/auto' -Wait
+          $terminal = Find-ConnectorInstalledTerminal (Get-ConnectorNames 'mt5')
+          if (@(Get-Process terminal64 -ErrorAction SilentlyContinue).Count -eq 0) { Start-Process $terminal }
+          $deadline = (Get-Date).AddMinutes(5)
+          do { Start-Sleep 5; $data = Find-ConnectorDataDirectory 'mt5' @(([IO.Path]::Combine($env:APPDATA, 'MetaQuotes', 'Terminal'))) @($env:ProgramFiles) } until ($data -or (Get-Date) -gt $deadline)
+          if (-not $data) { throw 'No data folder.' }
+      - name: Serve the release assets the way the connect site does (/downloads/ea/asset/<tag>/<name>)
+        shell: pwsh
+        run: |
+          $dir = New-Item -ItemType Directory -Force "site/downloads/ea/asset/$env:RELEASE_TAG"
+          foreach ($name in 'checksums.sha256', 'setup-connector.ps1', 'installer-core.ps1', 'MT5ConnectorEA.ex5') {
+            Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/${{ github.repository }}/releases/download/$env:RELEASE_TAG/$name" -OutFile (Join-Path $dir $name)
+          }
+          Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', 'site' -WindowStyle Hidden
+          Start-Sleep 2
+      - name: Save the setup file to Downloads (as the browser does)
+        shell: pwsh
+        run: |
+          $downloads = New-Item -ItemType Directory -Force (Join-Path $env:USERPROFILE 'Downloads')
+          [IO.File]::WriteAllBytes((Join-Path $downloads 'metatrader-connector-setup.cmd'), [Convert]::FromBase64String($env:SETUP_FILE_B64))
+      - name: Open the setup file (cmd.exe)
+        shell: cmd
+        run: |
+          cmd /c "%USERPROFILE%\Downloads\metatrader-connector-setup.cmd" < NUL
+          if exist "%USERPROFILE%\Downloads\metatrader-connector-setup.cmd" (echo SETUP FILE STILL PRESENT & exit /b 1) else (echo The setup file deleted itself.)
+      - name: Evidence (EA start line and first requests)
+        if: always()
+        shell: pwsh
+        run: |
+          Start-Sleep 60
+          Get-Process terminal64 -ErrorAction SilentlyContinue | Select-Object Id, Path
+          $root = [IO.Path]::Combine($env:APPDATA, 'MetaQuotes', 'Terminal')
+          foreach ($log in Get-ChildItem $root -Recurse -Filter *.log -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'MQL5\\Logs' }) {
+            "== $($log.Name)"; Get-Content $log.FullName -Encoding Unicode | Select-String -Pattern 'Connector|transport|HTTP|status|error' | Select-Object -Last 30
+          }
