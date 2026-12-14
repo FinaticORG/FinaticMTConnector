@@ -15,3 +15,39 @@
   Do not log the full signed body or customer payload merely to capture the
   version. Wrong-typed or nested lookalike recovery fields are ignored without
   retry.
+
+- Sync-preview journal_append_blocked is a local persistence failure, not a
+  signature error. Follow stale-connector recovery; never change keys, signing,
+  epoch, or sequence to clear it. Diagnostics contain event/reason only, no
+  filenames, payloads, or credentials. HMAC and timestamp rules are unchanged.
+
+- journal_rewrite_blocked and startup INIT_FAILED also indicate storage failure.
+  Do not retry broker commands or alter signing to bypass this stop.
+
+The [verified UTC primitive checkpoint](../mt4-utc-policy.md) has synthetic arithmetic tests
+but is not wired into the EA yet. No broker offset coverage is asserted; do not
+change secrets, replay events, or relax signature checks to supply missing time evidence.
+
+
+## Pending-command retention and identity hardening (implementation checkpoint)
+
+Sync-preview compaction retains every unresolved command marker; only completed
+commands age out of the 500-record completed replay window. At 500 unresolved
+commands, new execution is backpressured before dispatch, without evicting evidence.
+An existing empty/malformed outbox, duplicate/noncontiguous event sequences, or a
+missing outbox alongside seen/results state now stops startup instead of assigning
+a replacement epoch. Sequence exhaustion refuses enqueue. Preserve all files; do
+not reset identity, delete unresolved markers, rotate credentials, or relax signing
+to recover. Both platform core copies implement the same checks.
+
+This checkpoint does not establish the pending MT4 durable-fill/verified-UTC
+integration, native persistence guarantees, or release acceptance.
+
+
+The in-progress scoped MT4 recovery integration now adds checked OBSERVED /
+PREPARED / READY / ACKED transport state, a lifetime single-writer lock, and
+whole-snapshot withholding. See [integration boundaries](../mt4-durable-recovery.md).
+History emission remains held on a concrete scan-identity/expiry-renewal contract
+prerequisite. No production UTC periods, native runtime acceptance or release is
+asserted. Preserve scoped state and unresolved command fences; never bypass this
+hold by deleting journals, resetting epochs, changing credentials or guessing UTC.
