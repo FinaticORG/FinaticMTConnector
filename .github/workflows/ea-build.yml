@@ -34,6 +34,8 @@ jobs:
       # customer source above (one codebase, two builds).
       MT4_HOSTED_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt4/MT4ConnectorEAHosted.mq4
       MT5_HOSTED_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt5/MT5ConnectorEAHosted.mq5
+      MT4_NO_DLL_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt4/MT4ConnectorEANoDLL.mq4
+      MT5_NO_DLL_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt5/MT5ConnectorEANoDLL.mq5
       DIST_DIRECTORY: dist/ea
       # Hosted build output stays OUT of the customer release: the installer accepts only the exact
       # customer asset set. It is published as its own workflow artifact.
@@ -260,6 +262,50 @@ jobs:
             Copy-Item $mt5BuildLogPath "$distDirectory\MT5ConnectorEA.build.log" -Force
           }
 
+      - name: Compile no-DLL EAs
+        shell: pwsh
+        run: |
+          # Same sources compiled with CONNECTOR_NO_DLL_BUILD: WebRequest only and no DLL import, for
+          # terminals that forbid DLLs (manual download). The standard build is what the setup installs.
+          $distDirectory = "$env:GITHUB_WORKSPACE\$env:DIST_DIRECTORY"
+          New-Item -ItemType Directory -Path $distDirectory -Force | Out-Null
+          $compileDirectory = Join-Path $env:RUNNER_TEMP 'connector-ea-nodll-build'
+          New-Item -ItemType Directory -Path $compileDirectory -Force | Out-Null
+          $builds = @(
+            @{ Platform = "MT4"; Editor = "${{ steps.discover-metaeditors.outputs.mt4_metaeditor_path }}"; Wrapper = $env:MT4_NO_DLL_SOURCE_PATH; Source = $env:MT4_SOURCE_PATH; Binary = "MT4ConnectorEANoDLL.ex4" },
+            @{ Platform = "MT5"; Editor = "${{ steps.discover-metaeditors.outputs.mt5_metaeditor_path }}"; Wrapper = $env:MT5_NO_DLL_SOURCE_PATH; Source = $env:MT5_SOURCE_PATH; Binary = "MT5ConnectorEANoDLL.ex5" }
+          )
+          foreach ($build in $builds) {
+            # The wrapper includes the standard source by name, so both sit side by side.
+            $wrapperPath = Join-Path $compileDirectory (Split-Path $build.Wrapper -Leaf)
+            Copy-Item "$env:GITHUB_WORKSPACE\$($build.Wrapper)" $wrapperPath -Force
+            Copy-Item "$env:GITHUB_WORKSPACE\$($build.Source)" (Join-Path $compileDirectory (Split-Path $build.Source -Leaf)) -Force
+            $logPath = "$env:RUNNER_TEMP\$($build.Platform.ToLower())-nodll-build.log"
+            $compiledPath = Join-Path $compileDirectory $build.Binary
+            Remove-Item -LiteralPath $compiledPath, $logPath -Force -ErrorAction SilentlyContinue
+            $compileStartedAtUtc = [datetime]::UtcNow
+
+            $editorPath = $build.Editor
+            & $editorPath /compile:"$wrapperPath" /log:"$logPath" | Out-Null
+            Write-Host "$($build.Platform) no-DLL MetaEditor exit code: $LASTEXITCODE"
+            $global:LASTEXITCODE = 0
+
+            if (-not (Test-Path $compiledPath) -or (Get-Item $compiledPath).Length -le 0 -or
+                (Get-Item $compiledPath).LastWriteTimeUtc -lt $compileStartedAtUtc) {
+              if (Test-Path $logPath) { Get-Content $logPath }
+              throw "$($build.Platform) no-DLL compilation did not produce a fresh non-empty $($build.Binary)."
+            }
+            if (-not (Test-Path $logPath) -or (Get-Content $logPath -Raw) -notmatch '(?i)0\s+error(?:s|\(s\))?,\s*0\s+warning(?:s|\(s\))?') {
+              if (Test-Path $logPath) { Get-Content $logPath }
+              throw "$($build.Platform) no-DLL build log does not report 0 errors and 0 warnings."
+            }
+            # Compiled binaries are encoded, so the no-DLL guarantee is checked on the source
+            # (tests/unit/test_hosted_build.py: no #import once CONNECTOR_NO_DLL_BUILD is defined).
+            Copy-Item $compiledPath "$distDirectory\$($build.Binary)" -Force
+            Copy-Item $logPath "$distDirectory\$([System.IO.Path]::ChangeExtension($build.Binary, '.build.log'))" -Force
+            Copy-Item "$env:GITHUB_WORKSPACE\$($build.Wrapper)" "$distDirectory\$(Split-Path $build.Wrapper -Leaf)" -Force
+          }
+
       - name: Compile hosted EAs
         shell: pwsh
         run: |
@@ -364,6 +410,8 @@ jobs:
             "mt5_source_sha256=$((Get-FileHash "$distDirectory\MT5ConnectorEA.mq5" -Algorithm SHA256).Hash.ToLower())"
             "mt4_binary_sha256=$((Get-FileHash "$distDirectory\MT4ConnectorEA.ex4" -Algorithm SHA256).Hash.ToLower())"
             "mt5_binary_sha256=$((Get-FileHash "$distDirectory\MT5ConnectorEA.ex5" -Algorithm SHA256).Hash.ToLower())"
+            "mt4_no_dll_binary_sha256=$((Get-FileHash "$distDirectory\MT4ConnectorEANoDLL.ex4" -Algorithm SHA256).Hash.ToLower())"
+            "mt5_no_dll_binary_sha256=$((Get-FileHash "$distDirectory\MT5ConnectorEANoDLL.ex5" -Algorithm SHA256).Hash.ToLower())"
           )
           [System.IO.File]::WriteAllLines(
             "$distDirectory\build-provenance.txt",
@@ -376,9 +424,13 @@ jobs:
         run: |
           $releaseNotesPath = "$env:GITHUB_WORKSPACE\$env:DIST_DIRECTORY\release-notes.md"
           $tagName = "${{ steps.release-tag.outputs.release_tag }}"
-          $changelogItems = "Neutral EA names, settings and logs; one-step setup for Windows, macOS and Linux (no WebRequest allow-list when DLL imports are allowed for the EA)."
+          $changelogItems = "One-step setup for Windows, macOS and Linux that installs the standard EA (no WebRequest allow-list; it offers to install MetaTrader when none is found). New no-DLL build for terminals that forbid DLL imports."
           @"
           ## MT Connector $tagName
+
+          ### Which EA to use
+          - **Standard build** (`MT5ConnectorEA.ex5`, `MT4ConnectorEA.ex4`): what the one-step setup installs. It talks to the ingest URL directly, so no WebRequest allow-list is needed, but MetaTrader only starts it with "Allow DLL imports" ticked for this EA.
+          - **No-DLL build** (`MT5ConnectorEANoDLL.ex5`, `MT4ConnectorEANoDLL.ex4`): for terminals or prop firms that forbid DLL imports. It uses WebRequest, so add the ingest URL under Tools > Options > Expert Advisors > Allow WebRequest for listed URL.
 
           ### Included artifacts
           - MT4ConnectorEA.ex4
@@ -387,6 +439,13 @@ jobs:
           - MT5ConnectorEA.mq5
           - MT4ConnectorEA.build.log
           - MT5ConnectorEA.build.log
+          - MT4ConnectorEANoDLL.ex4
+          - MT5ConnectorEANoDLL.ex5
+          - MT4ConnectorEANoDLL.mq4
+          - MT5ConnectorEANoDLL.mq5
+          - MT4ConnectorEANoDLL.build.log
+          - MT5ConnectorEANoDLL.build.log
+          - install-ea.ps1, installer-core.ps1, setup-connector.ps1, setup-connector.sh
           - build-provenance.txt
           - checksums.sha256
 
@@ -427,6 +486,12 @@ jobs:
             "MT5ConnectorEA.mq5",
             "MT4ConnectorEA.build.log",
             "MT5ConnectorEA.build.log",
+            "MT4ConnectorEANoDLL.ex4",
+            "MT5ConnectorEANoDLL.ex5",
+            "MT4ConnectorEANoDLL.mq4",
+            "MT5ConnectorEANoDLL.mq5",
+            "MT4ConnectorEANoDLL.build.log",
+            "MT5ConnectorEANoDLL.build.log",
             "build-provenance.txt",
             "release-notes.md",
             "install-ea.ps1",
@@ -478,6 +543,12 @@ jobs:
             ${{ env.DIST_DIRECTORY }}/checksums.sha256
             ${{ env.DIST_DIRECTORY }}/MT4ConnectorEA.build.log
             ${{ env.DIST_DIRECTORY }}/MT5ConnectorEA.build.log
+            ${{ env.DIST_DIRECTORY }}/MT4ConnectorEANoDLL.ex4
+            ${{ env.DIST_DIRECTORY }}/MT5ConnectorEANoDLL.ex5
+            ${{ env.DIST_DIRECTORY }}/MT4ConnectorEANoDLL.mq4
+            ${{ env.DIST_DIRECTORY }}/MT5ConnectorEANoDLL.mq5
+            ${{ env.DIST_DIRECTORY }}/MT4ConnectorEANoDLL.build.log
+            ${{ env.DIST_DIRECTORY }}/MT5ConnectorEANoDLL.build.log
             ${{ env.DIST_DIRECTORY }}/build-provenance.txt
             ${{ env.DIST_DIRECTORY }}/release-notes.md
 

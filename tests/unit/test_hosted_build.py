@@ -2,8 +2,9 @@
 
 ``MT{4,5}ConnectorEAHosted`` define ``CONNECTOR_HOSTED_BUILD`` and include the
 customer source. These checks evaluate the preprocessor branches statically so
-the customer build uses WinINet when DLL imports are allowed (WebRequest otherwise),
-while the hosted build always uses WinINet, requires a runner token and keeps
+the standard customer build always uses WinINet (the setup file allows DLL imports
+for it), ``MT{4,5}ConnectorEANoDLL`` (``CONNECTOR_NO_DLL_BUILD``) has no DLL import
+and uses WebRequest only, while the hosted build always uses WinINet, requires a runner token and keeps
 Market Watch empty.
 """
 
@@ -29,6 +30,19 @@ HOSTED_ASSETS = (
     "MT5ConnectorEAHosted.build.log",
 )
 FLAG = "CONNECTOR_HOSTED_BUILD"
+NO_DLL = "CONNECTOR_NO_DLL_BUILD"
+NO_DLL_WRAPPERS = {
+    "mt4": EA / "mt4/MT4ConnectorEANoDLL.mq4",
+    "mt5": EA / "mt5/MT5ConnectorEANoDLL.mq5",
+}
+NO_DLL_ASSETS = (
+    "MT4ConnectorEANoDLL.ex4",
+    "MT5ConnectorEANoDLL.ex5",
+    "MT4ConnectorEANoDLL.mq4",
+    "MT5ConnectorEANoDLL.mq5",
+    "MT4ConnectorEANoDLL.build.log",
+    "MT5ConnectorEANoDLL.build.log",
+)
 
 
 def active_source(text: str, defined: set[str]) -> str:
@@ -77,30 +91,84 @@ def test_wrapper_only_defines_the_flag_and_includes_the_customer_source(
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)
-def test_customer_build_uses_wininet_when_dll_imports_are_allowed(
-    platform: str,
-) -> None:
-    """No WebRequest allow-list when the EA may call DLLs; WebRequest otherwise."""
+def test_standard_build_always_posts_through_wininet(platform: str) -> None:
+    """MetaTrader refuses to start an EA with a DLL import when DLLs are off, so a
+    runtime WebRequest fallback can never run: the standard build is WinINet only."""
     source, _ = PLATFORMS[platform]
     customer = code_only(active_source(source.read_text(), set()))
     assert '#import "wininet.dll"' in customer
     init = function(customer, "OnInit")
-    assert "g_directHttp = (MQLInfoInteger(MQL_DLLS_ALLOWED) != 0);" in init
+    assert "g_directHttp = true;" in init
+    assert "MQL_DLLS_ALLOWED" not in init
     attempt = function(customer, "connectorPostMinimalRouteAttempt")
     assert "if(g_directHttp)" in attempt
     assert "connectorDirectHttpPost(requestUrl, httpHeaders, 12000" in attempt
+    for hosted_only in ("connectorHosted", "(hosted build)", "(no-DLL build)"):
+        assert hosted_only not in customer, hosted_only
+    # The runner token stays optional for customers.
+    assert "StringLen(RunnerToken) < 1" not in customer
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_no_dll_wrapper_only_defines_the_flag_and_includes_the_customer_source(
+    platform: str,
+) -> None:
+    source, _ = PLATFORMS[platform]
+    wrapper = NO_DLL_WRAPPERS[platform]
+    lines = [
+        line
+        for line in code_only(wrapper.read_text()).split("\n")
+        if line.strip()
+    ]
+    assert lines == [f"#define {NO_DLL}", f'#include "{source.name}"']
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_no_dll_build_has_no_dll_import_and_posts_through_webrequest(
+    platform: str,
+) -> None:
+    source, _ = PLATFORMS[platform]
+    no_dll = code_only(active_source(source.read_text(), {NO_DLL}))
+    assert "#import" not in no_dll
+    assert "wininet" not in no_dll.lower()
+    assert "g_directHttp = false;" in function(no_dll, "OnInit")
+    assert "g_directHttp = true;" not in no_dll
+    attempt = function(no_dll, "connectorPostMinimalRouteAttempt")
     assert (
         'WebRequest(\n         "POST"' in attempt
         or 'WebRequest("POST"' in attempt
     )
-    # The direct call is reached only when DLL imports are allowed.
-    assert attempt.index("if(g_directHttp)") < attempt.index(
-        "connectorDirectHttpPost("
-    )
+    assert "(no-DLL build)" in active_source(source.read_text(), {NO_DLL})
     for hosted_only in ("connectorHosted", "(hosted build)"):
-        assert hosted_only not in customer, hosted_only
-    # The runner token stays optional for customers.
-    assert "StringLen(RunnerToken) < 1" not in customer
+        assert hosted_only not in no_dll, hosted_only
+
+
+def test_release_ships_the_no_dll_build_beside_the_standard_one() -> None:
+    workflow = (ROOT / ".github/workflows/ea-build.yml").read_text()
+    for platform, wrapper in NO_DLL_WRAPPERS.items():
+        env = f"{platform.upper()}_NO_DLL_SOURCE_PATH: "
+        assert env + str(wrapper.relative_to(ROOT)) in workflow
+    step = workflow.split("- name: Compile no-DLL EAs", 1)[1].split(
+        "- name:", 1
+    )[0]
+    assert "0 errors and 0 warnings" in step
+    checksums = workflow.split("- name: Generate SHA-256 checksums", 1)[
+        1
+    ].split("- name:", 1)[0]
+    release = workflow.split("- name: Create immutable draft release", 1)[1]
+    local = (ROOT / "scripts/release/local_release.ps1").read_text()
+    guards = (ROOT / "scripts/release/white_label_guards.ps1").read_text()
+    for asset in NO_DLL_ASSETS:
+        assert asset in checksums, asset
+        assert asset in release, asset
+        assert local.count(asset) >= 3, asset  # bundle, publish, checksums
+        assert asset in guards, asset
+    # The setup file keeps installing the standard build.
+    installer = (ROOT / "scripts/install/installer-core.ps1").read_text()
+    setup = (ROOT / "scripts/install/setup-connector.sh").read_text()
+    for asset in NO_DLL_ASSETS:
+        assert asset not in installer, asset
+        assert asset not in setup, asset
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)

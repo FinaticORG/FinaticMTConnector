@@ -64,6 +64,12 @@ function Assert-ReleaseBundle {
     "MT5ConnectorEA.mq5"
     "MT4ConnectorEA.build.log"
     "MT5ConnectorEA.build.log"
+    "MT4ConnectorEANoDLL.ex4"
+    "MT5ConnectorEANoDLL.ex5"
+    "MT4ConnectorEANoDLL.mq4"
+    "MT5ConnectorEANoDLL.mq5"
+    "MT4ConnectorEANoDLL.build.log"
+    "MT5ConnectorEANoDLL.build.log"
     "build-provenance.txt"
     "release-notes.md"
     "install-ea.ps1"
@@ -119,6 +125,12 @@ function Publish-ReleaseBundle {
     "$DistDirectory\MT5ConnectorEA.mq5"
     "$DistDirectory\MT4ConnectorEA.build.log"
     "$DistDirectory\MT5ConnectorEA.build.log"
+    "$DistDirectory\MT4ConnectorEANoDLL.ex4"
+    "$DistDirectory\MT5ConnectorEANoDLL.ex5"
+    "$DistDirectory\MT4ConnectorEANoDLL.mq4"
+    "$DistDirectory\MT5ConnectorEANoDLL.mq5"
+    "$DistDirectory\MT4ConnectorEANoDLL.build.log"
+    "$DistDirectory\MT5ConnectorEANoDLL.build.log"
     "$DistDirectory\build-provenance.txt"
     "$DistDirectory\checksums.sha256"
     "$DistDirectory\release-notes.md"
@@ -334,7 +346,29 @@ Copy-Item $mt5SourcePath (Join-Path $distDirectory "MT5ConnectorEA.mq5") -Force
 Copy-Item $mt4BuildLogPath (Join-Path $distDirectory "MT4ConnectorEA.build.log") -Force
 Copy-Item $mt5BuildLogPath (Join-Path $distDirectory "MT5ConnectorEA.build.log") -Force
 
-$publishedBinaries = @("MT4ConnectorEA.ex4", "MT5ConnectorEA.ex5")
+# No-DLL build: the same source compiled through its wrapper (CONNECTOR_NO_DLL_BUILD), WebRequest only.
+$noDllBuilds = @(
+  @{ Platform = "MT4"; Editor = $mt4EditorPath; Experts = $mt4ExpertsPath; Source = $mt4SourcePath; Wrapper = (Join-Path $repoRoot "src\finatic_mt_connector\ea_reference\mt4\MT4ConnectorEANoDLL.mq4"); Binary = "MT4ConnectorEANoDLL.ex4" },
+  @{ Platform = "MT5"; Editor = $mt5EditorPath; Experts = $mt5ExpertsPath; Source = $mt5SourcePath; Wrapper = (Join-Path $repoRoot "src\finatic_mt_connector\ea_reference\mt5\MT5ConnectorEANoDLL.mq5"); Binary = "MT5ConnectorEANoDLL.ex5" }
+)
+foreach ($build in $noDllBuilds) {
+  $wrapperCompilePath = Join-Path $build.Experts (Split-Path $build.Wrapper -Leaf)
+  Copy-Item $build.Wrapper $wrapperCompilePath -Force
+  $noDllBinaryPath = Join-Path $build.Experts $build.Binary
+  $noDllLogPath = Join-Path $env:TEMP "$($build.Platform.ToLower())-nodll-build.log"
+  Remove-Item -LiteralPath $noDllBinaryPath, $noDllLogPath -Force -ErrorAction SilentlyContinue
+  $noDllStartedAtUtc = [datetime]::UtcNow
+  & $build.Editor /compile:"$wrapperCompilePath" /log:"$noDllLogPath" | Out-Null
+  Write-Host "$($build.Platform) no-DLL MetaEditor exit code: $LASTEXITCODE"
+  $global:LASTEXITCODE = 0
+  Assert-MetaEditorCompileLog -LogPath $noDllLogPath -Platform "$($build.Platform) no-DLL"
+  Assert-FreshCompiledBinary -ExpectedPath $noDllBinaryPath -Platform "$($build.Platform) no-DLL" -CompileStartedAtUtc $noDllStartedAtUtc
+  Copy-Item $noDllBinaryPath (Join-Path $distDirectory $build.Binary) -Force
+  Copy-Item $build.Wrapper (Join-Path $distDirectory (Split-Path $build.Wrapper -Leaf)) -Force
+  Copy-Item $noDllLogPath (Join-Path $distDirectory ([IO.Path]::ChangeExtension($build.Binary, ".build.log"))) -Force
+}
+
+$publishedBinaries = @("MT4ConnectorEA.ex4", "MT5ConnectorEA.ex5", "MT4ConnectorEANoDLL.ex4", "MT5ConnectorEANoDLL.ex5")
 foreach ($binaryName in $publishedBinaries) {
   $binaryPath = Join-Path $distDirectory $binaryName
   if ((Get-Item $binaryPath).Length -le 0) {
@@ -357,6 +391,8 @@ $provenanceLines = @(
   "mt5_source_sha256=$((Get-FileHash $mt5SourcePath -Algorithm SHA256).Hash.ToLower())"
   "mt4_binary_sha256=$((Get-FileHash (Join-Path $distDirectory 'MT4ConnectorEA.ex4') -Algorithm SHA256).Hash.ToLower())"
   "mt5_binary_sha256=$((Get-FileHash (Join-Path $distDirectory 'MT5ConnectorEA.ex5') -Algorithm SHA256).Hash.ToLower())"
+  "mt4_no_dll_binary_sha256=$((Get-FileHash (Join-Path $distDirectory 'MT4ConnectorEANoDLL.ex4') -Algorithm SHA256).Hash.ToLower())"
+  "mt5_no_dll_binary_sha256=$((Get-FileHash (Join-Path $distDirectory 'MT5ConnectorEANoDLL.ex5') -Algorithm SHA256).Hash.ToLower())"
 )
 [System.IO.File]::WriteAllLines($provenancePath, $provenanceLines, [System.Text.UTF8Encoding]::new($false))
 
@@ -375,6 +411,12 @@ $releaseNotesLines = @(
   "- MT5ConnectorEA.mq5"
   "- MT4ConnectorEA.build.log"
   "- MT5ConnectorEA.build.log"
+  "- MT4ConnectorEANoDLL.ex4"
+  "- MT5ConnectorEANoDLL.ex5"
+  "- MT4ConnectorEANoDLL.mq4"
+  "- MT5ConnectorEANoDLL.mq5"
+  "- MT4ConnectorEANoDLL.build.log"
+  "- MT5ConnectorEANoDLL.build.log"
   "- build-provenance.txt"
   "- checksums.sha256"
   ""
@@ -387,7 +429,7 @@ $releaseNotesLines = @(
   "Stop all terminals. Record current input values, remove the old EA from every chart, and move the old-named executable and source outside the terminal data directory. Install the neutral-named EA, re-enter the same credentials and settings using input names without the old vendor prefix, then attach once per account. Do not run old and new EAs together. Keep the prior immutable release and settings outside the terminal for rollback. Verify checksums and allowlist only the HTTPS scheme and host supplied by your administrator. Never disable signature enforcement."
   ""
   "### Recent changes"
-  "Neutral EA names, settings and logs; one-step setup for Windows, macOS and Linux."
+  "One-step setup for Windows, macOS and Linux installs the standard EA (no WebRequest allow-list; allow DLL imports for it). New no-DLL build (WebRequest only) for terminals that forbid DLL imports."
 )
 [System.IO.File]::WriteAllLines($releaseNotesPath, $releaseNotesLines, [System.Text.UTF8Encoding]::new($false))
 
@@ -405,6 +447,12 @@ $checksumAssetNames = @(
   "MT5ConnectorEA.mq5"
   "MT4ConnectorEA.build.log"
   "MT5ConnectorEA.build.log"
+  "MT4ConnectorEANoDLL.ex4"
+  "MT5ConnectorEANoDLL.ex5"
+  "MT4ConnectorEANoDLL.mq4"
+  "MT5ConnectorEANoDLL.mq5"
+  "MT4ConnectorEANoDLL.build.log"
+  "MT5ConnectorEANoDLL.build.log"
   "build-provenance.txt"
   "release-notes.md"
   "install-ea.ps1"

@@ -26,6 +26,12 @@ ASSETS = (
     "MT4ConnectorEA.build.log",
     "MT5ConnectorEA.build.log",
     "build-provenance.txt",
+    "MT4ConnectorEANoDLL.ex4",
+    "MT5ConnectorEANoDLL.ex5",
+    "MT4ConnectorEANoDLL.mq4",
+    "MT5ConnectorEANoDLL.mq5",
+    "MT4ConnectorEANoDLL.build.log",
+    "MT5ConnectorEANoDLL.build.log",
 )
 
 
@@ -46,6 +52,15 @@ def test_released_source_is_neutral_with_compatible_wire_and_state(
         assert values
         assert "".join(chr(int(n)) for n in values[1].split(",")) == expected
     assert "g_sequenceStateKey = legacySequencePrefix() + ConnectorId;" in text
+
+
+@pytest.mark.parametrize("n", [4, 5])
+def test_no_dll_wrapper_is_neutral(n: int) -> None:
+    wrapper = (
+        ROOT
+        / f"src/finatic_mt_connector/ea_reference/mt{n}/MT{n}ConnectorEANoDLL.mq{n}"
+    )
+    assert "finatic" not in wrapper.read_text().lower()
 
 
 @pytest.mark.parametrize(

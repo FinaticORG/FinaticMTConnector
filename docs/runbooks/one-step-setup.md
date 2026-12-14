@@ -54,16 +54,28 @@ with `installer-core.ps1` on Windows, `setup-connector.sh` elsewhere), checks th
    A rerun replaces the earlier connector chart instead of adding a second one.
 5. Switches the Algo Trading button on (`[Experts] Enabled=1`). The terminal-wide
    "Allow DLL imports" option and the WebRequest allow-list are not touched.
-6. Starts the terminal again and waits for the EA's start line. `transport=direct` means it talks to
-   the ingest URL through WinINet (no WebRequest allow-list needed). `transport=webrequest` means DLL
-   imports were refused for the EA; the script then tells the trader to tick "Allow DLL imports".
+6. Starts the terminal again and waits for the EA's start line (`transport=direct`: it talks to the
+   ingest URL through WinINet, no WebRequest allow-list needed). If MetaTrader logs "DLL loading is not
+   allowed" for the EA instead, the script tells the trader to tick "Allow DLL imports" in the EA's
+   Common tab, or to use the no-DLL build when the prop firm forbids DLLs.
 
 ## Connectivity
 
-The EA uses the WinINet transport whenever DLL imports are allowed for it (`MQL_DLLS_ALLOWED`), and
-falls back to WebRequest otherwise. WinINet needs no allow-list entry and works with any port. On
-macOS and Linux the terminal runs under Wine, whose WinINet implementation carries the same requests.
-The hosted build always uses WinINet and still requires its RunnerToken; the customer build does not.
+Each release carries two customer builds from one source:
+
+| | Standard (`MT5ConnectorEA.ex5`, `MT4ConnectorEA.ex4`) | No-DLL (`MT5ConnectorEANoDLL.ex5`, `MT4ConnectorEANoDLL.ex4`) |
+|---|---|---|
+| Installed by | the setup file, or a manual download | manual download only |
+| HTTP | WinINet via `#import "wininet.dll"` | `WebRequest` |
+| Terminal setting | "Allow DLL imports" for this EA (the setup file sets it) | ingest URL under Allow WebRequest for listed URL |
+| Ports | any | MT4: 80/443 only |
+
+MetaTrader refuses to start an EA that imports a DLL when DLL imports are off for it ("DLL loading is
+not allowed", the EA is removed from the chart), so a runtime fallback inside one build cannot work.
+Traders whose prop firm forbids DLLs use the no-DLL build (`CONNECTOR_NO_DLL_BUILD`, wrappers
+`MT{4,5}ConnectorEANoDLL`). On macOS and Linux the terminal runs under Wine, whose WinINet
+implementation carries the same requests. The hosted build always uses WinINet and still requires its
+RunnerToken; neither customer build does.
 
 ## Remaining manual steps
 

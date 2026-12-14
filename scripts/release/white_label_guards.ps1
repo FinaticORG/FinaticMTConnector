@@ -4,7 +4,9 @@ function Assert-WhiteLabelBundle {
   $names = @('MT4ConnectorEA.ex4', 'MT5ConnectorEA.ex5',
     'MT4ConnectorEA.mq4', 'MT5ConnectorEA.mq5',
     'install-ea.ps1', 'installer-core.ps1', 'setup-connector.ps1', 'setup-connector.sh', 'release-notes.md',
-    'MT4ConnectorEA.build.log', 'MT5ConnectorEA.build.log', 'build-provenance.txt')
+    'MT4ConnectorEA.build.log', 'MT5ConnectorEA.build.log', 'build-provenance.txt',
+    'MT4ConnectorEANoDLL.ex4', 'MT5ConnectorEANoDLL.ex5', 'MT4ConnectorEANoDLL.mq4', 'MT5ConnectorEANoDLL.mq5',
+    'MT4ConnectorEANoDLL.build.log', 'MT5ConnectorEANoDLL.build.log')
   Assert-NeutralFiles -Directory $Directory -Names $names
 }
 

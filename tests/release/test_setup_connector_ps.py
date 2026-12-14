@@ -320,7 +320,7 @@ def test_full_setup_restarts_the_terminal(
         f"$DataDirectory = '{data}'\n"
         "function Install-ConnectorEa { 'installed' }\n"
         "function Stop-ConnectorTerminal { $false }\n"
-        "function Wait-ConnectorStarted { 'direct' }\n"
+        "function Wait-ConnectorStarted { 'running' }\n"
         "function Start-Process([string]$FilePath, [string]$WorkingDirectory, [string[]]$ArgumentList) {"
         " [Console]::Out.WriteLine('START ' + [IO.Path]::GetFileName($FilePath) + ' ' + ($ArgumentList -join ' ')) }\n"
         "Invoke-ConnectorSetup",
@@ -332,3 +332,41 @@ def test_full_setup_restarts_the_terminal(
     )
     assert expected in [line.strip() for line in result.stdout.splitlines()]
     assert "The connector is running in MetaTrader 5." in result.stdout
+
+
+def test_start_detects_blocked_dll_imports_after_the_restart(
+    tmp_path: Path,
+) -> None:
+    data = mt5_data(tmp_path)
+    (data / "Logs").mkdir()
+    journal = data / "Logs" / "20261214.log"
+    journal.write_bytes(
+        utf16(
+            "GM\t2\t08:00:00.000\tMT5ConnectorEA\tDLL loading is not allowed\n"
+        )
+    )
+    names = "$names = Get-ConnectorNames 'mt5'\n"
+    before = ps(
+        names
+        + "[Console]::Out.WriteLine((Get-ConnectorDllRefusals '"
+        + str(data)
+        + "' $names))"
+    )
+    assert before.returncode == 0, before.stderr
+    assert before.stdout.strip() == "1"
+    # A new refusal after the start is reported; the old one alone is not.
+    journal.write_bytes(
+        utf16(
+            "GM\t2\t08:00:00.000\tMT5ConnectorEA\tDLL loading is not allowed\n"
+            "GM\t2\t09:18:47.547\tMT5ConnectorEA\tDLL loading is not allowed\n"
+        )
+    )
+    result = ps(
+        names
+        + "function Start-Sleep {}\n"
+        + "[Console]::Out.WriteLine((Wait-ConnectorStarted '"
+        + str(data)
+        + "' $names (Get-Date) 1))"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "dll-blocked"

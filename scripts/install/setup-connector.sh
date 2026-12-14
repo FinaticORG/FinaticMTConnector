@@ -440,6 +440,18 @@ fi
 
 # ---- 6. Start MetaTrader and confirm the connector started -------------------------------------
 LOG_DIR="$(pick_dir "$DATA/$MQL/Logs" "$DATA/$MQL/logs")"
+JOURNAL_DIR="$(pick_dir "$DATA/Logs" "$DATA/logs")"
+# "DLL loading is not allowed" lines for this EA already in the logs (today's files are appended to).
+dll_refusals() {
+  local dir log n=0
+  for dir in "$LOG_DIR" "$JOURNAL_DIR"; do
+    log="$(ls -t "$dir"/*.log 2>/dev/null | head -n1 || true)"
+    [ -n "$log" ] || continue
+    n=$((n + $(from_mt "$log" 2>/dev/null | grep -a "ConnectorEA" | grep -ac "DLL loading is not allowed" || true)))
+  done
+  printf '%s' "$n"
+}
+DLL_REFUSALS_BEFORE="$(dll_refusals)"
 STARTED_AT="$(date +%s)"
 started=0
 if [ "$RESTART" = 1 ]; then
@@ -458,16 +470,17 @@ if [ "$started" = 0 ]; then
   exit 0
 fi
 say "Starting $APP_NAME..."
+NO_DLL_HINT="DLL imports are blocked for the connector, so $APP_NAME did not start it. Run this setup file again, or open the EA's settings (Common tab), tick \"Allow DLL imports\", and click OK. If your prop firm does not allow DLLs, use the no-DLL build from the setup guide instead."
 i=0
 while [ $i -lt 120 ]; do
   sleep 2; i=$((i + 2))
+  if [ "$(dll_refusals)" -gt "$DLL_REFUSALS_BEFORE" ]; then say "$NO_DLL_HINT"; exit 0; fi
   log="$(ls -t "$LOG_DIR"/*.log 2>/dev/null | head -n1 || true)"
   [ -n "$log" ] || continue
   [ "$(stat -c %Y "$log" 2>/dev/null || stat -f %m "$log")" -ge "$STARTED_AT" ] || continue
   line="$(from_mt "$log" 2>/dev/null | grep -a "Connector v" | tail -n1 || true)"
   case "$line" in
-    *transport=direct*) say "The connector is running in $APP_NAME. Return to the connect page: it shows Connected within a minute."; exit 0 ;;
-    *transport=webrequest*) say "The connector is running, but DLL imports are blocked for it. In $APP_NAME open the EA's settings (Common tab), tick \"Allow DLL imports\", and click OK."; exit 0 ;;
+    *transport=*) say "The connector is running in $APP_NAME. Return to the connect page: it shows Connected within a minute."; exit 0 ;;
   esac
 done
 say "$APP_NAME is starting. If you are asked to log in, log in to your account; the connector then starts by itself and the connect page shows Connected."

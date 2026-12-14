@@ -560,3 +560,79 @@ def test_not_found_installer_that_installs_nothing(
     )
     assert code == 1
     assert "MetaTrader 5 was not installed" in out
+
+
+FAKE_TERMINAL = r"""#!/bin/bash
+# Stands in for MetaTrader starting: writes the log line the real terminal writes.
+[ "$1" = terminal64.exe ] || exit 0
+data="$(find "$WINEPREFIX/drive_c/users" -type d -name MQL5 | head -n1)/.."
+case "$FAKE_START" in
+  dll) dir="$data/Logs"; line="GM	2	09:18:47.547	MT5ConnectorEA	DLL loading is not allowed" ;;
+  *) dir="$data/MQL5/Logs"; line="GP	0	09:15:44.170	MT5ConnectorEA (EURUSD,H1)	MT5 Connector v1.0.7: timer=15s signed=true transport=$FAKE_START" ;;
+esac
+mkdir -p "$dir"
+{ printf '\377\376'; printf '%s\r\n' "$line" | iconv -f UTF-8 -t UTF-16LE; } >> "$dir/20261214.log"
+"""
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="Wine start path")
+@pytest.mark.parametrize(
+    ("start", "expected"),
+    [
+        ("direct", "The connector is running in MetaTrader 5."),
+        ("webrequest", "The connector is running in MetaTrader 5."),
+        ("dll", 'tick "Allow DLL imports"'),
+    ],
+)
+def test_start_reports_running_or_blocked_dll_imports(
+    tmp_path: Path, assets: tuple[str, Path], start: str, expected: str
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt5_data(home)
+    (data / "origin.txt").write_bytes(utf16("C:\\Program Files\\MetaTrader 5"))
+    install = home / ".mt5/drive_c/Program Files/MetaTrader 5"
+    install.mkdir(parents=True)
+    (install / "terminal64.exe").write_bytes(b"MZ")
+    # An old refusal from earlier today must not count.
+    (data / "Logs").mkdir()
+    (data / "Logs/20261214.log").write_bytes(
+        utf16(
+            "GM\t2\t08:00:00.000\tMT5ConnectorEA\tDLL loading is not allowed\n"
+        )
+    )
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "wine").write_text(FAKE_TERMINAL)
+    (tools / "wine").chmod(0o755)
+    env = {
+        "PATH": f"{tools}:{os.environ['PATH']}",
+        "HOME": str(home),
+        "TMPDIR": str(home),
+        "CONNECTOR_SETUP": base64.b64encode(
+            json.dumps(
+                {
+                    "platform": "mt5",
+                    "ingest_url": "https://ingest.example.test/v1/mt/connectors/abc",
+                    "connector_id": "11111111-2222-3333-4444-555555555555",
+                    "connector_secret": SECRET,
+                    "secret_version": 4,
+                }
+            ).encode()
+        ).decode(),
+        "CONNECTOR_RELEASE_TAG": TAG,
+        "CONNECTOR_ASSET_BASE": base,
+        "FAKE_START": start,
+    }
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--yes"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert expected in result.stdout, result.stdout
+    if start == "dll":
+        assert "no-DLL build" in result.stdout
