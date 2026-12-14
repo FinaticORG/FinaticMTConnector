@@ -416,6 +416,32 @@ def test_page_wholly_withheld(
     assert json.loads(result)["status"] == "deferred"
 
 
+def test_freeze_rejects_row_content_change_between_observations(
+    serialization_binary: Path,
+) -> None:
+    """Review of 65ac557: only the row content (volume) changes between the two
+    freeze observations; ticket and times stay the same. Nothing is frozen."""
+    result, page, counts, inventories = run(
+        serialization_binary, "page-row-content-race"
+    )
+    assert json.loads(result)["status"] == "deferred"
+    assert json.loads(result)["reason_code"] == "journal_unavailable"
+    assert page == ""
+    assert counts == "0 0"
+    assert inventories == "0"  # no inventory file published
+
+
+def test_scan_page_with_nonzero_deal_total_is_rejected(
+    serialization_binary: Path,
+) -> None:
+    """MT4 has no deals: a cursor carrying deal_total != 0 belongs to another
+    inventory and must be rejected without enqueuing a page."""
+    result, page, counts, _ = run(serialization_binary, "page-deal-total")
+    assert json.loads(result)["status"] == "rejected"
+    assert page == ""
+    assert counts == "0 0"
+
+
 def test_missing_inventory_later_page_is_never_refrozen(
     serialization_binary: Path,
 ) -> None:
@@ -561,6 +587,16 @@ MUTATIONS = {
         "if(false)\n     {\n      // Redelivery",
         "page-redelivery",
     ),
+    "freeze-row-content": (
+        " || finaticMt4HistorySelectedRow() != rows[verifySlot])",
+        ")",
+        "page-row-content-race",
+    ),
+    "deal-total": (
+        "fromState < 0 || dealTotal != 0 ||",
+        "fromState < 0 ||",
+        "page-deal-total",
+    ),
     "mutable-window": (
         "if(initial != g_scanInitial || maxRows != g_scanMaxRows)",
         "if(false)",
@@ -598,6 +634,9 @@ def test_mutation_control_detects_new_guard_removal(
     elif mode == "page-unresolved-row":
         assert json.loads(lines[0])["status"] == "ok"
         assert lines[1] != ""
+    elif mode in {"page-row-content-race", "page-deal-total"}:
+        assert json.loads(lines[0])["status"] == "ok"
+        assert lines[1] != ""  # a page was enqueued without the guard
     elif mode == "page-window-change":
         assert lines[3] != ""
     else:

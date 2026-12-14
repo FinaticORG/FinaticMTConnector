@@ -50,6 +50,7 @@ def journal_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "finaticRecordCommandResult",
         "finaticRecordIndeterminate",
         "finaticHandleCommand",
+        "finaticUpdateRunnerRole",
         "finaticProcessSyncResponse",
         "finaticSyncTick",
         "finaticSyncInit",

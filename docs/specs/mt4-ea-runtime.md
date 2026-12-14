@@ -1,12 +1,16 @@
 # MT4 EA runtime contract
 
-Source: `FinaticMT4ConnectorEA.mq4`.
+Source: `MT4ConnectorEA.mq4`.
+
+v1.0.5 uses neutral file and input names. For the one-time v1.0.4 swap, follow
+`docs/runbooks/windows-ea-installer.md`; old saved input presets need manual mapping.
 
 ## Inputs
 
-- `FinaticConnectorId` — UUID from portal `agent_configuration.connector_id`
-- `FinaticConnectorSecret` — one-time secret from connect response
-- `FinaticIngestUrl` — Background base + path prefix from `agent_configuration.ingest_url`
+- `ConnectorId` — UUID from portal `agent_configuration.connector_id`
+- `ConnectorSecret` — one-time secret from connect response
+- `IngestUrl` — Background base + path prefix from `agent_configuration.ingest_url`
+- `RunnerToken` — empty on a customer terminal; set by the provisioner on a Finatic-hosted terminal and sent as `X-Finatic-Runner-Token`
 
 ## Loop
 
@@ -26,6 +30,14 @@ connector secret or full connector ID is logged.
 Recovery accepts at most `2147483646`, so a successful retry can persist and
 reload `2147483647` as the next value. That terminal value is an exhausted
 sentinel: the EA refuses to send it and never overflows or wraps the MT4 `int`.
+
+## Standby (single runner)
+
+Every ingest response may carry `runner: "active" | "standby"` (missing = active). On standby the EA executes no
+commands, posts no `events` or `snapshot`, heartbeats every 60 s and shows "This account is running on a hosted
+cloud terminal; this EA is on standby." on the chart. It resumes by itself (fresh snapshot first) when the server
+answers `runner: "active"`. The server enforces the same rules for EAs that predate the field. See
+`docs/protocol/sync-v1.md`, "Single runner: standby".
 
 ## Security
 

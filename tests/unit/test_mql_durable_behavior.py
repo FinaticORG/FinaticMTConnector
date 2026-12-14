@@ -36,6 +36,7 @@ SYNC_LOOP_NAMES = (
     "finaticHandleCommand",
     "finaticApplyNextDelay",
     "finaticFailureBackoff",
+    "finaticUpdateRunnerRole",
     "finaticProcessSyncResponse",
     "finaticSyncOnce",
 )

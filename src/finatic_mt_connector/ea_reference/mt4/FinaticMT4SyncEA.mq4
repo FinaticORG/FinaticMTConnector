@@ -20,6 +20,8 @@
 input string FinaticConnectorId = "";
 input string FinaticConnectorSecret = "";
 input string FinaticIngestUrl = "";
+// Set by the Finatic provisioner on Finatic-hosted terminals only. Leave empty on your own terminal.
+input string FinaticRunnerToken = "";
 
 string g_webRequestAllowlistOrigin = "";
 
@@ -60,6 +62,8 @@ void OnDeinit(const int reason)
   {
    EventKillTimer();
    finaticMt4StorageClose();
+   if(g_runnerStandby)
+      Comment("");
   }
 
 void OnTick()
@@ -234,6 +238,18 @@ string finaticMt4OrderSide(int orderType)
    return("buy");
   }
 
+string finaticAccountTradeModeName(ENUM_ACCOUNT_TRADE_MODE tradeMode)
+  {
+   // Snapshot accounts[].trade_mode: Core stores demo and contest as paper.
+   if(tradeMode == ACCOUNT_TRADE_MODE_DEMO)
+      return("demo");
+   if(tradeMode == ACCOUNT_TRADE_MODE_CONTEST)
+      return("contest");
+   if(tradeMode == ACCOUNT_TRADE_MODE_REAL)
+      return("real");
+   return("");
+  }
+
 string finaticBuildSnapshotInnerPayload()
   {
    if(!finaticMt4PolicyScopeValid())
@@ -244,9 +260,16 @@ string finaticBuildSnapshotInnerPayload()
    double equity = AccountEquity();
    double margin = AccountMargin();
    double freeMargin = AccountFreeMargin();
+   // Paper vs live comes from the terminal's trade mode, never a guess.
+   string server = finaticJsonEscape(AccountServer());
+   string tradeMode = finaticAccountTradeModeName(
+      (ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE)
+   );
 
    string accountsJson =
       "[{\"login\":\"" + login +
+      "\",\"server\":\"" + server +
+      "\",\"trade_mode\":\"" + tradeMode +
       "\",\"currency\":\"" + currency +
       "\",\"balance\":" + DoubleToString(balance, 2) +
       ",\"equity\":" + DoubleToString(equity, 2) +

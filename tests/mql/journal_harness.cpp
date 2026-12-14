@@ -132,6 +132,10 @@ void FileFlush(int) {flushes++;}
 void FileClose(int h) {assert(handles.erase(h)==1);}
 bool FileMove(const string &a,int,const string &b,int) {if(failMove)return false;disk[b]=disk[a];disk.erase(a);return true;}
 void finaticSyncOnce() {syncs++;}
+// Single-runner standby (#103): production finaticUpdateRunnerRole runs; fixtures answer active.
+bool g_runnerStandby=false;
+uint g_snapshotNextTick=0;
+template<class...T> void Comment(T...){}
 // INSERT_PRODUCTION_FUNCTIONS
 void finaticDispatchCommand(string commandObject,string commandId) {
  dispatches++;

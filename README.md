@@ -47,6 +47,14 @@ uv run poe ci-fast
 - Index: [docs/index.md](docs/index.md)
 - EA charter: [docs/ea-charter.md](docs/ea-charter.md)
 
+## Windows installer candidate
+
+The explicit-target installer/updater is an **engineering candidate**, not yet a
+customer-accepted installer. See the [Windows installer runbook](docs/runbooks/windows-ea-installer.md)
+for stopped-terminal selection, integrity checks, update/rollback, offline fixture
+coverage and remaining release gates. It does not enable trading or change terminal
+settings. Wine/macOS/Linux support is not claimed.
+
 ## EA releases (Finatic-built binaries only)
 
 Published artifacts are produced once from an immutable reviewed tag on a Finatic-controlled build path (GitHub Actions on a Windows runner, or the local release script). Each release contains matching `.mq4`, `.mq5`, `.ex4`, and `.ex5` files, build logs, non-secret provenance, and a checksum manifest. The Actions path creates a draft release; publish that same draft only after dual-platform signed staging acceptance. Customers should **not** treat committed binaries, compile-validation outputs, or arbitrary `.ex4` / `.ex5` builds as supported release artifacts.

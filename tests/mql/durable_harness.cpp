@@ -129,6 +129,9 @@ void finaticExecuteCancelOrderCommand(string){brokerCalls++;}
 void finaticExecuteModifyOrderCommand(string){brokerCalls++;}
 void finaticWebRequestFailureHint(int){}
 int finaticHttpPostSync(string body,int timeoutMs,string &responseText,int &errorCode);
+// Single-runner standby (#103): production finaticUpdateRunnerRole runs; fixtures answer active.
+bool g_runnerStandby=false;
+template<class...T> void Comment(T...){}
 // INSERT_PRODUCTION_FUNCTIONS
 
 int finaticHttpPostSync(string body,int,string &responseText,int &){

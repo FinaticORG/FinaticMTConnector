@@ -57,10 +57,13 @@ bool race=false;
 long opens[2]={1700000000,1700000000};
 int OrdersTotal(){return race && ++totalCalls>1?3:2;}
 int historyReads=0;bool historyRace=false;
-bool OrderSelect(int i,int,int pool){selected=i;if(pool==MODE_HISTORY&&historyRace&&++historyReads==(int)invTicket.size()+1)invOpen[0]++;return i!=selectionFail;}
+// contentRace: the second (verification) observation sees a changed volume for an
+// unchanged ticket and unchanged open/close times.
+bool contentRace=false;
+bool OrderSelect(int i,int,int pool){selected=i;if(pool==MODE_HISTORY&&(historyRace||contentRace))historyReads++;if(historyRace&&historyReads==(int)invTicket.size()+1)invOpen[0]++;return i!=selectionFail;}
 long OrderOpenTime(){return useInv?invOpen[selected]:opens[selected];}
 string OrderSymbol(){return useInv&&invType[selected]==6?"":"SYNTH";}
-double OrderLots(){return 1;}
+double OrderLots(){return contentRace&&historyReads>(int)invTicket.size()?2:1;}
 long OrderTicket(){return useInv?invTicket[selected]:selected+1;}
 int OrderType(){return useInv?invType[selected]:(selected==1?OP_BUY:OP_BUYLIMIT);}
 double OrderOpenPrice(){return 2;}
@@ -127,6 +130,10 @@ std::vector<string> g_seenId,g_seenState,g_seenResult;std::map<string,string> re
 int finaticSeenFind(string id){for(int i=0;i<(int)g_seenId.size();i++)if(g_seenId[i]==id)return i;return -1;}
 bool finaticResultAdd(string id,string json){if(results.count(id))return true;results[id]=json;resultCount++;return true;}
 bool finaticRecordCommandResult(string id,string json){if(recordFail)return false;g_seenId.push_back(id);g_seenState.push_back("S");g_seenResult.push_back(json);return finaticResultAdd(id,json);}
+// v1.0.4 snapshot trade mode/server (the snapshot builder shares this source section).
+enum ENUM_ACCOUNT_TRADE_MODE{ACCOUNT_TRADE_MODE_DEMO,ACCOUNT_TRADE_MODE_CONTEST,ACCOUNT_TRADE_MODE_REAL};
+enum{ACCOUNT_TRADE_MODE};
+long AccountInfoInteger(int){return ACCOUNT_TRADE_MODE_DEMO;}
 // PRODUCTION_SOURCE
 // Synthetic package whose declared digest is computed by the production
 // canonical serializer (Python checks those bytes independently with hashlib).
@@ -156,6 +163,7 @@ int pageMode(string mode){
  if(mode=="page-duplicate")invTicket[0]=10;
  if(mode=="page-select-fail")selectionFail=0;
  if(mode=="page-race")historyRace=true;
+ if(mode=="page-row-content-race")contentRace=true;
  if(mode=="page-storage-fail")rewriteFail=true;
  if(mode=="page-row-zero")invOpen[3]=0;
  if(mode=="page-minimum"){
@@ -186,6 +194,7 @@ int pageMode(string mode){
  finaticMt4HistoryInit();
  string first="\"initial\":true,\"max_rows\":2,\"lookback_days\":365,\"history_phase\":\"orders\",\"deal_offset\":0,\"order_offset\":0";
  if(mode=="page-legacy-total")first+=",\"order_total\":7";
+ if(mode=="page-deal-total")first+=",\"deal_total\":3"; // MT4 has no deals
  if(mode=="page-offset")first="\"initial\":true,\"max_rows\":2,\"history_phase\":\"orders\",\"deal_offset\":0,\"order_offset\":9";
  if(mode=="page-incremental" || mode=="page-local" || mode=="page-local-filter")first="\"initial\":false,\"max_rows\":3,\"lookback_days\":1,\"from_timestamp_ms\":1700045000000";
  if(mode=="page-late-freeze"){std::cout<<answer(scanCmd("c2",1,1,"\"initial\":true,\"max_rows\":2,\"history_phase\":\"orders\",\"deal_offset\":0,\"order_offset\":2,\"order_total\":4"),"c2")<<"\n"<<eventCount<<" "<<frozenDisk.size()<<"\n";return 0;}
@@ -201,7 +210,11 @@ int pageMode(string mode){
  }
  string r0=answer(scanCmd("c1",0,1,first),"c1");
  std::cout<<r0<<"\n"<<(durable.empty()?"":durable.back().record)<<"\n";
- if(mode!="page-flow"&&mode!="page-policy-change"&&mode!="page-corrupt"&&mode!="page-window-change"&&mode!="page-redelivery"){std::cout<<eventCount<<" "<<g_journalAppendBlocked<<"\n";return 0;}
+ if(mode!="page-flow"&&mode!="page-policy-change"&&mode!="page-corrupt"&&mode!="page-window-change"&&mode!="page-redelivery"){
+  int inventories=0;for(auto &f:frozenDisk)if(f.first.find("history-scan-")!=string::npos&&f.first.find("history-scan-index")==string::npos)inventories++;
+  std::cout<<eventCount<<" "<<g_journalAppendBlocked<<"\n";
+  if(mode=="page-row-content-race"||mode=="page-deal-total")std::cout<<inventories<<"\n";
+  return 0;}
  // The live terminal changes between pages: a new older-ticket row, moved times,
  // reversed order. Later pages must still come from the frozen inventory.
  invTicket={5,40,20,10,30};invType={OP_BUY,OP_BUYLIMIT,6,OP_BUY,OP_SELL};
