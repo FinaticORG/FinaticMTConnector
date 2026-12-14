@@ -334,8 +334,10 @@ FAKE_WINE = r"""#!/bin/bash
 echo "wine $*" >> "$HOME/wine.log"
 case "$1" in
   ./mt5setup.exe)
+    # Like the real installer under Wine: a non-zero exit code even when it worked.
+    [ -n "${FAKE_INSTALL_NOTHING:-}" ] && exit 3
     install="$WINEPREFIX/drive_c/Program Files/MetaTrader 5"
-    mkdir -p "$install"; : > "$install/terminal64.exe" ;;
+    mkdir -p "$install"; : > "$install/terminal64.exe"; exit 3 ;;
   terminal64.exe)
     data="$WINEPREFIX/drive_c/users/trader/AppData/Roaming/MetaQuotes/Terminal/D0E8209F77C8CF37AD8BF550E51FF075"
     mkdir -p "$data/MQL5/Experts" "$data/config"
@@ -544,3 +546,17 @@ def test_macos_installs_real_metatrader(
     assert (experts / "MT5ConnectorEA.ex5").read_bytes() == (
         directory / "MT5ConnectorEA.ex5"
     ).read_bytes()
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="Linux install path")
+def test_not_found_installer_that_installs_nothing(
+    tmp_path: Path, assets: tuple[str, Path], fake_tools: str
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    home.mkdir()
+    code, out = interactive(
+        home, base, b"y\n", fake_tools, extra_env={"FAKE_INSTALL_NOTHING": "1"}
+    )
+    assert code == 1
+    assert "MetaTrader 5 was not installed" in out

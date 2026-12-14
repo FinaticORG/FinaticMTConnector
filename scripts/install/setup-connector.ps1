@@ -366,8 +366,8 @@ function Install-ConnectorMetaTrader([hashtable]$Names, [string]$Platform) {
     } catch { throw "Could not download $($Names.App) from MetaQuotes. Check your internet connection and try again." }
     Assert-ConnectorMetaQuotesInstaller $installer $Names.App
     Write-Host "Running the $($Names.App) installer. Follow its steps and click Finish when it is done."
-    $process = Start-Process -FilePath $installer -WorkingDirectory $stage -PassThru -Wait
-    if ($process.ExitCode -ne 0) { throw "The $($Names.App) installer did not finish. Run the setup file again to retry." }
+    # The installed terminal (checked below) is the success test; the installer's exit code is not reliable.
+    $null = Start-Process -FilePath $installer -WorkingDirectory $stage -PassThru -Wait
   } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
   }

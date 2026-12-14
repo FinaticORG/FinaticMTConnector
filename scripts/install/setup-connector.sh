@@ -179,9 +179,10 @@ install_linux() {
     mq_fetch "$setup" "$INSTALL_WORK/$setup" 1000000
     [ "$(magic "$INSTALL_WORK/$setup" 2)" = 4d5a ] || fail "the $APP_NAME installer is not a Windows program. Nothing was installed."
     say "Running the $APP_NAME installer. Follow its steps and click Finish when it is done."
-    WINEPREFIX="$prefix" WINEDEBUG=-all wineboot -u >/dev/null 2>&1 || true
-    (cd "$INSTALL_WORK" && WINEPREFIX="$prefix" WINEDEBUG=-all wine "./$setup") >/dev/null 2>&1 \
-      || fail "the $APP_NAME installer did not finish. Run this setup file again to retry."
+    # MetaTrader needs neither .NET nor Gecko: skip Wine's offers to download them for a new prefix.
+    WINEPREFIX="$prefix" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml=" wineboot -u >/dev/null 2>&1 || true
+    # The installer's exit code under Wine says nothing reliable; the installed terminal below is the check.
+    (cd "$INSTALL_WORK" && WINEPREFIX="$prefix" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml=" wine "./$setup") >/dev/null 2>&1 || true
   fi
   local exe; exe="$(installed_terminal "$prefix")"
   [ -n "$exe" ] || fail "$APP_NAME was not installed. Run this setup file again to retry."
