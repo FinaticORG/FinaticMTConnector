@@ -1,10 +1,14 @@
 # Run against the exact bytes that will be published, before checksums/publishing.
 function Assert-WhiteLabelBundle {
-  param([Parameter(Mandatory=$true)][string]$Directory)
+  param(
+    [Parameter(Mandatory=$true)][string]$Directory,
+    # Additional required artifacts (for example the hosted builds) checked the same way.
+    [string[]]$ExtraNames = @()
+  )
   $names = @('MT4ConnectorEA.ex4', 'MT5ConnectorEA.ex5',
     'MT4ConnectorEA.mq4', 'MT5ConnectorEA.mq5',
     'install-ea.ps1', 'installer-core.ps1', 'release-notes.md',
-    'MT4ConnectorEA.build.log', 'MT5ConnectorEA.build.log', 'build-provenance.txt')
+    'MT4ConnectorEA.build.log', 'MT5ConnectorEA.build.log', 'build-provenance.txt') + $ExtraNames
   if (@(Get-ChildItem -LiteralPath $Directory -Recurse -Force | Where-Object { $_.Name -match 'finatic' }).Count -gt 0) {
     throw 'Branded release filename refused.'
   }

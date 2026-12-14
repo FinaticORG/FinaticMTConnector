@@ -967,6 +967,13 @@ double finaticNormalizeMt5Price(string symbolValue, double rawPrice)
    return(NormalizeDouble(rawPrice, (int)SymbolInfoInteger(symbolValue, SYMBOL_DIGITS)));
   }
 
+// A symbol just added to Market Watch has no quote until the terminal syncs it (about 1 s).
+void finaticWaitForQuote(string symbolValue)
+  {
+   for(int attempt = 0; attempt < 30 && SymbolInfoDouble(symbolValue, SYMBOL_BID) <= 0.0; attempt++)
+      Sleep(100);
+  }
+
 void finaticExecutePlaceOrderCommand(string commandObject)
   {
    string commandIdentifier = finaticExtractJsonStringField(commandObject, "command_id");
@@ -996,6 +1003,8 @@ void finaticExecutePlaceOrderCommand(string commandObject)
       finaticPostCommandResultDetailed(commandIdentifier, false, 0, GetLastError(), "symbol select failed");
       return;
      }
+   if(orderTypeValue == "market")
+      finaticWaitForQuote(symbolValue);
 
    MqlTradeRequest tradeRequest;
    MqlTradeResult tradeResult;

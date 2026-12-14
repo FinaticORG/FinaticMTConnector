@@ -1003,6 +1003,16 @@ int finaticResolveMt4OrderCommand(string actionValue, string orderTypeValue)
    return(isBuy ? OP_BUYSTOP : OP_SELLSTOP);
   }
 
+// A symbol just added to Market Watch has no quote until the terminal syncs it (about 1 s).
+void finaticWaitForQuote(string symbolValue)
+  {
+   for(int attempt = 0; attempt < 30 && MarketInfo(symbolValue, MODE_BID) <= 0.0; attempt++)
+     {
+      Sleep(100);
+      RefreshRates();
+     }
+  }
+
 void finaticExecutePlaceOrderCommand(string commandObject)
   {
    string commandIdentifier = finaticExtractJsonStringField(commandObject, "command_id");
@@ -1032,6 +1042,14 @@ void finaticExecutePlaceOrderCommand(string commandObject)
       finaticPostCommandResultDetailed(commandIdentifier, false, 0, 0, "unsupported order_type");
       return;
      }
+
+   if(!SymbolSelect(symbolValue, true))
+     {
+      finaticPostCommandResultDetailed(commandIdentifier, false, 0, GetLastError(), "symbol select failed");
+      return;
+     }
+   if(orderTypeValue == "market")
+      finaticWaitForQuote(symbolValue);
 
    int orderCommand = finaticResolveMt4OrderCommand(actionValue, orderTypeValue);
    double sendPrice = 0.0;

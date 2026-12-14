@@ -30,6 +30,10 @@ jobs:
     env:
       MT4_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt4/MT4ConnectorEA.mq4
       MT5_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt5/MT5ConnectorEA.mq5
+      # Hosted cloud-terminal builds: wrappers that define CONNECTOR_HOSTED_BUILD and include the
+      # customer source above (one codebase, two builds).
+      MT4_HOSTED_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt4/MT4ConnectorEAHosted.mq4
+      MT5_HOSTED_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt5/MT5ConnectorEAHosted.mq5
       DIST_DIRECTORY: dist/ea
     steps:
       # Hosted Windows images default to core.autocrlf=true; published sources must be
@@ -253,12 +257,54 @@ jobs:
             Copy-Item $mt5BuildLogPath "$distDirectory\MT5ConnectorEA.build.log" -Force
           }
 
+      - name: Compile hosted EAs
+        shell: pwsh
+        run: |
+          # Same sources compiled with CONNECTOR_HOSTED_BUILD: WinINet transport (no WebRequest
+          # allow-list), RunnerToken required, empty Market Watch. Hosted terminals only.
+          $distDirectory = "$env:GITHUB_WORKSPACE\$env:DIST_DIRECTORY"
+          $compileDirectory = Join-Path $env:RUNNER_TEMP 'connector-ea-hosted-build'
+          New-Item -ItemType Directory -Path $compileDirectory -Force | Out-Null
+          $builds = @(
+            @{ Platform = "MT4"; Editor = "${{ steps.discover-metaeditors.outputs.mt4_metaeditor_path }}"; Wrapper = $env:MT4_HOSTED_SOURCE_PATH; Source = $env:MT4_SOURCE_PATH; Binary = "MT4ConnectorEAHosted.ex4" },
+            @{ Platform = "MT5"; Editor = "${{ steps.discover-metaeditors.outputs.mt5_metaeditor_path }}"; Wrapper = $env:MT5_HOSTED_SOURCE_PATH; Source = $env:MT5_SOURCE_PATH; Binary = "MT5ConnectorEAHosted.ex5" }
+          )
+          foreach ($build in $builds) {
+            # The wrapper includes the customer source by name, so both sit side by side.
+            $wrapperPath = Join-Path $compileDirectory (Split-Path $build.Wrapper -Leaf)
+            Copy-Item "$env:GITHUB_WORKSPACE\$($build.Wrapper)" $wrapperPath -Force
+            Copy-Item "$env:GITHUB_WORKSPACE\$($build.Source)" (Join-Path $compileDirectory (Split-Path $build.Source -Leaf)) -Force
+            $hostedLogPath = "$env:RUNNER_TEMP\$($build.Platform.ToLower())-hosted-build.log"
+            $hostedCompiledPath = Join-Path $compileDirectory $build.Binary
+            Remove-Item -LiteralPath $hostedCompiledPath, $hostedLogPath -Force -ErrorAction SilentlyContinue
+            $compileStartedAtUtc = [datetime]::UtcNow
+
+            $hostedEditorPath = $build.Editor
+            & $hostedEditorPath /compile:"$wrapperPath" /log:"$hostedLogPath" | Out-Null
+            Write-Host "$($build.Platform) hosted MetaEditor exit code: $LASTEXITCODE"
+            $global:LASTEXITCODE = 0
+
+            if (-not (Test-Path $hostedCompiledPath) -or (Get-Item $hostedCompiledPath).Length -le 0 -or
+                (Get-Item $hostedCompiledPath).LastWriteTimeUtc -lt $compileStartedAtUtc) {
+              if (Test-Path $hostedLogPath) { Get-Content $hostedLogPath }
+              throw "$($build.Platform) hosted compilation did not produce a fresh non-empty $($build.Binary)."
+            }
+            if (-not (Test-Path $hostedLogPath) -or (Get-Content $hostedLogPath -Raw) -notmatch '(?i)0\s+error(?:s|\(s\))?,\s*0\s+warning(?:s|\(s\))?') {
+              if (Test-Path $hostedLogPath) { Get-Content $hostedLogPath }
+              throw "$($build.Platform) hosted build log does not report 0 errors and 0 warnings."
+            }
+            Copy-Item $hostedCompiledPath "$distDirectory\$($build.Binary)" -Force
+            Copy-Item $hostedLogPath "$distDirectory\$([System.IO.Path]::ChangeExtension($build.Binary, '.build.log'))" -Force
+          }
+
       - name: Copy tagged source assets
         shell: pwsh
         run: |
           $distDirectory = "$env:GITHUB_WORKSPACE\$env:DIST_DIRECTORY"
           Copy-Item "$env:GITHUB_WORKSPACE\$env:MT4_SOURCE_PATH" "$distDirectory\MT4ConnectorEA.mq4" -Force
           Copy-Item "$env:GITHUB_WORKSPACE\$env:MT5_SOURCE_PATH" "$distDirectory\MT5ConnectorEA.mq5" -Force
+          Copy-Item "$env:GITHUB_WORKSPACE\$env:MT4_HOSTED_SOURCE_PATH" "$distDirectory\MT4ConnectorEAHosted.mq4" -Force
+          Copy-Item "$env:GITHUB_WORKSPACE\$env:MT5_HOSTED_SOURCE_PATH" "$distDirectory\MT5ConnectorEAHosted.mq5" -Force
 
       - name: Record non-secret build provenance
         shell: pwsh
@@ -286,6 +332,10 @@ jobs:
             "mt5_source_sha256=$((Get-FileHash "$distDirectory\MT5ConnectorEA.mq5" -Algorithm SHA256).Hash.ToLower())"
             "mt4_binary_sha256=$((Get-FileHash "$distDirectory\MT4ConnectorEA.ex4" -Algorithm SHA256).Hash.ToLower())"
             "mt5_binary_sha256=$((Get-FileHash "$distDirectory\MT5ConnectorEA.ex5" -Algorithm SHA256).Hash.ToLower())"
+            "mt4_hosted_source_sha256=$((Get-FileHash "$distDirectory\MT4ConnectorEAHosted.mq4" -Algorithm SHA256).Hash.ToLower())"
+            "mt5_hosted_source_sha256=$((Get-FileHash "$distDirectory\MT5ConnectorEAHosted.mq5" -Algorithm SHA256).Hash.ToLower())"
+            "mt4_hosted_binary_sha256=$((Get-FileHash "$distDirectory\MT4ConnectorEAHosted.ex4" -Algorithm SHA256).Hash.ToLower())"
+            "mt5_hosted_binary_sha256=$((Get-FileHash "$distDirectory\MT5ConnectorEAHosted.ex5" -Algorithm SHA256).Hash.ToLower())"
           )
           [System.IO.File]::WriteAllLines(
             "$distDirectory\build-provenance.txt",
@@ -312,6 +362,10 @@ jobs:
           - build-provenance.txt
           - checksums.sha256
 
+          ### Hosted cloud-terminal build (not for your own terminal)
+          - MT4ConnectorEAHosted.ex4 / MT5ConnectorEAHosted.ex5 (+ .mq4/.mq5 wrappers and build logs)
+          - Same sources compiled for hosted cloud terminals. They need a provisioner-issued RunnerToken and DLL imports, and refuse to start without them.
+
           ### Verification
           Download `checksums.sha256` and validate with:
 
@@ -333,7 +387,10 @@ jobs:
           Copy-Item "scripts/install/install-ea.ps1" "$distDirectory\install-ea.ps1"
           Copy-Item "scripts/install/installer-core.ps1" "$distDirectory\installer-core.ps1"
           . "scripts/release/white_label_guards.ps1"
-          Assert-WhiteLabelBundle -Directory $distDirectory
+          Assert-WhiteLabelBundle -Directory $distDirectory -ExtraNames @(
+            "MT4ConnectorEAHosted.ex4", "MT5ConnectorEAHosted.ex5",
+            "MT4ConnectorEAHosted.mq4", "MT5ConnectorEAHosted.mq5",
+            "MT4ConnectorEAHosted.build.log", "MT5ConnectorEAHosted.build.log")
 
       - name: Generate SHA-256 checksums
         shell: pwsh
@@ -350,7 +407,13 @@ jobs:
             "build-provenance.txt",
             "release-notes.md",
             "install-ea.ps1",
-            "installer-core.ps1"
+            "installer-core.ps1",
+            "MT4ConnectorEAHosted.ex4",
+            "MT5ConnectorEAHosted.ex5",
+            "MT4ConnectorEAHosted.mq4",
+            "MT5ConnectorEAHosted.mq5",
+            "MT4ConnectorEAHosted.build.log",
+            "MT5ConnectorEAHosted.build.log"
           )
           $checksumLines = $assetNames | ForEach-Object {
             $publishedPath = Join-Path $distDirectory $_
@@ -394,3 +457,9 @@ jobs:
 
             ${{ env.DIST_DIRECTORY }}/install-ea.ps1
             ${{ env.DIST_DIRECTORY }}/installer-core.ps1
+            ${{ env.DIST_DIRECTORY }}/MT4ConnectorEAHosted.ex4
+            ${{ env.DIST_DIRECTORY }}/MT5ConnectorEAHosted.ex5
+            ${{ env.DIST_DIRECTORY }}/MT4ConnectorEAHosted.mq4
+            ${{ env.DIST_DIRECTORY }}/MT5ConnectorEAHosted.mq5
+            ${{ env.DIST_DIRECTORY }}/MT4ConnectorEAHosted.build.log
+            ${{ env.DIST_DIRECTORY }}/MT5ConnectorEAHosted.build.log
