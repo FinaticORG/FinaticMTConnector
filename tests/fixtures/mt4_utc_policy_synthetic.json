@@ -1,0 +1,24 @@
+{
+  "scope": {
+    "server": "Synthetic-Server",
+    "account": 17,
+    "connector": "synthetic-connector"
+  },
+  "version": "synthetic-v1",
+  "provenance": "synthetic-fixture",
+  "evidence_date": "2026-12-03",
+  "periods": [
+    [
+      1699800000,
+      1700000000,
+      10800
+    ],
+    [
+      1700000000,
+      1700200000,
+      7200
+    ]
+  ],
+  "canonical_ascii": "finatic-mt4-utc-policy/v1\nserver=Synthetic-Server\naccount=17\nconnector=synthetic-connector\nversion=synthetic-v1\nprovenance=synthetic-fixture\nevidence_date=2026-12-03\nperiod=1699800000,1700000000,10800\nperiod=1700000000,1700200000,7200\n",
+  "sha256": "fc574e3432e210fa7cb1f0152050ff10d89639a1a4824ff37328d7e28cae9e80"
+}
