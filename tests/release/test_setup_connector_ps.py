@@ -269,7 +269,7 @@ def test_yes_downloads_verifies_runs_and_waits_for_login(
         "function Start-Process([string]$FilePath, [string]$WorkingDirectory, [switch]$PassThru, [switch]$Wait) {"
         " [Console]::Out.WriteLine('RUN ' + [IO.Path]::GetFileName($FilePath));"
         " if ($FilePath -like '*mt5setup.exe') { $d = Join-Path $env:ProgramFiles 'MetaTrader 5'; $null = New-Item -ItemType Directory $d;"
-        " [IO.File]::WriteAllText((Join-Path $d 'terminal64.exe'), 'x') }; [pscustomobject]@{ ExitCode = 0 } }\n"
+        " [IO.File]::WriteAllText((Join-Path $d 'terminal64.exe'), 'x') }; [pscustomobject]@{ ExitCode = 1 } }\n"
         "Install-ConnectorMetaTrader $names 'mt5'\n"
         "$script:asked | ForEach-Object { [Console]::Out.WriteLine('ASKED ' + $_) }",
         env={"ProgramFiles": str(program_files), "ProgramFiles(x86)": ""},
