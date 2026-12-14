@@ -21,7 +21,7 @@ trap 'rm -rf "$work"' EXIT
 for name in checksums.sha256 setup-connector.sh; do
   curl -fsSL --proto '=https,http' --retry 2 "$BASE/$name" -o "$work/$name"
 done
-expected="$(awk '$2 == "setup-connector.sh" { print $1 }' "$work/checksums.sha256")"
+expected="$(tr -d '\r' < "$work/checksums.sha256" | awk '$2 == "setup-connector.sh" { print $1 }')"
 if command -v sha256sum >/dev/null 2>&1; then
   actual="$(sha256sum "$work/setup-connector.sh" | awk '{ print $1 }')"
 else

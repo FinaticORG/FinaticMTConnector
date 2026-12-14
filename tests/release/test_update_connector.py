@@ -48,11 +48,12 @@ def assets(tmp_path: Path) -> Iterator[tuple[str, Path]]:
     directory.mkdir(parents=True)
     for name in FILES:
         (directory / name).write_bytes(f"release {name}".encode())
-    (directory / "checksums.sha256").write_text(
+    # Releases are built on Windows, so the real checksum list has CRLF line endings.
+    (directory / "checksums.sha256").write_bytes(
         "".join(
-            f"{hashlib.sha256((directory / n).read_bytes()).hexdigest()}  {n}\n"
+            f"{hashlib.sha256((directory / n).read_bytes()).hexdigest()}  {n}\r\n"
             for n in FILES
-        )
+        ).encode()
     )
     handler = functools.partial(
         http.server.SimpleHTTPRequestHandler, directory=str(directory.parent)
@@ -357,11 +358,12 @@ def test_restart_closes_the_terminal_and_starts_the_new_connector(
 ) -> None:
     base, directory = assets
     (directory / "MT5ConnectorEA.ex5").write_bytes(b"v1.0.7")
-    (directory / "checksums.sha256").write_text(
+    # Releases are built on Windows, so the real checksum list has CRLF line endings.
+    (directory / "checksums.sha256").write_bytes(
         "".join(
-            f"{hashlib.sha256((directory / n).read_bytes()).hexdigest()}  {n}\n"
+            f"{hashlib.sha256((directory / n).read_bytes()).hexdigest()}  {n}\r\n"
             for n in FILES
-        )
+        ).encode()
     )
     home = tmp_path / "home"
     prefix = home / ".mt5"
@@ -416,10 +418,10 @@ def serve_scripts(directory: Path) -> None:
     """The release also carries the setup script the update file downloads and runs."""
     shutil.copy(SCRIPT, directory / "setup-connector.sh")
     lines = "".join(
-        f"{hashlib.sha256((directory / n).read_bytes()).hexdigest()}  {n}\n"
+        f"{hashlib.sha256((directory / n).read_bytes()).hexdigest()}  {n}\r\n"
         for n in (*FILES, "setup-connector.sh")
     )
-    (directory / "checksums.sha256").write_text(lines)
+    (directory / "checksums.sha256").write_bytes(lines.encode())
 
 
 def run_update_file(

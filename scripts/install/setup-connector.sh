@@ -433,6 +433,7 @@ run_update() {
   local pf pr data file asset build status g_pf g_pr was failed=0 state refusals started=""
   : > "$plan"
   fetch checksums.sha256 "$WORK/checksums.sha256"
+tr -d '\r' < "$WORK/checksums.sha256" > "$WORK/checksums.lf" && mv "$WORK/checksums.lf" "$WORK/checksums.sha256"  # releases are built on Windows: CRLF
   for plat in mt5 mt4; do
     PLATFORM="$plat"; set_platform
     if [ -n "$DATA_DIR_OVERRIDE" ]; then
@@ -551,6 +552,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/connector-setup.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 fetch() { curl -fsSL --proto '=https,http' --retry 2 --max-time 120 -o "$2" "$ASSET_BASE/$1" || fail "download failed ($1). Check your internet connection and try again."; }
 fetch checksums.sha256 "$WORK/checksums.sha256"
+tr -d '\r' < "$WORK/checksums.sha256" > "$WORK/checksums.lf" && mv "$WORK/checksums.lf" "$WORK/checksums.sha256"  # releases are built on Windows: CRLF
 fetch "$EA_FILE" "$WORK/$EA_FILE"
 expected="$(sed -n "s/^\([0-9a-f]\{64\}\)  $EA_FILE\$/\1/p" "$WORK/checksums.sha256")"
 [ "$(printf '%s\n' "$expected" | grep -c .)" = 1 ] || fail "the release checksum list has no single entry for the EA."
