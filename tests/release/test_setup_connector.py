@@ -12,7 +12,8 @@ import shutil
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -313,3 +314,233 @@ def test_no_terminal_found(tmp_path: Path, assets: tuple[str, Path]) -> None:
     result = run(home, base)
     assert result.returncode == 1
     assert "no MetaTrader 5 found" in result.stderr
+
+
+# ---- No MetaTrader yet: the offer to install it -------------------------------------------------
+
+FAKE_CURL = r"""#!/bin/bash
+# MetaQuotes downloads come from fixtures; everything else goes to the real curl.
+ORIGINAL_ARGS=("$@"); out=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in -o) out="$2"; shift 2 ;; https://download.mql5.com/*) url="$1"; shift ;; *) shift ;; esac
+done
+if [ -z "$url" ]; then exec "$REAL_CURL" "${ORIGINAL_ARGS[@]}"; fi
+echo "$url" >> "$HOME/mq-downloads.log"
+cp "$FIXTURES/$(basename "$url")" "$out"
+"""
+
+FAKE_WINE = r"""#!/bin/bash
+# Stands in for Wine: the MetaQuotes installer creates the terminal, the terminal its data folder.
+echo "wine $*" >> "$HOME/wine.log"
+case "$1" in
+  ./mt5setup.exe)
+    install="$WINEPREFIX/drive_c/Program Files/MetaTrader 5"
+    mkdir -p "$install"; : > "$install/terminal64.exe" ;;
+  terminal64.exe)
+    data="$WINEPREFIX/drive_c/users/trader/AppData/Roaming/MetaQuotes/Terminal/D0E8209F77C8CF37AD8BF550E51FF075"
+    mkdir -p "$data/MQL5/Experts" "$data/config"
+    { printf '\377\376'; printf 'C:\\Program Files\\MetaTrader 5' | iconv -f UTF-8 -t UTF-16LE; } > "$data/origin.txt" ;;
+esac
+exit 0
+"""
+
+
+def interactive(
+    home: Path,
+    base: str,
+    answers: bytes,
+    path: str,
+    before_enter: Callable[[], None] | None = None,
+    timeout: float = 30,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, str]:
+    """Runs the setup on a terminal (pty) so it may ask questions; returns exit code and output."""
+    import pty
+    import select
+
+    config = {
+        "platform": "mt5",
+        "ingest_url": "https://ingest.example.test/v1/mt/connectors/abc",
+        "connector_id": "11111111-2222-3333-4444-555555555555",
+        "connector_secret": SECRET,
+        "secret_version": 4,
+    }
+    env = {
+        "PATH": path,
+        "HOME": str(home),
+        "TMPDIR": str(home),
+        "CONNECTOR_SETUP": base64.b64encode(
+            json.dumps(config).encode()
+        ).decode(),
+        "CONNECTOR_RELEASE_TAG": TAG,
+        "CONNECTOR_ASSET_BASE": base,
+        "REAL_CURL": shutil.which("curl") or "curl",
+        "FIXTURES": str(home.parent / "mq"),
+        **(extra_env or {}),
+    }
+    primary, secondary = pty.openpty()
+    process = subprocess.Popen(
+        ["bash", str(SCRIPT), "--no-restart"],
+        stdin=secondary,
+        stdout=secondary,
+        stderr=secondary,
+        env=env,
+        close_fds=True,
+    )
+    os.close(secondary)
+    output = b""
+    pending = answers
+    while True:
+        ready, _, _ = select.select([primary], [], [], timeout)
+        if not ready:
+            process.kill()
+            break
+        try:
+            chunk = os.read(primary, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        output += chunk
+        # Answer each question once it is on screen.
+        if pending and (
+            output.rstrip().endswith(b"[Y/n]")
+            or output.rstrip().endswith(b"press Enter here.")
+        ):
+            if before_enter and output.rstrip().endswith(b"press Enter here."):
+                before_enter()  # the trader logs in before pressing Enter
+            line, _, pending = pending.partition(b"\n")
+            os.write(primary, line + b"\n")
+    code = process.wait(timeout=timeout)
+    os.close(primary)
+    text = output.decode(errors="replace")
+    assert SECRET not in text
+    return code, text
+
+
+@pytest.fixture
+def fake_tools(tmp_path: Path) -> str:
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    curl = tools / "curl"
+    curl.write_text(FAKE_CURL)
+    (tools / "wine").write_text(FAKE_WINE)
+    (tools / "wineboot").write_text("#!/bin/bash\nexit 0\n")
+    for tool in tools.iterdir():
+        tool.chmod(0o755)
+    fixtures = tmp_path / "mq"
+    fixtures.mkdir()
+    (fixtures / "mt5setup.exe").write_bytes(b"MZ" + b"\0" * 2_000_000)
+    return f"{tools}:{os.environ['PATH']}"
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="Linux install path")
+def test_not_found_offers_install_and_continues(
+    tmp_path: Path, assets: tuple[str, Path], fake_tools: str
+) -> None:
+    base, directory = assets
+    home = tmp_path / "home"
+    home.mkdir()
+    code, out = interactive(home, base, b"\n\n", fake_tools)
+    assert code == 0, out
+    assert (
+        "MetaTrader 5 isn't installed on this computer. Download and install it now? [Y/n]"
+        in out
+    )
+    assert "answer n, install your broker's version" in out
+    assert (home / "mq-downloads.log").read_text().splitlines() == [
+        "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
+    ]
+    wine = (home / "wine.log").read_text().splitlines()
+    assert wine == ["wine ./mt5setup.exe", "wine terminal64.exe"]
+    data = next((home / ".mt5").rglob("MQL5/Experts")).parent.parent
+    assert (data / "MQL5/Experts/MT5ConnectorEA.ex5").read_bytes() == (
+        directory / "MT5ConnectorEA.ex5"
+    ).read_bytes()
+    [chart] = charts_with_connector(data / "MQL5/Profiles/Charts/Default")
+    assert f"ConnectorSecret={SECRET}" in read_utf16(chart)
+
+
+def test_not_found_answer_no_keeps_message(
+    tmp_path: Path, assets: tuple[str, Path], fake_tools: str
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    home.mkdir()
+    code, out = interactive(home, base, b"n\n", fake_tools)
+    assert code == 1
+    assert "no MetaTrader 5 found" in out
+    assert not (home / "mq-downloads.log").exists()
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="Linux install path")
+def test_not_found_refuses_a_download_that_is_not_an_installer(
+    tmp_path: Path, assets: tuple[str, Path], fake_tools: str
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    home.mkdir()
+    (tmp_path / "mq/mt5setup.exe").write_bytes(b"<html>" + b"\0" * 2_000_000)
+    code, out = interactive(home, base, b"y\n", fake_tools)
+    assert code == 1
+    assert "not a Windows program" in out
+    assert not (home / "wine.log").exists()
+    assert not list(home.glob("metatrader-install.*"))
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin"
+    or os.environ.get("CONNECTOR_REAL_METAQUOTES") != "1",
+    reason="downloads and installs the real MetaTrader 5 for macOS (CI runner only)",
+)
+def test_macos_installs_real_metatrader(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    """The real MetaQuotes package: download, signature check, install, first start, attach.
+
+    Only Apple's Installer window is replaced: `open -W <pkg>` runs `sudo installer` the way a trader
+    clicks through it. The app itself starts through the real `open`.
+    """
+    base, directory = assets
+    home = Path.home()  # apps started by `open` use the real home
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "open").write_text(
+        "#!/bin/bash\n"
+        'if [ "$1" = -W ]; then echo "installer $2" >> "$OPEN_LOG"; '
+        'exec sudo installer -pkg "$2" -target /; fi\n'
+        'echo "open $*" >> "$OPEN_LOG"; exec /usr/bin/open "$@"\n'
+    )
+    (tools / "open").chmod(0o755)
+    open_log = tmp_path / "open.log"
+    prefix = (
+        home / "Library/Application Support/net.metaquotes.wine.metatrader5"
+    )
+
+    def wait_for_data_folder() -> None:
+        deadline = time.time() + 600
+        while time.time() < deadline:
+            if list(prefix.glob("drive_c/Program Files/*/MQL5/Experts")):
+                return
+            time.sleep(5)
+        raise AssertionError("MetaTrader 5 did not create its data folder")
+
+    code, out = interactive(
+        home,
+        base,
+        b"y\n\n",
+        f"{tools}:{os.environ['PATH']}",
+        before_enter=wait_for_data_folder,
+        timeout=1200,
+        extra_env={"OPEN_LOG": str(open_log)},
+    )
+    print(out)
+    print(open_log.read_text())
+    assert code == 0, out
+    assert "Downloading MetaTrader5.pkg.zip from MetaQuotes" in out
+    assert "installer " in open_log.read_text()
+    assert "open -a MetaTrader 5" in open_log.read_text()
+    [experts] = prefix.glob("drive_c/Program Files/*/MQL5/Experts")
+    assert (experts / "MT5ConnectorEA.ex5").read_bytes() == (
+        directory / "MT5ConnectorEA.ex5"
+    ).read_bytes()

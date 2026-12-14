@@ -1,0 +1,165 @@
+name: EA setup with the real MetaTrader installers
+
+# Proves the "MetaTrader isn't installed" path against MetaQuotes' real downloads, and the one-step
+# setup against a real terminal on Windows. No trading account and no real connector secret are used.
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - scripts/install/setup-connector.*
+      - scripts/install/installer-core.ps1
+      - .github/workflows/ea-setup-real-installers.yml
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Published release whose EA the Windows run installs (for example v1.0.7)"
+        required: false
+        default: v1.0.6
+        type: string
+      setup_file_b64:
+        description: "Optional: base64 of a generated metatrader-connector-setup.cmd (placeholder secret, origin http://127.0.0.1:8765) to run on Windows"
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  macos-install:
+    name: macOS - download, verify, install and attach (real MetaTrader 5)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: uv sync --all-extras --dev
+      - name: Install through the setup script's own prompt
+        env:
+          CONNECTOR_REAL_METAQUOTES: '1'
+        run: uv run pytest tests/release/test_setup_connector.py -k test_macos_installs_real_metatrader -q -rP -s
+      - name: Evidence
+        if: always()
+        run: |
+          pkgutil --pkgs | grep -i metaquotes || true
+          ls -la /Applications | grep -i metatrader || true
+          find "$HOME/Library/Application Support/net.metaquotes.wine.metatrader5/drive_c/Program Files" -maxdepth 3 -name '*.ex5' -o -maxdepth 3 -name 'terminal64.exe' 2>/dev/null | head
+
+  windows-real-terminal:
+    name: Windows - MetaQuotes signature and one-step setup on a real terminal
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.release_tag || 'v1.0.6' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Real MetaQuotes download passes the installer checks (PowerShell 7 and 5.1)
+        shell: pwsh
+        run: |
+          . ./scripts/install/setup-connector.ps1
+          $stage = New-ConnectorPrivateStage
+          $exe = Join-Path $stage 'mt5setup.exe'
+          Invoke-WebRequest -UseBasicParsing -Uri (Get-ConnectorMetaQuotesUri 'mt5') -OutFile $exe
+          Assert-ConnectorMetaQuotesInstaller $exe 'MetaTrader 5'
+          (Get-AuthenticodeSignature $exe).SignerCertificate.Subject
+          powershell -NoProfile -Command ". ./scripts/install/setup-connector.ps1; Assert-ConnectorMetaQuotesInstaller '$exe' 'MetaTrader 5'; 'Windows PowerShell 5.1: verified'"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # CI stand-in for the trader clicking through the wizard.
+          Start-Process -FilePath $exe -ArgumentList '/auto' -Wait
+          "MT5_SETUP_STAGE=$stage" >> $env:GITHUB_ENV
+      - name: First start creates the data folder
+        shell: pwsh
+        run: |
+          . ./scripts/install/setup-connector.ps1
+          $exe = Find-ConnectorInstalledTerminal (Get-ConnectorNames 'mt5')
+          "terminal: $exe"
+          if (-not $exe) { throw 'MetaTrader 5 was not installed.' }
+          if (@(Get-Process terminal64 -ErrorAction SilentlyContinue).Count -eq 0) { Start-Process $exe }
+          $deadline = (Get-Date).AddMinutes(5)
+          do {
+            Start-Sleep 5
+            $data = Find-ConnectorDataDirectory 'mt5' @(([IO.Path]::Combine($env:APPDATA, 'MetaQuotes', 'Terminal'))) @($env:ProgramFiles)
+          } until ($data -or (Get-Date) -gt $deadline)
+          "data: $data"
+          if (-not $data) { throw 'No data folder.' }
+      - name: One-step setup closes, attaches, restarts (terminal running)
+        shell: powershell
+        run: |
+          # A syntactically valid connector that staging rejects: proves the transport, not an account.
+          $config = '{"platform":"mt5","ingest_url":"https://api-staging.finatic.dev/v1/mt/connectors/00000000-0000-4000-8000-000000000000","connector_id":"00000000-0000-4000-8000-000000000000","connector_secret":"ci-placeholder-secret-0000000000","secret_version":1}'
+          $env:CONNECTOR_SETUP = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($config))
+          $env:CONNECTOR_RELEASE_TAG = $env:RELEASE_TAG
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install/setup-connector.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Evidence
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process terminal64 -ErrorAction SilentlyContinue | Select-Object Id, Path, MainWindowHandle, MainWindowTitle, SessionId
+          $root = [IO.Path]::Combine($env:APPDATA, 'MetaQuotes', 'Terminal')
+          Get-ChildItem $root -Recurse -Include *.ex5 -ErrorAction SilentlyContinue | Select-Object FullName, Length
+          foreach ($log in Get-ChildItem $root -Recurse -Filter *.log -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'MQL5\\Logs' }) {
+            "== $($log.FullName)"; Get-Content $log.FullName -Encoding Unicode | Select-Object -Last 25
+          }
+          foreach ($chart in Get-ChildItem $root -Recurse -Filter *.chr -ErrorAction SilentlyContinue) {
+            $text = Get-Content $chart.FullName -Encoding Unicode -Raw
+            if ($text -match 'ConnectorEA') { "== $($chart.FullName)"; ($text -split "`r?`n" | Where-Object { $_ -match '^(name|path|expertmode|symbol)=' }) }
+          }
+          Get-Content ([IO.Path]::Combine($root, '*', 'config', 'common.ini')) -Encoding Unicode -ErrorAction SilentlyContinue | Select-String -Pattern '^\[Experts\]|^Enabled='
+
+  windows-setup-file:
+    name: Windows - the downloaded setup file (.cmd) end to end
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.setup_file_b64 != ''
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+      SETUP_FILE_B64: ${{ github.event.inputs.setup_file_b64 }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: MetaTrader 5 installed and started once (CI stand-in for the trader)
+        shell: pwsh
+        run: |
+          . ./scripts/install/setup-connector.ps1
+          $stage = New-ConnectorPrivateStage
+          $exe = Join-Path $stage 'mt5setup.exe'
+          Invoke-WebRequest -UseBasicParsing -Uri (Get-ConnectorMetaQuotesUri 'mt5') -OutFile $exe
+          Assert-ConnectorMetaQuotesInstaller $exe 'MetaTrader 5'
+          Start-Process -FilePath $exe -ArgumentList '/auto' -Wait
+          $terminal = Find-ConnectorInstalledTerminal (Get-ConnectorNames 'mt5')
+          if (@(Get-Process terminal64 -ErrorAction SilentlyContinue).Count -eq 0) { Start-Process $terminal }
+          $deadline = (Get-Date).AddMinutes(5)
+          do { Start-Sleep 5; $data = Find-ConnectorDataDirectory 'mt5' @(([IO.Path]::Combine($env:APPDATA, 'MetaQuotes', 'Terminal'))) @($env:ProgramFiles) } until ($data -or (Get-Date) -gt $deadline)
+          if (-not $data) { throw 'No data folder.' }
+      - name: Serve the release assets the way the connect site does (/downloads/ea/asset/<tag>/<name>)
+        shell: pwsh
+        run: |
+          $dir = New-Item -ItemType Directory -Force "site/downloads/ea/asset/$env:RELEASE_TAG"
+          foreach ($name in 'checksums.sha256', 'setup-connector.ps1', 'installer-core.ps1', 'MT5ConnectorEA.ex5') {
+            Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/${{ github.repository }}/releases/download/$env:RELEASE_TAG/$name" -OutFile (Join-Path $dir $name)
+          }
+          Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', 'site' -WindowStyle Hidden
+          Start-Sleep 2
+      - name: Save the setup file to Downloads (as the browser does)
+        shell: pwsh
+        run: |
+          $downloads = New-Item -ItemType Directory -Force (Join-Path $env:USERPROFILE 'Downloads')
+          [IO.File]::WriteAllBytes((Join-Path $downloads 'metatrader-connector-setup.cmd'), [Convert]::FromBase64String($env:SETUP_FILE_B64))
+      - name: Open the setup file (cmd.exe)
+        shell: cmd
+        run: |
+          cmd /c "%USERPROFILE%\Downloads\metatrader-connector-setup.cmd" < NUL
+          if exist "%USERPROFILE%\Downloads\metatrader-connector-setup.cmd" (echo SETUP FILE STILL PRESENT & exit /b 1) else (echo The setup file deleted itself.)
+      - name: Evidence (EA start line and first requests)
+        if: always()
+        shell: pwsh
+        run: |
+          Start-Sleep 60
+          Get-Process terminal64 -ErrorAction SilentlyContinue | Select-Object Id, Path
+          $root = [IO.Path]::Combine($env:APPDATA, 'MetaQuotes', 'Terminal')
+          foreach ($log in Get-ChildItem $root -Recurse -Filter *.log -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'MQL5\\Logs' }) {
+            "== $($log.Name)"; Get-Content $log.FullName -Encoding Unicode | Select-String -Pattern 'Connector|transport|HTTP|status|error' | Select-Object -Last 30
+          }

@@ -15,6 +15,26 @@ with `installer-core.ps1` on Windows, `setup-connector.sh` elsewhere), checks th
 
 ## What the setup script does
 
+0. If no MetaTrader of the right platform is found and the setup runs in a console, it asks
+   "MetaTrader 5 (or 4) isn't installed on this computer. Download and install it now? [Y/n]", after
+   telling the trader that a broker-branded MetaTrader is installed by answering n, installing the
+   broker's build and running the setup file again. Without a console (or with `--yes`) it stops with
+   the "No MetaTrader found" message as before. On yes it downloads the **official MetaQuotes
+   installer from MetaQuotes' own URLs** (`https://download.mql5.com/cdn/web/metaquotes.software.corp/...`;
+   never re-hosted by us) and checks it before it runs:
+   - Windows: `mt5setup.exe` / `mt4setup.exe`; size, PE header and a valid Authenticode signature
+     whose subject is `O=MetaQuotes...`. The installer runs with its own wizard (the trader accepts the
+     MetaQuotes licence there).
+   - macOS: `MetaTrader5.pkg.zip` / `MetaTrader4.pkg.zip`; zip type, size, and `pkgutil
+     --check-signature` must report an Apple-issued `Developer ID Installer: MetaQuotes` certificate.
+     The package opens in Apple's Installer.
+   - Linux with Wine already installed: `mt5setup.exe` / `mt4setup.exe` (size and PE header) runs in
+     `~/.mt5` / `~/.mt4`, which is what MetaQuotes' script does after installing Wine. Linux without
+     Wine: MT5 runs MetaQuotes' official `mt5linux.sh` (checked to be the MetaQuotes script that
+     installs from the same URL; it asks for the sudo password to install Wine). MetaQuotes publishes
+     no MT4 Linux script, so MT4 without Wine asks the trader to install Wine first.
+   It then starts the terminal, asks the trader to log in to the broker account and press Enter,
+   waits for the terminal's data folder, and continues below.
 1. Finds the terminal data folder of the right platform. Windows: `%APPDATA%\MetaQuotes\Terminal\<id>`
    and portable installs under Program Files. macOS: the MetaTrader app's Wine prefix
    (`~/Library/Application Support/net.metaquotes.wine.metatrader5` or `...metatrader4`) and CrossOver
@@ -47,12 +67,19 @@ The hosted build always uses WinINet and still requires its RunnerToken; the cus
 
 ## Remaining manual steps
 
-- The trader must have installed MetaTrader and logged in to the trading account once.
+- Without MetaTrader: the trader answers the install question, clicks through the MetaQuotes
+  installer, logs in to the broker account and presses Enter. With a broker-branded MetaTrader the
+  trader installs that build first.
+- Logging in to the trading account (once; the terminal remembers it when "Save password" is ticked).
 - If the terminal does not save the password, the trader logs in again after the restart.
 - macOS/Linux: one Terminal command (browsers do not mark downloaded scripts executable).
 - Windows may show a SmartScreen or browser "keep file" prompt for the downloaded `.cmd`.
 
 ## Tests
+
+- Not-found prompt: `test_not_found_*` (shell script on a pty, MetaQuotes download and Wine stubbed)
+  and the matching PowerShell tests; the macOS CI job also downloads the real MetaQuotes package and
+  checks its signature.
 
 - `tests/release/test_setup_connector.py`: the shell script against synthetic Wine prefixes; CI runs it
   on Ubuntu and on macOS with the stock bash 3.2 and BSD tools.
