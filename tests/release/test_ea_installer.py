@@ -41,9 +41,15 @@ def bundle(root: Path, tag: str = "v1.0.5", fault: str = "") -> Path:
             if fault == "duplicate-provenance":
                 data += f"release_tag={tag}\n"
         (directory / name).write_bytes(data.encode())
+    names = ASSETS
+    if fault == "extra-asset":
+        # Newer releases also carry the one-step setup scripts; they must not break installs.
+        names = (*ASSETS, "setup-connector.sh", "setup-connector.ps1")
+        for name in names[len(ASSETS) :]:
+            (directory / name).write_bytes(f"synthetic {name} {tag}\n".encode())
     lines = [
         f"{hashlib.sha256((directory / name).read_bytes()).hexdigest()}  {name}"
-        for name in ASSETS
+        for name in names
     ]
     if fault == "duplicate-manifest":
         lines.append(lines[0])
@@ -69,7 +75,7 @@ def bundle(root: Path, tag: str = "v1.0.5", fault: str = "") -> Path:
                 f"releases/download/{tag}/{name}"
             ),
         }
-        for name in (*ASSETS, "checksums.sha256")
+        for name in (*names, "checksums.sha256")
     ]
     if fault == "duplicate-asset":
         assets[-1] = assets[0]
@@ -652,3 +658,20 @@ def test_non_windows_entrypoint_refuses_before_network(tmp_path: Path) -> None:
     )
     assert result.returncode != 0
     assert "Connector installer refused or failed" in result.stderr
+
+
+@pytest.mark.parametrize("platform", ["MT4", "MT5"])
+def test_extra_release_assets_are_ignored(
+    tmp_path: Path, platform: str
+) -> None:
+    fixtures = tmp_path / "fixtures"
+    release = bundle(fixtures, fault="extra-asset")
+    data, target = terminal(tmp_path, platform)
+    result = run_installer(fixtures, data, platform)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["action"] == "installed"
+    assert target.read_bytes() == (release / target.name).read_bytes()
+    evidence = receipt(result)
+    assert evidence["failure"] is None, evidence
+    # Only the assets this installer needs are downloaded.
+    assert evidence["downloads"] == 11, evidence

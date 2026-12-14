@@ -36,14 +36,10 @@ bool     g_runnerStandby = false;
 datetime g_lastStandbyHeartbeat = 0;
 #define CONNECTOR_STANDBY_HEARTBEAT_SECONDS 60
 
-#ifdef CONNECTOR_HOSTED_BUILD
-// ---- Hosted build: MT5ConnectorEAHosted.mq5 defines CONNECTOR_HOSTED_BUILD and includes this file.
-// It runs only on hosted cloud terminals started by the provisioner:
-// - HTTP goes through WinINet instead of WebRequest, so the terminal needs no WebRequest
-//   allow-list. The terminal must allow DLL imports ([Experts] AllowDllImport=1).
-// - RunnerToken is required (the single-runner token the provisioner registered).
-// - Market Watch stays empty: a symbol is selected only for an order and released afterwards.
-//   The terminal itself refuses to hide symbols with open positions/orders or an open chart.
+// ---- Direct HTTP transport (both builds).
+// WinINet instead of WebRequest: no WebRequest allow-list entry and any port. It needs DLL imports
+// allowed for this EA. The customer build uses it whenever DLL imports are allowed (the installer
+// enables that for this EA only) and falls back to WebRequest otherwise. The hosted build always uses it.
 #import "wininet.dll"
 long InternetOpenW(string agent, uint accessType, string proxy, string proxyBypass, uint flags);
 long InternetConnectW(long internet, string server, ushort port, string user, string password, uint service, uint flags, long context);
@@ -54,24 +50,32 @@ int  InternetReadFile(long file, uchar &buffer[], uint toRead, uint &read);
 int  InternetSetOptionW(long internet, uint option, uint &buffer, uint bufferLength);
 int  InternetCloseHandle(long internet);
 #import
-#define HOSTED_INTERNET_OPEN_TYPE_PRECONFIG 0
-#define HOSTED_INTERNET_SERVICE_HTTP 3
-#define HOSTED_INTERNET_FLAG_SECURE 0x00800000
-#define HOSTED_INTERNET_FLAG_RELOAD 0x80000000
-#define HOSTED_INTERNET_FLAG_NO_CACHE_WRITE 0x04000000
-#define HOSTED_INTERNET_FLAG_KEEP_CONNECTION 0x00400000
-#define HOSTED_INTERNET_FLAG_NO_COOKIES 0x00080000
-#define HOSTED_HTTP_QUERY_STATUS_CODE 19
-#define HOSTED_HTTP_QUERY_FLAG_NUMBER 0x20000000
-#define HOSTED_INTERNET_OPTION_CONNECT_TIMEOUT 2
-#define HOSTED_INTERNET_OPTION_SEND_TIMEOUT 5
-#define HOSTED_INTERNET_OPTION_RECEIVE_TIMEOUT 6
-#define HOSTED_MARKET_WATCH_TRIM_SECONDS 300
-long     g_hostedInternet = 0;  // one WinINet session per EA, reused (keeps TLS connections alive)
-datetime g_hostedLastMarketWatchTrim = 0;
+#define CONNECTOR_INET_OPEN_TYPE_PRECONFIG 0
+#define CONNECTOR_INET_SERVICE_HTTP 3
+#define CONNECTOR_INET_FLAG_SECURE 0x00800000
+#define CONNECTOR_INET_FLAG_RELOAD 0x80000000
+#define CONNECTOR_INET_FLAG_NO_CACHE_WRITE 0x04000000
+#define CONNECTOR_INET_FLAG_KEEP_CONNECTION 0x00400000
+#define CONNECTOR_INET_FLAG_NO_COOKIES 0x00080000
+#define CONNECTOR_HTTP_QUERY_STATUS_CODE 19
+#define CONNECTOR_HTTP_QUERY_FLAG_NUMBER 0x20000000
+#define CONNECTOR_INET_OPTION_CONNECT_TIMEOUT 2
+#define CONNECTOR_INET_OPTION_SEND_TIMEOUT 5
+#define CONNECTOR_INET_OPTION_RECEIVE_TIMEOUT 6
+long     g_directInternet = 0;  // one WinINet session per EA, reused (keeps TLS connections alive)
+
+// User-Agent of the direct (WinINet) transport.
+string connectorUserAgent()
+  {
+#ifdef CONNECTOR_HOSTED_BUILD
+   return("Connector/" + CONNECTOR_VERSION + " (hosted)");
+#else
+   return("Connector/" + CONNECTOR_VERSION);
+#endif
+  }
 
 // POSTs body to url through WinINet. Returns the HTTP status, or -1 when no response arrived.
-int connectorHostedHttpPost(string url, string headers, int timeoutMs, uchar &body[], uchar &response[])
+int connectorDirectHttpPost(string url, string headers, int timeoutMs, uchar &body[], uchar &response[])
   {
    ArrayResize(response, 0);
    bool secure = (StringFind(url, "https://") == 0);
@@ -90,43 +94,43 @@ int connectorHostedHttpPost(string url, string headers, int timeoutMs, uchar &bo
       host = StringSubstr(hostPort, 0, colon);
       port = (ushort)StringToInteger(StringSubstr(hostPort, colon + 1));
      }
-   if(g_hostedInternet == 0)
+   if(g_directInternet == 0)
      {
-      g_hostedInternet = InternetOpenW("Connector/" + CONNECTOR_VERSION + " (hosted)", HOSTED_INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
-      if(g_hostedInternet == 0)
+      g_directInternet = InternetOpenW(connectorUserAgent(), CONNECTOR_INET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+      if(g_directInternet == 0)
         {
-         Print("Connector hosted HTTP: InternetOpen failed");
+         Print("Connector HTTP: InternetOpen failed");
          return(-1);
         }
       uint timeout = (uint)timeoutMs;
-      InternetSetOptionW(g_hostedInternet, HOSTED_INTERNET_OPTION_CONNECT_TIMEOUT, timeout, 4);
-      InternetSetOptionW(g_hostedInternet, HOSTED_INTERNET_OPTION_SEND_TIMEOUT, timeout, 4);
-      InternetSetOptionW(g_hostedInternet, HOSTED_INTERNET_OPTION_RECEIVE_TIMEOUT, timeout, 4);
+      InternetSetOptionW(g_directInternet, CONNECTOR_INET_OPTION_CONNECT_TIMEOUT, timeout, 4);
+      InternetSetOptionW(g_directInternet, CONNECTOR_INET_OPTION_SEND_TIMEOUT, timeout, 4);
+      InternetSetOptionW(g_directInternet, CONNECTOR_INET_OPTION_RECEIVE_TIMEOUT, timeout, 4);
      }
-   long connection = InternetConnectW(g_hostedInternet, host, port, NULL, NULL, HOSTED_INTERNET_SERVICE_HTTP, 0, 0);
+   long connection = InternetConnectW(g_directInternet, host, port, NULL, NULL, CONNECTOR_INET_SERVICE_HTTP, 0, 0);
    if(connection == 0)
      {
-      Print("Connector hosted HTTP: InternetConnect failed");
+      Print("Connector HTTP: InternetConnect failed");
       return(-1);
      }
-   uint flags = HOSTED_INTERNET_FLAG_RELOAD | HOSTED_INTERNET_FLAG_NO_CACHE_WRITE |
-                HOSTED_INTERNET_FLAG_KEEP_CONNECTION | HOSTED_INTERNET_FLAG_NO_COOKIES;
+   uint flags = CONNECTOR_INET_FLAG_RELOAD | CONNECTOR_INET_FLAG_NO_CACHE_WRITE |
+                CONNECTOR_INET_FLAG_KEEP_CONNECTION | CONNECTOR_INET_FLAG_NO_COOKIES;
    if(secure)
-      flags |= HOSTED_INTERNET_FLAG_SECURE;
+      flags |= CONNECTOR_INET_FLAG_SECURE;
    long request = HttpOpenRequestW(connection, "POST", path, "HTTP/1.1", NULL, 0, flags, 0);
    if(request == 0)
      {
-      Print("Connector hosted HTTP: HttpOpenRequest failed");
+      Print("Connector HTTP: HttpOpenRequest failed");
       InternetCloseHandle(connection);
       return(-1);
      }
    int statusCode = -1;
    if(HttpSendRequestW(request, headers, (uint)StringLen(headers), body, (uint)ArraySize(body)) == 0)
-      Print("Connector hosted HTTP: HttpSendRequest failed");
+      Print("Connector HTTP: HttpSendRequest failed");
    else
      {
       uint status = 0, statusLength = 4, index = 0;
-      if(HttpQueryInfoW(request, HOSTED_HTTP_QUERY_STATUS_CODE | HOSTED_HTTP_QUERY_FLAG_NUMBER, status, statusLength, index) != 0)
+      if(HttpQueryInfoW(request, CONNECTOR_HTTP_QUERY_STATUS_CODE | CONNECTOR_HTTP_QUERY_FLAG_NUMBER, status, statusLength, index) != 0)
          statusCode = (int)status;
       uchar chunk[];
       ArrayResize(chunk, 8192);
@@ -142,6 +146,19 @@ int connectorHostedHttpPost(string url, string headers, int timeoutMs, uchar &bo
    InternetCloseHandle(connection);
    return(statusCode);
   }
+
+bool     g_directHttp = false;  // true: WinINet transport; false: WebRequest
+
+#ifdef CONNECTOR_HOSTED_BUILD
+// ---- Hosted build: MT5ConnectorEAHosted.mq5 defines CONNECTOR_HOSTED_BUILD and includes this file.
+// It runs only on hosted cloud terminals started by the provisioner:
+// - HTTP always goes through the direct transport above, so the terminal needs no WebRequest
+//   allow-list. The terminal must allow DLL imports ([Experts] AllowDllImport=1).
+// - RunnerToken is required (the single-runner token the provisioner registered).
+// - Market Watch stays empty: a symbol is selected only for an order and released afterwards.
+//   The terminal itself refuses to hide symbols with open positions/orders or an open chart.
+#define HOSTED_MARKET_WATCH_TRIM_SECONDS 300
+datetime g_hostedLastMarketWatchTrim = 0;
 
 // Hides every Market Watch symbol the terminal lets go of. The terminal keeps the chart symbol and
 // symbols with open positions or pending orders, which is exactly what the connector still needs.
@@ -189,6 +206,9 @@ int OnInit()
       return(INIT_PARAMETERS_INCORRECT);
      }
    connectorHostedTrimMarketWatch();
+   g_directHttp = true;
+#else
+   g_directHttp = (MQLInfoInteger(MQL_DLLS_ALLOWED) != 0);
 #endif
    g_ingestBaseUrl = connectorTrimBaseUrl(IngestUrl);
    g_sequenceStateKey = legacySequencePrefix() + ConnectorId;
@@ -199,7 +219,8 @@ int OnInit()
 #ifdef CONNECTOR_HOSTED_BUILD
    Print("MT5 Connector v1.0.6 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #else
-   Print("MT5 Connector v1.0.6: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.6: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
+         " transport=", (g_directHttp ? "direct" : "webrequest"));
 #endif
    return(INIT_SUCCEEDED);
   }
@@ -1679,22 +1700,29 @@ int connectorPostMinimalRouteAttempt(
 
    uchar  responseData[];
    ResetLastError();
-#ifdef CONNECTOR_HOSTED_BUILD
-   int httpCode = connectorHostedHttpPost(requestUrl, httpHeaders, 12000, postData, responseData);
-   if(httpCode == -1)
+   int httpCode = -1;
+   if(g_directHttp)
      {
-      Print("Connector hosted HTTP failed route=", routeSuffix);
-      return(-1);
+      httpCode = connectorDirectHttpPost(requestUrl, httpHeaders, 12000, postData, responseData);
+      if(httpCode == -1)
+        {
+         Print("Connector HTTP failed route=", routeSuffix);
+         return(-1);
+        }
      }
-#else
-   string responseHeaders;
-   int httpCode = WebRequest("POST", requestUrl, httpHeaders, 12000, postData, responseData, responseHeaders);
-   if(httpCode == -1)
+   else
      {
-      Print("Connector WebRequest failed route=", routeSuffix, " err=", GetLastError());
-      return(-1);
+      string responseHeaders;
+      httpCode = WebRequest("POST", requestUrl, httpHeaders, 12000, postData, responseData, responseHeaders);
+      if(httpCode == -1)
+        {
+         int lastErrorCode = GetLastError();
+         Print("Connector WebRequest failed route=", routeSuffix, " err=", lastErrorCode);
+         if(lastErrorCode == 4014)
+            Print("Connector err 4014: allow DLL imports for this EA (Common tab), or add the ingest URL under Tools > Options > Expert Advisors.");
+         return(-1);
+        }
      }
-#endif
    responseText = CharArrayToString(responseData, 0, WHOLE_ARRAY, CP_UTF8);
    return(httpCode);
   }

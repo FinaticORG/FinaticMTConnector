@@ -32,7 +32,7 @@ jobs:
           CONNECTOR_TEST_POWERSHELL: powershell
         run: |
           $PSVersionTable | ConvertTo-Json -Compress
-          uv run pytest tests/release/test_ea_installer.py tests/release/test_white_label.py -q -rP -o junit_logging=all --junitxml=installer-results.xml
+          uv run pytest tests/release/test_ea_installer.py tests/release/test_setup_connector_ps.py tests/release/test_white_label.py -q -rP -o junit_logging=all --junitxml=installer-results.xml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Exercise PowerShell 7 entrypoint
         if: matrix.shell == 'pwsh'
@@ -41,10 +41,32 @@ jobs:
           CONNECTOR_TEST_POWERSHELL: pwsh
         run: |
           $PSVersionTable | ConvertTo-Json -Compress
-          uv run pytest tests/release/test_ea_installer.py tests/release/test_white_label.py -q -rP -o junit_logging=all --junitxml=installer-results.xml
+          uv run pytest tests/release/test_ea_installer.py tests/release/test_setup_connector_ps.py tests/release/test_white_label.py -q -rP -o junit_logging=all --junitxml=installer-results.xml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: installer-fixtures-${{ matrix.shell }}
           path: installer-results.xml
+
+  posix-setup:
+    # One-step setup for MetaTrader under Wine: bash 3.2 + BSD tools on macOS, GNU tools on Linux.
+    name: macOS/Linux setup fixtures (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: uv sync --all-extras --dev
+      - name: Run setup fixtures with the system bash
+        run: |
+          bash --version | head -n1
+          uv run pytest tests/release/test_setup_connector.py -q -rP

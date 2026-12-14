@@ -1,4 +1,4 @@
-# Internal implementation. Customer entrypoint: install-ea.ps1 (Windows only).
+# Internal implementation. Customer entrypoints: setup-connector.ps1 (one-step setup) and install-ea.ps1 (EA file only). Windows only.
 Set-StrictMode -Version Latest
 $script:Assets = @(
   'MT4ConnectorEA.ex4', 'MT5ConnectorEA.ex5',
@@ -78,14 +78,21 @@ function Get-ConnectorRelease([string]$Tag, [string]$Directory) {
   if ($obj.type -cne 'commit' -or $obj.sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Unresolved release commit.' }
   $commit = $obj.sha
   $names = @($script:Assets) + @('checksums.sha256')
+  # Releases may carry more assets than this installer needs (for example the one-step setup scripts).
+  # Every asset must still be well formed and canonical; only the required ones are downloaded.
   $seen = @{}
-  if (@($release.assets).Count -ne $names.Count) { throw 'Unexpected release asset set.' }
   foreach ($asset in $release.assets) {
     $name = [string]$asset.name
-    if ($name -cnotin $names -or $seen.ContainsKey($name) -or $asset.size -le 0 -or $asset.size -gt 20971520) { throw 'Invalid release asset.' }
+    if ($name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9.-]*$' -or $seen.ContainsKey($name) -or $asset.size -le 0 -or $asset.size -gt 20971520) { throw 'Invalid release asset.' }
     $seen[$name] = $true
     $expectedUrl = "$($script:Repository.Replace('api.github.com/repos', 'github.com'))/releases/download/$Tag/$name"
     if ($asset.browser_download_url -cne $expectedUrl) { throw 'Noncanonical asset URL.' }
+  }
+  if (@($names | Where-Object { $seen.ContainsKey($_) }).Count -ne $names.Count) { throw 'Unexpected release asset set.' }
+  foreach ($asset in $release.assets) {
+    $name = [string]$asset.name
+    if ($name -cnotin $names) { continue }
+    $expectedUrl = "$($script:Repository.Replace('api.github.com/repos', 'github.com'))/releases/download/$Tag/$name"
     $out = Join-Path $Directory $name
     # GitHub redirects to its asset CDN. Never execute a downloaded file here.
     Invoke-WebRequest -UseBasicParsing -Uri $expectedUrl -OutFile $out -TimeoutSec 120 -ErrorAction Stop | Out-Null
@@ -97,10 +104,10 @@ function Get-ConnectorRelease([string]$Tag, [string]$Directory) {
   foreach ($line in [IO.File]::ReadAllLines((Join-Path $Directory 'checksums.sha256'))) {
     if ($line -cnotmatch '^([0-9a-f]{64})  ([A-Za-z0-9.-]+)$') { throw 'Invalid checksum manifest.' }
     $hash = $Matches[1]; $name = $Matches[2]
-    if ($name -cnotin $script:Assets -or $hashes.ContainsKey($name)) { throw 'Invalid checksum asset.' }
+    if ($name -ceq 'checksums.sha256' -or -not $seen.ContainsKey($name) -or $hashes.ContainsKey($name)) { throw 'Invalid checksum asset.' }
     $hashes[$name] = $hash
   }
-  if ($hashes.Count -ne $script:Assets.Count) { throw 'Incomplete checksum manifest.' }
+  if (@($script:Assets | Where-Object { $hashes.ContainsKey($_) }).Count -ne $script:Assets.Count) { throw 'Incomplete checksum manifest.' }
   foreach ($name in $script:Assets) {
     if ((Get-ConnectorHash (Join-Path $Directory $name)) -cne $hashes[$name]) { throw 'Checksum mismatch.' }
   }

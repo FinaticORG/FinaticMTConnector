@@ -1,0 +1,63 @@
+# One-step connector setup (Windows, macOS, Linux)
+
+The connect page generates one setup file in the browser for the trader's computer. It holds the
+connector settings (IngestUrl, ConnectorId, ConnectorSecret, SecretVersion) and the release tag,
+never puts them in a URL, and deletes itself after a successful run.
+
+| OS | File | How the trader runs it |
+| --- | --- | --- |
+| Windows | `metatrader-connector-setup.cmd` | Open the downloaded file |
+| macOS (MetaTrader app) | `metatrader-connector-setup.sh` | `bash ~/Downloads/metatrader-connector-setup.sh` in Terminal |
+| Linux (Wine) | `metatrader-connector-setup.sh` | same command |
+
+The file downloads `checksums.sha256` and the setup script of that release (`setup-connector.ps1`
+with `installer-core.ps1` on Windows, `setup-connector.sh` elsewhere), checks their SHA-256 and runs it.
+
+## What the setup script does
+
+1. Finds the terminal data folder of the right platform. Windows: `%APPDATA%\MetaQuotes\Terminal\<id>`
+   and portable installs under Program Files. macOS: the MetaTrader app's Wine prefix
+   (`~/Library/Application Support/net.metaquotes.wine.metatrader5` or `...metatrader4`) and CrossOver
+   bottles. Linux: `$WINEPREFIX`, `~/.mt5`, `~/.mt4`, `~/.wine`, `~/.local/share/wineprefixes/*`,
+   PlayOnLinux and Bottles prefixes. With several, the one whose logs changed last wins
+   (`--data-dir` / `-DataDirectory` overrides).
+2. Closes that terminal gracefully (Windows: CloseMainWindow; macOS: AppleScript quit; Linux:
+   `wine taskkill` without /F, only processes of that Wine prefix). It asks the trader to close it if it
+   does not exit within 45 seconds. The terminal rewrites its chart profile on exit, so the chart must
+   be written while it is closed.
+3. Downloads the EA of the pinned release, verifies it against the release checksums (Windows: the
+   full `installer-core.ps1` release verification), and puts it in `MQL5/Experts` or `MQL4/Experts`.
+   A different existing EA file is kept as a `.connector-backup-*` file.
+4. Attaches the EA to a chart of the terminal's last profile, copied from one of the trader's own
+   charts (so the symbol exists at that broker) without that chart's EA. Inputs are filled in.
+   DLL imports and algo trading are allowed **for this EA only** (MT5 `expertmode=5`, MT4 `flags=279`).
+   A rerun replaces the earlier connector chart instead of adding a second one.
+5. Switches the Algo Trading button on (`[Experts] Enabled=1`). The terminal-wide
+   "Allow DLL imports" option and the WebRequest allow-list are not touched.
+6. Starts the terminal again and waits for the EA's start line. `transport=direct` means it talks to
+   the ingest URL through WinINet (no WebRequest allow-list needed). `transport=webrequest` means DLL
+   imports were refused for the EA; the script then tells the trader to tick "Allow DLL imports".
+
+## Connectivity
+
+The EA uses the WinINet transport whenever DLL imports are allowed for it (`MQL_DLLS_ALLOWED`), and
+falls back to WebRequest otherwise. WinINet needs no allow-list entry and works with any port. On
+macOS and Linux the terminal runs under Wine, whose WinINet implementation carries the same requests.
+The hosted build always uses WinINet and still requires its RunnerToken; the customer build does not.
+
+## Remaining manual steps
+
+- The trader must have installed MetaTrader and logged in to the trading account once.
+- If the terminal does not save the password, the trader logs in again after the restart.
+- macOS/Linux: one Terminal command (browsers do not mark downloaded scripts executable).
+- Windows may show a SmartScreen or browser "keep file" prompt for the downloaded `.cmd`.
+
+## Tests
+
+- `tests/release/test_setup_connector.py`: the shell script against synthetic Wine prefixes; CI runs it
+  on Ubuntu and on macOS with the stock bash 3.2 and BSD tools.
+- `tests/release/test_setup_connector_ps.py`: profile, ini and selection logic of the PowerShell script
+  (Windows PowerShell 5.1 and PowerShell 7 on Windows CI).
+- Live check: MT5 build 6411 under Wine with a demo account and staging ingest. With the terminal-wide
+  DLL option off and no allow-list entry, the setup script closed the running terminal, attached the
+  EA, restarted it, the EA logged `transport=direct` and the connector reached `LIVE_DATA`.

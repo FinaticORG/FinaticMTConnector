@@ -376,7 +376,7 @@ jobs:
         run: |
           $releaseNotesPath = "$env:GITHUB_WORKSPACE\$env:DIST_DIRECTORY\release-notes.md"
           $tagName = "${{ steps.release-tag.outputs.release_tag }}"
-          $changelogItems = "Neutral EA names, settings and logs; Windows installer included."
+          $changelogItems = "Neutral EA names, settings and logs; one-step setup for Windows, macOS and Linux (no WebRequest allow-list when DLL imports are allowed for the EA)."
           @"
           ## MT Connector $tagName
 
@@ -410,6 +410,8 @@ jobs:
           $distDirectory = "$env:GITHUB_WORKSPACE\$env:DIST_DIRECTORY"
           Copy-Item "scripts/install/install-ea.ps1" "$distDirectory\install-ea.ps1"
           Copy-Item "scripts/install/installer-core.ps1" "$distDirectory\installer-core.ps1"
+          Copy-Item "scripts/install/setup-connector.ps1" "$distDirectory\setup-connector.ps1"
+          Copy-Item "scripts/install/setup-connector.sh" "$distDirectory\setup-connector.sh"
           . "scripts/release/white_label_guards.ps1"
           Assert-WhiteLabelBundle -Directory $distDirectory
 
@@ -428,7 +430,9 @@ jobs:
             "build-provenance.txt",
             "release-notes.md",
             "install-ea.ps1",
-            "installer-core.ps1"
+            "installer-core.ps1",
+            "setup-connector.ps1",
+            "setup-connector.sh"
           )
           $checksumLines = $assetNames | ForEach-Object {
             $publishedPath = Join-Path $distDirectory $_
@@ -479,3 +483,5 @@ jobs:
 
             ${{ env.DIST_DIRECTORY }}/install-ea.ps1
             ${{ env.DIST_DIRECTORY }}/installer-core.ps1
+            ${{ env.DIST_DIRECTORY }}/setup-connector.ps1
+            ${{ env.DIST_DIRECTORY }}/setup-connector.sh
