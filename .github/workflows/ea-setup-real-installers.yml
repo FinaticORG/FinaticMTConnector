@@ -143,6 +143,21 @@ jobs:
           }
           Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', 'site' -WindowStyle Hidden
           Start-Sleep 2
+      - name: A failed setup keeps the file and exits 1
+        shell: pwsh
+        run: |
+          # Same file, but its downloads point at a closed port, so the setup fails before any change.
+          $downloads = New-Item -ItemType Directory -Force (Join-Path $env:USERPROFILE 'Downloads')
+          $file = Join-Path $downloads 'metatrader-connector-setup.cmd'
+          $text = [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($env:SETUP_FILE_B64))
+          [IO.File]::WriteAllText($file, $text.Replace('127.0.0.1:8765', '127.0.0.1:8799'), [Text.Encoding]::ASCII)
+          cmd /c "`"$file`" < NUL"
+          $code = $LASTEXITCODE
+          "Failed setup exit code: $code"
+          if ($code -ne 1) { throw "Expected exit code 1, got $code." }
+          if (-not (Test-Path -LiteralPath $file)) { throw 'A failed setup deleted the setup file.' }
+          Remove-Item -LiteralPath $file
+          exit 0  # the expected exit code 1 must not fail this step
       - name: Save the setup file to Downloads (as the browser does)
         shell: pwsh
         run: |
@@ -151,8 +166,15 @@ jobs:
       - name: Open the setup file (cmd.exe)
         shell: cmd
         run: |
-          cmd /c "%USERPROFILE%\Downloads\metatrader-connector-setup.cmd" < NUL
+          cmd /c "%USERPROFILE%\Downloads\metatrader-connector-setup.cmd" < NUL > "%RUNNER_TEMP%\setup-output.txt" 2>&1
+          set rc=%errorlevel%
+          type "%RUNNER_TEMP%\setup-output.txt"
+          echo Setup file exit code: %rc%
+          if not "%rc%"=="0" exit /b 1
+          findstr /c:"cannot be found" "%RUNNER_TEMP%\setup-output.txt" >nul && (echo cmd.exe lost the batch file while running it & exit /b 1)
           if exist "%USERPROFILE%\Downloads\metatrader-connector-setup.cmd" (echo SETUP FILE STILL PRESENT & exit /b 1) else (echo The setup file deleted itself.)
+          rem findstr leaves errorlevel 1 when nothing matched; every check above passed.
+          exit /b 0
       - name: Evidence (EA start line and first requests)
         if: always()
         shell: pwsh
