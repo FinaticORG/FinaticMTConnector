@@ -490,6 +490,8 @@ string connectorBuildSnapshotInnerPayload()
       double priceOpen = PositionGetDouble(POSITION_PRICE_OPEN);
       double stopLoss = PositionGetDouble(POSITION_SL);
       double takeProfit = PositionGetDouble(POSITION_TP);
+      double priceCurrent = PositionGetDouble(POSITION_PRICE_CURRENT);
+      double positionProfit = PositionGetDouble(POSITION_PROFIT);
       long sideType = (long)PositionGetInteger(POSITION_TYPE);
       string side = (sideType == POSITION_TYPE_SELL) ? "sell" : "buy";
       datetime openTime = (datetime)PositionGetInteger(POSITION_TIME);
@@ -501,6 +503,8 @@ string connectorBuildSnapshotInnerPayload()
          ",\"price_open\":" + DoubleToString(priceOpen, 5) +
          ",\"stop_loss\":" + DoubleToString(stopLoss, 5) +
          ",\"take_profit\":" + DoubleToString(takeProfit, 5) +
+         ",\"price_current\":" + DoubleToString(priceCurrent, 5) +
+         ",\"profit\":" + DoubleToString(positionProfit, 2) +
          ",\"side\":\"" + side +
          "\",\"login\":\"" + login + "\"}";
      }
