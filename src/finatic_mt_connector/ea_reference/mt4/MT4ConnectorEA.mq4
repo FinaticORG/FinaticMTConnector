@@ -510,6 +510,8 @@ string connectorBuildSnapshotInnerPayload()
             ",\"price_open\":" + DoubleToString(OrderOpenPrice(), 5) +
             ",\"stop_loss\":" + DoubleToString(OrderStopLoss(), 5) +
             ",\"take_profit\":" + DoubleToString(OrderTakeProfit(), 5) +
+            ",\"price_current\":" + DoubleToString(OrderClosePrice(), 5) +
+            ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
             ",\"side\":\"" + side +
             "\",\"login\":\"" + login + "\"}";
          if(StringLen(ordersJson) > 1)

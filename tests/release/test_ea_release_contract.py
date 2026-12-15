@@ -476,3 +476,19 @@ def test_dry_run_never_touches_a_release() -> None:
     dry_run_guard = "github.event.inputs.dry_run != 'true'"
     assert dry_run_guard in workflow[refuse_step : refuse_step + 200]
     assert dry_run_guard in workflow[release_step : release_step + 200]
+
+
+def test_position_rows_carry_current_price_and_profit() -> None:
+    root = MT4_SOURCE.parent.parent
+    sources = {
+        "mt4": (MT4_SOURCE, root / "mt4/FinaticMT4SyncEA.mq4"),
+        "mt5": (MT5_SOURCE, root / "mt5/FinaticMT5SyncEA.mq5"),
+    }
+    for platform, paths in sources.items():
+        for path in paths:
+            source = path.read_text(encoding="utf-8")
+            assert '\\"price_current\\":' in source, path
+            assert '\\"profit\\":' in source, path
+            if platform == "mt5":
+                assert "PositionGetDouble(POSITION_PRICE_CURRENT)" in source
+                assert "PositionGetDouble(POSITION_PROFIT)" in source
