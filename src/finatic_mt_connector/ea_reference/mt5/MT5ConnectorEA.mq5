@@ -1,15 +1,15 @@
-#property version   "1.09"
+#property version   "1.10"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT5 Connector v1.0.9 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.10 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT5 Connector v1.0.9 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.10 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT5 Connector v1.0.9 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.10 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.9"
+#define CONNECTOR_VERSION "1.0.10"
 
 input string Platform = "mt5";
 input string ConnectorId = "";
@@ -238,9 +238,9 @@ int OnInit()
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
 #ifdef CONNECTOR_HOSTED_BUILD
-   Print("MT5 Connector v1.0.9 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.10 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #else
-   Print("MT5 Connector v1.0.9: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
+   Print("MT5 Connector v1.0.10: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
          " transport=", (g_directHttp ? "direct" : "webrequest"));
 #endif
    return(INIT_SUCCEEDED);
@@ -570,15 +570,30 @@ void connectorPushSnapshot()
       connectorDrainPendingCommands(responseBody);
   }
 
+string connectorDealTimeUtcIso(ulong dealTicket)
+  {
+   // A deal that was just added may not be in the history cache yet, so HistoryDealSelect can miss it.
+   // Load the recent history and retry briefly. If it still cannot be read, use the trade-server clock
+   // now (the same server wall clock DEAL_TIME is in) so the conversion to UTC is identical.
+   for(int attempt = 0; attempt < 5; attempt++)
+     {
+      if(HistoryDealSelect(dealTicket))
+         return(connectorUtcIso((datetime)HistoryDealGetInteger(dealTicket, DEAL_TIME)));
+      datetime nowServer = TimeTradeServer();
+      if(HistorySelect(nowServer - 86400, nowServer + 86400) && HistoryDealSelect(dealTicket))
+         return(connectorUtcIso((datetime)HistoryDealGetInteger(dealTicket, DEAL_TIME)));
+      Sleep(40);
+     }
+   return(connectorUtcIso(TimeTradeServer()));
+  }
+
 string connectorBuildTransactionEventJson(const MqlTradeTransaction& trans)
   {
    string login = IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN));
    if(trans.type == TRADE_TRANSACTION_DEAL_ADD)
      {
       string symbol = connectorJsonEscape(trans.symbol);
-      string dealTime = "";
-      if(HistoryDealSelect(trans.deal))
-         dealTime = connectorUtcIso((datetime)HistoryDealGetInteger(trans.deal, DEAL_TIME));
+      string dealTime = connectorDealTimeUtcIso(trans.deal);
       return(
          "{\"event_type\":\"order.fill\",\"payload\":{\"deal_id\":\"" + IntegerToString((long)trans.deal) +
          "\",\"order_id\":\"" + IntegerToString((long)trans.order) +

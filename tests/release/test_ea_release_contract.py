@@ -43,8 +43,9 @@ def _project_version() -> str:
 
 
 def _property_version(version: str) -> str:
+    # major.(minor*100+patch, at least two digits): numerically increasing (1.0.9 -> 1.09, 1.0.10 -> 1.10, 1.1.0 -> 1.100).
     major, minor, patch = version.split(".")
-    return f"{major}.{minor}{patch}"
+    return f"{major}.{int(minor) * 100 + int(patch):02d}"
 
 
 def test_ea_version_markers_match_package_version() -> None:

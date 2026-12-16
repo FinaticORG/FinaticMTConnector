@@ -85,7 +85,7 @@ jobs:
           }
 
           $versionParts = $projectVersion.Split(".")
-          $propertyVersion = "$($versionParts[0]).$($versionParts[1])$($versionParts[2])"
+          $propertyVersion = ("{0}.{1:D2}" -f $versionParts[0], ([int]$versionParts[1] * 100 + [int]$versionParts[2]))
           $sources = @(
             @{ Platform = "MT4"; Path = $env:MT4_SOURCE_PATH },
             @{ Platform = "MT5"; Path = $env:MT5_SOURCE_PATH }

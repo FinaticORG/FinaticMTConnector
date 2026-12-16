@@ -25,7 +25,7 @@ function Assert-EaVersionMarkers {
 
   $sourceText = Get-Content $SourcePath -Raw
   $versionParts = $VersionValue.Split('.')
-  $propertyVersion = "$($versionParts[0]).$($versionParts[1])$($versionParts[2])"
+  $propertyVersion = ("{0}.{1:D2}" -f $versionParts[0], ([int]$versionParts[1] * 100 + [int]$versionParts[2]))
   if ($sourceText -notmatch [regex]::Escape("#property version   `"$propertyVersion`"")) {
     throw "$Platform #property version does not match $VersionValue."
   }
