@@ -1,15 +1,15 @@
-#property version   "1.10"
+#property version   "1.11"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT5 Connector v1.0.10 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.11 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT5 Connector v1.0.10 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.11 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT5 Connector v1.0.10 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.11 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.10"
+#define CONNECTOR_VERSION "1.0.11"
 
 input string Platform = "mt5";
 input string ConnectorId = "";
@@ -238,9 +238,9 @@ int OnInit()
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
 #ifdef CONNECTOR_HOSTED_BUILD
-   Print("MT5 Connector v1.0.10 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.11 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #else
-   Print("MT5 Connector v1.0.10: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
+   Print("MT5 Connector v1.0.11: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
          " transport=", (g_directHttp ? "direct" : "webrequest"));
 #endif
    return(INIT_SUCCEEDED);
@@ -1228,12 +1228,49 @@ bool connectorExtractJsonBoolField(string jsonObjectText, string fieldName, bool
    return(defaultValue);
   }
 
+// Fill evidence for a market order's command result. MqlTradeResult.price is 0 under market execution
+// at many brokers, so the price falls back to the deal's DEAL_PRICE (read from history, retried briefly
+// like connectorDealTimeUtcIso). Nothing is invented: no price means no fields, and the server then
+// waits for the fill event instead.
+string connectorMarketFillEvidenceJson(const MqlTradeResult& tradeResult)
+  {
+   double fillPrice = tradeResult.price;
+   if(fillPrice <= 0.0 && tradeResult.deal > 0)
+     {
+      for(int attempt = 0; attempt < 5 && fillPrice <= 0.0; attempt++)
+        {
+         bool selected = HistoryDealSelect(tradeResult.deal);
+         if(!selected)
+           {
+            datetime nowServer = TimeTradeServer();
+            selected = HistorySelect(nowServer - 86400, nowServer + 86400) && HistoryDealSelect(tradeResult.deal);
+           }
+         if(selected)
+            fillPrice = HistoryDealGetDouble(tradeResult.deal, DEAL_PRICE);
+         else
+            Sleep(40);
+        }
+     }
+   if(fillPrice <= 0.0)
+      return("");
+   string dealTime = (tradeResult.deal > 0)
+      ? connectorDealTimeUtcIso(tradeResult.deal)
+      : connectorUtcIso(TimeTradeServer());
+   string evidence =
+      ",\"fill_price\":" + DoubleToString(fillPrice, 5) +
+      ",\"executed_at\":\"" + dealTime + "\"";
+   if(tradeResult.deal > 0)
+      evidence += ",\"deal_id\":\"" + IntegerToString((long)tradeResult.deal) + "\"";
+   return(evidence);
+  }
+
 void connectorPostCommandResultDetailed(
    string commandIdentifier,
    bool accepted,
    long ticket,
    uint retcode,
-   string commentText
+   string commentText,
+   string extraEaResultJson = ""
   )
   {
    string escapedComment = connectorJsonEscape(commentText);
@@ -1244,6 +1281,7 @@ void connectorPostCommandResultDetailed(
    if(ticket > 0)
       eaResult += ",\"ticket\":" + IntegerToString(ticket) +
                   ",\"order_id\":\"" + IntegerToString(ticket) + "\"";
+   eaResult += extraEaResultJson;
    eaResult += "}";
    string acceptedLiteral = accepted ? "true" : "false";
    string innerPayload =
@@ -1389,7 +1427,8 @@ void connectorExecutePlaceOrderCommand(string commandObject)
       );
       return;
      }
-   connectorPostCommandResultDetailed(commandIdentifier, true, ticket, tradeResult.retcode, tradeResult.comment);
+   string fillEvidence = (orderTypeValue == "market") ? connectorMarketFillEvidenceJson(tradeResult) : "";
+   connectorPostCommandResultDetailed(commandIdentifier, true, ticket, tradeResult.retcode, tradeResult.comment, fillEvidence);
   }
 
 void connectorExecuteCancelOrderCommand(string commandObject)
