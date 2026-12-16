@@ -1,4 +1,4 @@
-#property version   "1.010"
+#property version   "1.10"
 #ifdef CONNECTOR_HOSTED_BUILD
 #property description "MT4 Connector v1.0.10 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
