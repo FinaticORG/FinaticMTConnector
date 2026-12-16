@@ -354,3 +354,16 @@ def test_snapshot_account_contract_documents_trade_mode() -> None:
     (account,) = default_snapshot_payload()["accounts"]
     assert account["trade_mode"] in {"demo", "contest", "real"}
     assert account["server"]
+
+
+def test_mt5_fill_time_survives_a_history_miss() -> None:
+    """A just-added deal can be missing from the history cache: retry, then fall back to the
+    trade-server clock converted exactly like DEAL_TIME, never an empty time."""
+    source = (REF / "mt5/MT5ConnectorEA.mq5").read_text(encoding="utf-8")
+    helper = source[source.index("string connectorDealTimeUtcIso") :]
+    helper = helper[: helper.index("\n  }\n")]
+    assert "for(int attempt = 0; attempt < 5; attempt++)" in helper
+    assert "HistorySelect(" in helper
+    assert "return(connectorUtcIso(TimeTradeServer()));" in helper
+    assert "string dealTime = connectorDealTimeUtcIso(trans.deal);" in source
+    assert 'string dealTime = "";' not in source
