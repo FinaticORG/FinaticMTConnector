@@ -153,6 +153,15 @@ def _without_utc_time_edits(body: str) -> str:
     )
 
 
+def _without_fill_evidence_edit(body: str) -> str:
+    """Undo the documented market-ACK edit (fill_price/executed_at from the trade result) so the
+    rest of the MT5 place executor can still be compared byte for byte with the sync EA."""
+    body = re.sub(r"\n[^\n]*string fillEvidence = [^\n]*", "", body)
+    return body.replace(
+        ", tradeResult.comment, fillEvidence);", ", tradeResult.comment);"
+    )
+
+
 @pytest.mark.parametrize(("platform", "ea", "core", "legacy"), EAS)
 def test_executors_and_json_helpers_are_unchanged_from_legacy(
     platform: str, ea: Path, core: Path, legacy: Path
@@ -171,6 +180,9 @@ def test_executors_and_json_helpers_are_unchanged_from_legacy(
             assert _without_utc_time_edits(
                 new[name]
             ) == _without_utc_time_edits(old[name]), name
+            continue
+        if name == "finaticExecutePlaceOrderCommand" and platform == "mt5":
+            assert new[name] == _without_fill_evidence_edit(old[name]), name
             continue
         assert new[name] == old[name], name
 
@@ -367,3 +379,21 @@ def test_mt5_fill_time_survives_a_history_miss() -> None:
     assert "return(connectorUtcIso(TimeTradeServer()));" in helper
     assert "string dealTime = connectorDealTimeUtcIso(trans.deal);" in source
     assert 'string dealTime = "";' not in source
+
+
+def test_mt5_market_ack_carries_fill_price_and_time() -> None:
+    """MqlTradeResult.price is 0 under market execution at many brokers: the market command
+    result falls back to the deal's DEAL_PRICE and sends fill_price + executed_at, and sends
+    nothing (never an invented price) when neither is known."""
+    source = (REF / "mt5/MT5ConnectorEA.mq5").read_text(encoding="utf-8")
+    helper = source[source.index("string connectorMarketFillEvidenceJson") :]
+    helper = helper[: helper.index("\n  }\n")]
+    assert "double fillPrice = tradeResult.price;" in helper
+    assert "HistoryDealGetDouble(tradeResult.deal, DEAL_PRICE)" in helper
+    assert 'if(fillPrice <= 0.0)\n      return("");' in helper
+    assert '\\"fill_price\\":' in helper
+    assert '\\"executed_at\\":' in helper
+    assert (
+        'string fillEvidence = (orderTypeValue == "market") ? '
+        "connectorMarketFillEvidenceJson(tradeResult)" in source
+    )
