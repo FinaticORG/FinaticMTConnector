@@ -157,7 +157,9 @@ def _without_fill_evidence_edit(body: str) -> str:
     """Undo the documented market-ACK edit (fill_price/executed_at from the trade result) so the
     rest of the MT5 place executor can still be compared byte for byte with the sync EA."""
     body = re.sub(r"\n[^\n]*string fillEvidence = [^\n]*", "", body)
-    return body.replace(", tradeResult.comment, fillEvidence);", ", tradeResult.comment);")
+    return body.replace(
+        ", tradeResult.comment, fillEvidence);", ", tradeResult.comment);"
+    )
 
 
 @pytest.mark.parametrize(("platform", "ea", "core", "legacy"), EAS)
