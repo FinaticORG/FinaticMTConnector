@@ -1,15 +1,15 @@
-#property version   "1.11"
+#property version   "1.12"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT5 Connector v1.0.11 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.12 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT5 Connector v1.0.11 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.12 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT5 Connector v1.0.11 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.12 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.11"
+#define CONNECTOR_VERSION "1.0.12"
 
 input string Platform = "mt5";
 input string ConnectorId = "";
@@ -238,9 +238,9 @@ int OnInit()
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
 #ifdef CONNECTOR_HOSTED_BUILD
-   Print("MT5 Connector v1.0.11 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.12 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #else
-   Print("MT5 Connector v1.0.11: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
+   Print("MT5 Connector v1.0.12: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
          " transport=", (g_directHttp ? "direct" : "webrequest"));
 #endif
    return(INIT_SUCCEEDED);
@@ -1431,6 +1431,97 @@ void connectorExecutePlaceOrderCommand(string commandObject)
    connectorPostCommandResultDetailed(commandIdentifier, true, ticket, tradeResult.retcode, tradeResult.comment, fillEvidence);
   }
 
+// Close one position by ticket (full or partial volume). Works on hedging and
+// netting accounts: the closing deal names the position it reduces, so it is
+// never an opposite order that opens a new position.
+void connectorExecuteClosePositionCommand(string commandObject)
+  {
+   string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+   string payloadObject = connectorExtractJsonObjectField(commandObject, "payload");
+   if(StringLen(commandIdentifier) < 1 || StringLen(payloadObject) < 2)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "missing command_id or payload");
+      return;
+     }
+   string positionIdText = connectorExtractJsonStringField(payloadObject, "position_id");
+   long positionTicket = StringToInteger(positionIdText);
+   double closeLots = connectorExtractJsonDoubleField(payloadObject, "volume", 0.0);
+   if(positionTicket <= 0 || closeLots <= 0.0)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "invalid close payload (position_id and volume required)");
+      return;
+     }
+   if(!PositionSelectByTicket((ulong)positionTicket))
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, positionTicket, 0, "position not found (already closed)");
+      return;
+     }
+   string symbolValue = PositionGetString(POSITION_SYMBOL);
+   double positionLots = PositionGetDouble(POSITION_VOLUME);
+   ENUM_POSITION_TYPE positionType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+   if(closeLots > positionLots + 0.0000001)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, positionTicket, 0,
+         "volume exceeds the position size (" + DoubleToString(positionLots, 2) + ")");
+      return;
+     }
+   string actionValue = connectorExtractJsonStringField(payloadObject, "action");
+   string closingAction = (positionType == POSITION_TYPE_BUY) ? "sell" : "buy";
+   if(StringLen(actionValue) > 0 && actionValue != closingAction)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, positionTicket, 0, "action does not close this position");
+      return;
+     }
+   string requestedSymbol = connectorExtractJsonStringField(payloadObject, "symbol");
+   if(StringLen(requestedSymbol) > 0 && requestedSymbol != symbolValue)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, positionTicket, 0, "symbol does not match the position");
+      return;
+     }
+   connectorWaitForQuote(symbolValue);
+
+   MqlTradeRequest tradeRequest;
+   MqlTradeResult tradeResult;
+   ZeroMemory(tradeRequest);
+   ZeroMemory(tradeResult);
+   tradeRequest.action = TRADE_ACTION_DEAL;
+   tradeRequest.position = (ulong)positionTicket;
+   tradeRequest.symbol = symbolValue;
+   tradeRequest.volume = closeLots;
+   tradeRequest.deviation = 20;
+   tradeRequest.magic = CONNECTOR_EA_MAGIC;
+   tradeRequest.type = (positionType == POSITION_TYPE_BUY) ? ORDER_TYPE_SELL : ORDER_TYPE_BUY;
+   tradeRequest.price = connectorNormalizeMt5Price(
+      symbolValue,
+      (positionType == POSITION_TYPE_BUY)
+         ? SymbolInfoDouble(symbolValue, SYMBOL_BID)
+         : SymbolInfoDouble(symbolValue, SYMBOL_ASK)
+   );
+   tradeRequest.type_filling = connectorResolveMt5FillingMode(symbolValue);
+
+   ResetLastError();
+   bool sent = OrderSend(tradeRequest, tradeResult);
+   long ticket = (long)tradeResult.order;
+   if(ticket <= 0)
+      ticket = (long)tradeResult.deal;
+   if(!sent || (tradeResult.retcode != TRADE_RETCODE_DONE && tradeResult.retcode != TRADE_RETCODE_DONE_PARTIAL))
+     {
+      string failureComment = tradeResult.comment;
+      if(StringLen(failureComment) < 1)
+         failureComment = "close failed";
+      connectorPostCommandResultDetailed(
+         commandIdentifier,
+         false,
+         ticket,
+         tradeResult.retcode != 0 ? tradeResult.retcode : (uint)GetLastError(),
+         failureComment
+      );
+      return;
+     }
+   string fillEvidence = connectorMarketFillEvidenceJson(tradeResult);
+   connectorPostCommandResultDetailed(commandIdentifier, true, ticket, tradeResult.retcode, tradeResult.comment, fillEvidence);
+  }
+
 void connectorExecuteCancelOrderCommand(string commandObject)
   {
    string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
@@ -1617,6 +1708,8 @@ void connectorDrainPendingCommands(string heartbeatResponseBody)
          connectorExecuteSyncHistoryCommand(commandObject);
       else if(commandKind == "place_order")
          connectorExecutePlaceOrderCommand(commandObject);
+      else if(commandKind == "close_position")
+         connectorExecuteClosePositionCommand(commandObject);
       else if(commandKind == "cancel_order")
          connectorExecuteCancelOrderCommand(commandObject);
       else if(commandKind == "modify_order")

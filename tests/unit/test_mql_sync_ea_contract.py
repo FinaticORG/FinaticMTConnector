@@ -397,3 +397,21 @@ def test_mt5_market_ack_carries_fill_price_and_time() -> None:
         'string fillEvidence = (orderTypeValue == "market") ? '
         "connectorMarketFillEvidenceJson(tradeResult)" in source
     )
+
+
+def test_mt5_close_position_command_closes_by_ticket() -> None:
+    """close_position reduces one position by ticket (hedging and netting), refuses a gone
+    ticket or an oversize volume clearly, and reports the fill like a market order."""
+    source = (REF / "mt5/MT5ConnectorEA.mq5").read_text(encoding="utf-8")
+    assert 'commandKind == "close_position"' in source
+    body = source[source.index("void connectorExecuteClosePositionCommand") :]
+    body = body[: body.index("\n  }\n")]
+    assert "PositionSelectByTicket((ulong)positionTicket)" in body
+    assert "position not found (already closed)" in body
+    assert "volume exceeds the position size" in body
+    assert "tradeRequest.action = TRADE_ACTION_DEAL;" in body
+    assert "tradeRequest.position = (ulong)positionTicket;" in body
+    assert "ORDER_TYPE_SELL : ORDER_TYPE_BUY" in body
+    assert "connectorMarketFillEvidenceJson(tradeResult)" in body
+    # An opposite order without the position field would open a new position.
+    assert "TRADE_ACTION_PENDING" not in body
