@@ -1,15 +1,15 @@
-#property version   "1.12"
+#property version   "1.13"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT5 Connector v1.0.12 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.13 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT5 Connector v1.0.12 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.13 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT5 Connector v1.0.12 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.13 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.12"
+#define CONNECTOR_VERSION "1.0.13"
 
 input string Platform = "mt5";
 input string ConnectorId = "";
@@ -238,9 +238,9 @@ int OnInit()
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
 #ifdef CONNECTOR_HOSTED_BUILD
-   Print("MT5 Connector v1.0.12 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.13 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #else
-   Print("MT5 Connector v1.0.12: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
+   Print("MT5 Connector v1.0.13: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
          " transport=", (g_directHttp ? "direct" : "webrequest"));
 #endif
    return(INIT_SUCCEEDED);
@@ -1678,6 +1678,98 @@ void connectorExecuteModifyOrderCommand(string commandObject)
    connectorPostCommandResultDetailed(commandIdentifier, true, orderTicket, tradeResult.retcode, tradeResult.comment);
   }
 
+// get_bars (1.0.13): finished-or-forming candles for one symbol and timeframe over a UTC
+// range, read from the terminal's own history (CopyRates). Times go back raw (trade-server
+// wall clock) with the server and UTC clocks so Core converts; nothing is sent to the
+// broker and no order path is touched. Capped per call; `truncated` + the last bar time
+// let the caller page.
+ENUM_TIMEFRAMES connectorTimeframeFromName(string name)
+  {
+   if(name == "M1")  return(PERIOD_M1);
+   if(name == "M5")  return(PERIOD_M5);
+   if(name == "M15") return(PERIOD_M15);
+   if(name == "M30") return(PERIOD_M30);
+   if(name == "H1")  return(PERIOD_H1);
+   if(name == "H4")  return(PERIOD_H4);
+   if(name == "D1")  return(PERIOD_D1);
+   return(PERIOD_CURRENT);
+  }
+
+void connectorExecuteGetBarsCommand(string commandObject)
+  {
+   string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+   string payloadObject = connectorExtractJsonObjectField(commandObject, "payload");
+   if(StringLen(commandIdentifier) < 1 || StringLen(payloadObject) < 2)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "missing command_id or payload");
+      return;
+     }
+   string barSymbol = connectorExtractJsonStringField(payloadObject, "symbol");
+   string timeframeName = connectorExtractJsonStringField(payloadObject, "timeframe");
+   int fromUtc = connectorExtractJsonIntField(payloadObject, "from_ts", 0);
+   int toUtc = connectorExtractJsonIntField(payloadObject, "to_ts", 0);
+   int maxBars = connectorExtractJsonIntField(payloadObject, "max_bars", 500);
+   ENUM_TIMEFRAMES timeframe = connectorTimeframeFromName(timeframeName);
+   if(StringLen(barSymbol) < 1 || timeframe == PERIOD_CURRENT || fromUtc <= 0 || toUtc <= fromUtc)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "invalid get_bars payload (symbol, timeframe, from_ts, to_ts)");
+      return;
+     }
+   if(maxBars < 1)
+      maxBars = 1;
+   if(maxBars > 1000)
+      maxBars = 1000;
+   if(!SymbolSelect(barSymbol, true))
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "symbol not available on this account");
+      return;
+     }
+   long offsetSeconds = connectorServerUtcOffsetSeconds();
+   datetime fromServer = (datetime)((long)fromUtc + offsetSeconds);
+   datetime toServer = (datetime)((long)toUtc + offsetSeconds);
+   MqlRates rates[];
+   int copied = -1;
+   // Terminals load history lazily: a few short retries, never a long block in the timer.
+   for(int attempt = 0; attempt < 4; attempt++)
+     {
+      ResetLastError();
+      copied = CopyRates(barSymbol, timeframe, fromServer, toServer, rates);
+      if(copied > 0)
+         break;
+      Sleep(250);
+     }
+   if(copied < 0)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, (uint)GetLastError(), "no history for this symbol and timeframe");
+      return;
+     }
+   ArraySetAsSeries(rates, false);   // oldest first
+   int digits = (int)SymbolInfoInteger(barSymbol, SYMBOL_DIGITS);
+   int emitted = copied > maxBars ? maxBars : copied;
+   string barsJson = "[";
+   for(int i = 0; i < emitted; i++)
+     {
+      if(i > 0)
+         barsJson += ",";
+      barsJson += "[" + IntegerToString((long)rates[i].time) +
+                  "," + DoubleToString(rates[i].open, digits) +
+                  "," + DoubleToString(rates[i].high, digits) +
+                  "," + DoubleToString(rates[i].low, digits) +
+                  "," + DoubleToString(rates[i].close, digits) +
+                  "," + IntegerToString((long)rates[i].tick_volume) + "]";
+     }
+   barsJson += "]";
+   string extra =
+      ",\"symbol\":\"" + connectorJsonEscape(barSymbol) + "\"" +
+      ",\"timeframe\":\"" + timeframeName + "\"" +
+      ",\"server_now_ts\":" + IntegerToString((long)TimeTradeServer()) +
+      ",\"gmt_now_ts\":" + IntegerToString((long)TimeGMT()) +
+      ",\"server_offset_s\":" + IntegerToString(offsetSeconds) +
+      ",\"truncated\":" + (copied > maxBars ? "true" : "false") +
+      ",\"bars\":" + barsJson;
+   connectorPostCommandResultDetailed(commandIdentifier, true, 0, 0, "ok", extra);
+  }
+
 void connectorDrainPendingCommands(string heartbeatResponseBody)
   {
    if(g_runnerStandby)
@@ -1710,6 +1802,8 @@ void connectorDrainPendingCommands(string heartbeatResponseBody)
          connectorExecutePlaceOrderCommand(commandObject);
       else if(commandKind == "close_position")
          connectorExecuteClosePositionCommand(commandObject);
+      else if(commandKind == "get_bars")
+         connectorExecuteGetBarsCommand(commandObject);
       else if(commandKind == "cancel_order")
          connectorExecuteCancelOrderCommand(commandObject);
       else if(commandKind == "modify_order")
