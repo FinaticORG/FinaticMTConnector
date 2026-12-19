@@ -26,7 +26,7 @@ input string FinaticRunnerToken = "";
 string g_webRequestAllowlistOrigin = "";
 
 #include "FinaticVerifiedPolicy.mqh"
-#include "FinaticSyncCore.mqh"
+#include "..\shared\FinaticSyncCore.mqh"
 #include "FinaticDurableTransport.mqh"
 #include "FinaticMt4Obligations.mqh"
 #include "FinaticDeferredHistory.mqh"

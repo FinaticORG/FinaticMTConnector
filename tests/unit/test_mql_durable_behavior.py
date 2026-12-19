@@ -14,7 +14,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from test_mql_sync_ea_contract import MT4_CORE, MT5_CORE, _functions
+from test_mql_sync_ea_contract import MT4_CORE, MT4_EA, MT5_CORE, _functions
 
 # Core functions of the sync loop executed with FINATIC_DURABLE_MT4 defined.
 SYNC_LOOP_NAMES = (
@@ -102,7 +102,7 @@ def _build(
     )
     body = "\n".join(functions[name] for name in names)
     for header in ("FinaticDurableTransport.mqh", "FinaticMt4Obligations.mqh"):
-        body += "\n" + (MT4_CORE.parent / header).read_text()
+        body += "\n" + (MT4_EA.parent / header).read_text()
     body += "\n" + "\n".join(
         functions[name]
         for name in (

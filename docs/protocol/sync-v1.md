@@ -5,6 +5,16 @@ compiled, not tested on a terminal, and not release assets. The shipped connecto
 `FinaticMT{4,5}ConnectorEA` until Phase 0/1 acceptance. Server side: FinaticBackground `POST .../sync`, behind
 `MT_SYNC_ROUTE_ENABLED` (default off). Background-side operator notes: `docs/mt-sync-route.md` there.
 
+## Source layout
+
+`FinaticSyncCore.mqh` exists once, in `src/finatic_mt_connector/ea_reference/shared/`. `mt4/FinaticMT4SyncEA.mq4` and
+`mt5/FinaticMT5SyncEA.mq5` include it with `#include "..\shared\FinaticSyncCore.mqh"`. MetaEditor resolves a quoted
+include relative to the including file, so compile from a checkout (or copy the whole `ea_reference` tree) and keep
+`shared/` as a sibling of `mt4/` / `mt5/`. Copying only `mt4/` into `MQL4\Experts` breaks the include. The SyncEA is
+source-only and has no installer or release asset today; if it ships, the build must stage `shared/` next to the
+platform directory, or move the file to `MQL{4,5}\Include\Finatic\` and switch to `#include <Finatic\FinaticSyncCore.mqh>`.
+`tests/unit/test_mql_sync_ea_contract.py` asserts there is one copy and that both include paths resolve.
+
 ## Why
 
 The legacy EA posts one synchronous `WebRequest` per trade event from `OnTradeTransaction` (events lost on

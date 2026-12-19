@@ -21,7 +21,7 @@ input string FinaticRunnerToken = "";
 
 string g_webRequestAllowlistOrigin = "";
 
-#include "FinaticSyncCore.mqh"
+#include "..\shared\FinaticSyncCore.mqh"
 
 int OnInit()
   {

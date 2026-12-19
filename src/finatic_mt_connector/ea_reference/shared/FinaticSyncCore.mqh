@@ -1,8 +1,9 @@
 // FinaticSyncCore.mqh - protocol-v1 sync loop shared by the MT4 and MT5 sync EAs.
 //
-// This file is kept byte-identical in ea_reference/mt4 and ea_reference/mt5 (a unit
-// test enforces it). Platform specifics live in the including EA, which must define
-// before the include:
+// One file for both platforms: ea_reference/shared/. Each EA includes it by the relative
+// path "..\shared\FinaticSyncCore.mqh", so a terminal build needs the shared/ directory as
+// a sibling of mt4/ or mt5/ (see docs/protocol/sync-v1.md, "Source layout"). Platform
+// specifics live in the including EA, which must define before the include:
 //   FINATIC_BYTE                 uchar (MT5) / char (MT4)
 //   FINATIC_PLATFORM             "mt5" / "mt4"
 //   FINATIC_CONNECTOR_VERSION    semver string

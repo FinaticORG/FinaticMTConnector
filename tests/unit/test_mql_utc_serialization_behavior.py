@@ -22,7 +22,7 @@ FIXTURE = ROOT / "tests/fixtures/mt4_utc_policy_synthetic.json"
 
 def production_source() -> str:
     ea = (MT4 / "FinaticMT4SyncEA.mq4").read_text()
-    core = (MT4 / "FinaticSyncCore.mqh").read_text()
+    core = (MT4.parent / "shared/FinaticSyncCore.mqh").read_text()
     source = (MT4 / "FinaticUtcPolicy.mqh").read_text()
     source += (
         (MT4 / "FinaticVerifiedPolicy.mqh")

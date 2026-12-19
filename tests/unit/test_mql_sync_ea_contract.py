@@ -15,8 +15,9 @@ REF = (
 )
 MT4_EA = REF / "mt4/FinaticMT4SyncEA.mq4"
 MT5_EA = REF / "mt5/FinaticMT5SyncEA.mq5"
-MT4_CORE = REF / "mt4/FinaticSyncCore.mqh"
-MT5_CORE = REF / "mt5/FinaticSyncCore.mqh"
+SHARED_CORE = REF / "shared/FinaticSyncCore.mqh"
+MT4_CORE = SHARED_CORE
+MT5_CORE = SHARED_CORE
 LEGACY_MT4 = REF / "mt4/MT4ConnectorEA.mq4"
 LEGACY_MT5 = REF / "mt5/MT5ConnectorEA.mq5"
 
@@ -321,7 +322,7 @@ def test_mt4_fill_requires_verified_selected_execution_evidence() -> None:
 
 def test_new_headers_avoid_duplicate_mql4_local_declarations() -> None:
     # Native MQL4 non-strict locals are function-scoped, unlike C++ fixture locals.
-    for header in MT4_EA.parent.glob("*.mqh"):
+    for header in (*MT4_EA.parent.glob("*.mqh"), SHARED_CORE):
         for name, body in _functions(header).items():
             declarations = re.findall(
                 r"(?:^|[;{}]\s*|for\s*\()\s*(?:bool|int|long|double|string|datetime)\s+(\w+)\s*(?:=|;|\[)",
@@ -444,3 +445,38 @@ def test_get_bars_command_is_read_only_capped_and_dispatched(
     ):
         assert forbidden not in body
     assert "unsupported command kind" in source
+
+
+@pytest.mark.parametrize("ea", [MT4_EA, MT5_EA])
+def test_sync_core_is_one_shared_include_that_resolves(ea: Path) -> None:
+    # MetaEditor resolves a quoted include relative to the including file.
+    includes = re.findall(
+        r'^#include "([^"]*FinaticSyncCore\.mqh)"', ea.read_text(), re.M
+    )
+    assert includes == ["..\\shared\\FinaticSyncCore.mqh"]
+    assert (
+        ea.parent / includes[0].replace("\\", "/")
+    ).resolve() == SHARED_CORE.resolve()
+
+
+def test_sync_core_has_no_per_platform_copy() -> None:
+    assert SHARED_CORE.is_file()
+    assert sorted(
+        p.relative_to(REF).as_posix() for p in REF.rglob("FinaticSyncCore.mqh")
+    ) == ["shared/FinaticSyncCore.mqh"]
+
+
+def test_no_compiled_ea_binaries_are_tracked() -> None:
+    import subprocess
+
+    root = REF.parents[2]
+    tracked = subprocess.run(
+        ["git", "ls-files", "*.ex4", "*.ex5"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if tracked.returncode != 0:  # source tarball without .git
+        pytest.skip("not a git checkout")
+    assert tracked.stdout.split() == []

@@ -136,7 +136,7 @@ SYNC = {
     "mt4": REF / "mt4/FinaticMT4SyncEA.mq4",
     "mt5": REF / "mt5/FinaticMT5SyncEA.mq5",
 }
-CORE = REF / "mt5/FinaticSyncCore.mqh"
+CORE = REF / "shared/FinaticSyncCore.mqh"
 
 
 @pytest.mark.parametrize("platform", ["mt4", "mt5"])
@@ -165,7 +165,6 @@ def test_legacy_ea_runner_token_and_standby(platform: str) -> None:
 
 def test_sync_core_runner_token_and_standby() -> None:
     core = CORE.read_text(encoding="utf-8")
-    assert core == (REF / "mt4/FinaticSyncCore.mqh").read_text(encoding="utf-8")
     assert (
         'httpHeaders += "X-Finatic-Runner-Token: " + FinaticRunnerToken' in core
     )
