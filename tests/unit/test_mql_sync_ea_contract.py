@@ -421,7 +421,9 @@ def test_mt5_close_position_command_closes_by_ticket() -> None:
     ("path", "cap"),
     [("mt5/MT5ConnectorEA.mq5", "1000"), ("mt4/MT4ConnectorEA.mq4", "200")],
 )
-def test_get_bars_command_is_read_only_capped_and_dispatched(path: str, cap: str) -> None:
+def test_get_bars_command_is_read_only_capped_and_dispatched(
+    path: str, cap: str
+) -> None:
     """get_bars reads terminal history only: no order calls, capped rows, raw server times
     with both clocks so Core converts, and an unknown-kind EA (older) still answers
     'unsupported command kind' (the dispatcher else-branch is untouched)."""
@@ -430,8 +432,15 @@ def test_get_bars_command_is_read_only_capped_and_dispatched(path: str, cap: str
     body = source[source.index("void connectorExecuteGetBarsCommand") :]
     body = body[: body.index("\n  }\n")]
     assert f"maxBars > {cap}" in body
-    assert "server_now_ts" in body and "gmt_now_ts" in body and "server_offset_s" in body
+    for clock in ("server_now_ts", "gmt_now_ts", "server_offset_s"):
+        assert clock in body
     assert "truncated" in body
-    for forbidden in ("OrderSend", "OrderClose", "OrderModify", "OrderDelete", "PositionClose"):
+    for forbidden in (
+        "OrderSend",
+        "OrderClose",
+        "OrderModify",
+        "OrderDelete",
+        "PositionClose",
+    ):
         assert forbidden not in body
     assert "unsupported command kind" in source
