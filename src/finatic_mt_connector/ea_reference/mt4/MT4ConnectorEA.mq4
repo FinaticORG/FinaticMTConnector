@@ -1423,6 +1423,16 @@ void connectorExecuteGetBarsCommand(string commandObject)
    datetime toServer = (datetime)(toUtc + offsetSeconds);
    int newestIndex = iBarShift(barSymbol, timeframe, toServer, false);
    int oldestIndex = iBarShift(barSymbol, timeframe, fromServer, false);
+   // The first read of a symbol/timeframe starts the history download and answers empty
+   // (seen live on Vantage MT4: first D1 and first H1 call fail, the next succeeds). Give
+   // the terminal a few seconds to load it before giving up.
+   for(int attempt = 0; attempt < 6 && (newestIndex < 0 || oldestIndex < 0 || iBars(barSymbol, timeframe) < 1); attempt++)
+     {
+      Sleep(500);
+      RefreshRates();
+      newestIndex = iBarShift(barSymbol, timeframe, toServer, false);
+      oldestIndex = iBarShift(barSymbol, timeframe, fromServer, false);
+     }
    if(newestIndex < 0 || oldestIndex < 0 || iBars(barSymbol, timeframe) < 1)
      {
       connectorPostCommandResultDetailed(commandIdentifier, false, 0, GetLastError(), "no history for this symbol and timeframe");
