@@ -1,15 +1,15 @@
-#property version   "1.12"
+#property version   "1.13"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT4 Connector v1.0.12 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.13 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT4 Connector v1.0.12 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.13 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT4 Connector v1.0.12 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.13 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.12"
+#define CONNECTOR_VERSION "1.0.13"
 
 input string Platform = "mt4";
 input string ConnectorId = "";
@@ -244,9 +244,9 @@ int OnInit()
    EventSetTimer(HeartbeatSeconds);
    Print(
 #ifdef CONNECTOR_HOSTED_BUILD
-      "MT4 Connector v1.0.12 (hosted build): timer=",
+      "MT4 Connector v1.0.13 (hosted build): timer=",
 #else
-      "MT4 Connector v1.0.12: timer=",
+      "MT4 Connector v1.0.13: timer=",
 #endif
       HeartbeatSeconds,
       "s base=",
@@ -1172,7 +1172,8 @@ void connectorPostCommandResultDetailed(
    bool accepted,
    int ticket,
    int retcode,
-   string commentText
+   string commentText,
+   string extraEaResultJson = ""
   )
   {
    string escapedComment = connectorJsonEscape(commentText);
@@ -1183,7 +1184,7 @@ void connectorPostCommandResultDetailed(
    if(ticket > 0)
       eaResult = eaResult + ",\"ticket\":" + IntegerToString(ticket) +
                  ",\"order_id\":\"" + IntegerToString(ticket) + "\"";
-   eaResult = eaResult + "}";
+   eaResult = eaResult + extraEaResultJson + "}";
    string acceptedLiteral = accepted ? "true" : "false";
    string innerPayload =
       "{\"command_id\":\"" + commandIdentifier +
@@ -1370,6 +1371,99 @@ void connectorExecuteModifyOrderCommand(string commandObject)
    connectorPostCommandResultDetailed(commandIdentifier, true, targetTicket, 0, "ok");
   }
 
+// get_bars (1.0.13): candles for one symbol and timeframe over a UTC range from the
+// terminal's own history (iTime/iOpen/...). Times go back raw (trade-server clock) with the
+// server and UTC clocks so Core converts. Capped lower than MT5 (200): WebRequest bodies
+// stay small. Nothing is sent to the broker; no order path is touched.
+int connectorTimeframeFromName(string name)
+  {
+   if(name == "M1")  return(PERIOD_M1);
+   if(name == "M5")  return(PERIOD_M5);
+   if(name == "M15") return(PERIOD_M15);
+   if(name == "M30") return(PERIOD_M30);
+   if(name == "H1")  return(PERIOD_H1);
+   if(name == "H4")  return(PERIOD_H4);
+   if(name == "D1")  return(PERIOD_D1);
+   return(0);
+  }
+
+void connectorExecuteGetBarsCommand(string commandObject)
+  {
+   string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+   string payloadObject = connectorExtractJsonObjectField(commandObject, "payload");
+   if(StringLen(commandIdentifier) < 1 || StringLen(payloadObject) < 2)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "missing command_id or payload");
+      return;
+     }
+   string barSymbol = connectorExtractJsonStringField(payloadObject, "symbol");
+   string timeframeName = connectorExtractJsonStringField(payloadObject, "timeframe");
+   int fromUtc = connectorExtractJsonIntField(payloadObject, "from_ts", 0);
+   int toUtc = connectorExtractJsonIntField(payloadObject, "to_ts", 0);
+   int maxBars = connectorExtractJsonIntField(payloadObject, "max_bars", 200);
+   int timeframe = connectorTimeframeFromName(timeframeName);
+   if(StringLen(barSymbol) < 1 || timeframe == 0 || fromUtc <= 0 || toUtc <= fromUtc)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "invalid get_bars payload (symbol, timeframe, from_ts, to_ts)");
+      return;
+     }
+   if(maxBars < 1)
+      maxBars = 1;
+   if(maxBars > 200)
+      maxBars = 200;
+   if(!SymbolSelect(barSymbol, true))
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "symbol not available on this account");
+      return;
+     }
+   // MT4 has no TimeTradeServer: the last tick time is the server clock (stale when the
+   // market is closed; Core checks the offset against the expected zone before using it).
+   int offsetSeconds = (int)(MathRound((double)(TimeCurrent() - TimeGMT()) / 900.0) * 900.0);
+   datetime fromServer = (datetime)(fromUtc + offsetSeconds);
+   datetime toServer = (datetime)(toUtc + offsetSeconds);
+   int newestIndex = iBarShift(barSymbol, timeframe, toServer, false);
+   int oldestIndex = iBarShift(barSymbol, timeframe, fromServer, false);
+   if(newestIndex < 0 || oldestIndex < 0 || iBars(barSymbol, timeframe) < 1)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, GetLastError(), "no history for this symbol and timeframe");
+      return;
+     }
+   int digits = (int)MarketInfo(barSymbol, MODE_DIGITS);
+   string barsJson = "[";
+   int emitted = 0;
+   bool truncated = false;
+   for(int index = oldestIndex; index >= newestIndex; index--)
+     {
+      datetime barTime = iTime(barSymbol, timeframe, index);
+      if(barTime < fromServer || barTime > toServer)
+         continue;
+      if(emitted >= maxBars)
+        {
+         truncated = true;
+         break;
+        }
+      if(emitted > 0)
+         barsJson += ",";
+      barsJson += "[" + IntegerToString((int)barTime) +
+                  "," + DoubleToString(iOpen(barSymbol, timeframe, index), digits) +
+                  "," + DoubleToString(iHigh(barSymbol, timeframe, index), digits) +
+                  "," + DoubleToString(iLow(barSymbol, timeframe, index), digits) +
+                  "," + DoubleToString(iClose(barSymbol, timeframe, index), digits) +
+                  "," + IntegerToString((int)iVolume(barSymbol, timeframe, index)) + "]";
+      emitted++;
+     }
+   barsJson += "]";
+   string extra =
+      ",\"symbol\":\"" + connectorJsonEscape(barSymbol) + "\"" +
+      ",\"timeframe\":\"" + timeframeName + "\"" +
+      ",\"server_now_ts\":" + IntegerToString((int)TimeCurrent()) +
+      ",\"gmt_now_ts\":" + IntegerToString((int)TimeGMT()) +
+      ",\"server_offset_s\":" + IntegerToString(offsetSeconds) +
+      ",\"truncated\":" + (truncated ? "true" : "false") +
+      ",\"bars\":" + barsJson;
+   connectorPostCommandResultDetailed(commandIdentifier, true, 0, 0, "ok", extra);
+  }
+
 void connectorDrainPendingCommands(string heartbeatResponseBody)
   {
    if(g_runnerStandby)
@@ -1400,6 +1494,8 @@ void connectorDrainPendingCommands(string heartbeatResponseBody)
          connectorExecuteSyncHistoryCommand(commandObject);
       else if(commandKind == "place_order")
          connectorExecutePlaceOrderCommand(commandObject);
+      else if(commandKind == "get_bars")
+         connectorExecuteGetBarsCommand(commandObject);
       else if(commandKind == "cancel_order")
          connectorExecuteCancelOrderCommand(commandObject);
       else if(commandKind == "modify_order")
