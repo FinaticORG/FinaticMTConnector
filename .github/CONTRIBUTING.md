@@ -37,3 +37,9 @@ EA binaries (`.ex4` / `.ex5`) are built on **Finatic-controlled** Windows runner
 ## Questions and support
 
 Use your Finatic support or partner channel for integration help. GitHub Issues on this repo are for **Finatic-tracked engineering work**, not general trading or terminal support.
+
+## Sources of truth
+
+The EA version has one owner: `version` in `pyproject.toml`. CI checks that the `.mq4` / `.mq5` markers and the Python reference match it (`tests/release/test_ea_release_contract.py`) and that a release tag matches it. Bump the version there and nowhere else.
+
+The signing and envelope rules in this repository are the contract that Finatic's ingest endpoint verifies; change them here first.
