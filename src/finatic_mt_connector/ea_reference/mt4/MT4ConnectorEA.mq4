@@ -1,15 +1,15 @@
-#property version   "1.16"
+#property version   "1.17"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT4 Connector v1.0.16 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.17 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT4 Connector v1.0.16 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.17 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT4 Connector v1.0.16 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.17 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.16"
+#define CONNECTOR_VERSION "1.0.17"
 
 input string Platform = "mt4";
 input string ConnectorId = "";
@@ -244,9 +244,9 @@ int OnInit()
    EventSetTimer(HeartbeatSeconds);
    Print(
 #ifdef CONNECTOR_HOSTED_BUILD
-      "MT4 Connector v1.0.16 (hosted build): timer=",
+      "MT4 Connector v1.0.17 (hosted build): timer=",
 #else
-      "MT4 Connector v1.0.16: timer=",
+      "MT4 Connector v1.0.17: timer=",
 #endif
       HeartbeatSeconds,
       "s base=",
@@ -551,6 +551,18 @@ string connectorBuildSnapshotInnerPayload()
    );
   }
 
+// Broker charges and the entry price of the order currently selected in the history pool. MT4 keeps
+// one record per trade (open then close), so commission and swap are the trade's totals as the
+// terminal reports them (a charge is negative); Core turns commission into the fill's commission_fee.
+string connectorMt4TradeCostFieldsJson()
+  {
+   return(
+      ",\"commission\":" + DoubleToString(OrderCommission(), 8) +
+      ",\"swap\":" + DoubleToString(OrderSwap(), 8) +
+      ",\"open_price\":" + DoubleToString(OrderOpenPrice(), 8)
+   );
+  }
+
 string connectorBuildTradeEventJson()
   {
    string side;
@@ -689,6 +701,7 @@ void connectorExecuteSyncHistoryCommand(string commandObject)
             "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
             ",\"close_price\":" + DoubleToString(OrderClosePrice(), 5) +
             ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
+            connectorMt4TradeCostFieldsJson() +
             // comment MUST close its quote before the next key or /events 422s
             // (orjson \"Extra data\") and transactions_synced_at never stamps → Syncing forever.
             ",\"comment\":\"" + connectorJsonEscape(OrderComment()) + "\"" +
@@ -724,6 +737,7 @@ void connectorExecuteSyncHistoryCommand(string commandObject)
             "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
             ",\"close_price\":" + DoubleToString(OrderClosePrice(), 5) +
             ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
+            connectorMt4TradeCostFieldsJson() +
             ",\"comment\":\"" + connectorJsonEscape(OrderComment()) + "\"" +
             ",\"open_time\":\"" + TimeToString(OrderOpenTime(), TIME_DATE|TIME_SECONDS) + "\"" +
             ",\"close_time\":\"" + TimeToString(OrderCloseTime(), TIME_DATE|TIME_SECONDS) + "\"" +

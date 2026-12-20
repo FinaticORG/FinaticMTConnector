@@ -1,15 +1,15 @@
-#property version   "1.16"
+#property version   "1.17"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT5 Connector v1.0.16 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.17 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT5 Connector v1.0.16 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.17 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT5 Connector v1.0.16 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.17 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.16"
+#define CONNECTOR_VERSION "1.0.17"
 
 input string Platform = "mt5";
 input string ConnectorId = "";
@@ -238,9 +238,9 @@ int OnInit()
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
 #ifdef CONNECTOR_HOSTED_BUILD
-   Print("MT5 Connector v1.0.16 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.17 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #else
-   Print("MT5 Connector v1.0.16: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
+   Print("MT5 Connector v1.0.17: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
          " transport=", (g_directHttp ? "direct" : "webrequest"));
 #endif
    return(INIT_SUCCEEDED);
@@ -570,6 +570,38 @@ void connectorPushSnapshot()
       connectorDrainPendingCommands(responseBody);
   }
 
+string connectorMt5DealEntryName(long dealEntry)
+  {
+   if(dealEntry == DEAL_ENTRY_IN)
+      return("in");
+   if(dealEntry == DEAL_ENTRY_OUT)
+      return("out");
+   if(dealEntry == DEAL_ENTRY_INOUT)
+      return("inout");
+   if(dealEntry == DEAL_ENTRY_OUT_BY)
+      return("out_by");
+   return("unknown");
+  }
+
+// What the broker charged on one deal, plus the fields that tell an opening deal from a closing one.
+// Commission, swap and fee are signed account-currency amounts (a charge is negative), sent as the
+// terminal reports them; Core turns commission + fee into the fill's commission_fee. The deal must be
+// in the terminal's history; when it is not, no fields are sent.
+string connectorDealCostFieldsJson(ulong dealTicket)
+  {
+   // A deal the history cache cannot read yet would report 0 for every charge. Send nothing instead
+   // (Core stores no commission rather than a false 0); the history sync backfills it.
+   if(!HistoryDealSelect(dealTicket))
+      return("");
+   return(
+      ",\"commission\":" + DoubleToString(HistoryDealGetDouble(dealTicket, DEAL_COMMISSION), 8) +
+      ",\"swap\":" + DoubleToString(HistoryDealGetDouble(dealTicket, DEAL_SWAP), 8) +
+      ",\"fee\":" + DoubleToString(HistoryDealGetDouble(dealTicket, DEAL_FEE), 8) +
+      ",\"entry\":\"" + connectorMt5DealEntryName(HistoryDealGetInteger(dealTicket, DEAL_ENTRY)) +
+      "\",\"magic\":" + IntegerToString(HistoryDealGetInteger(dealTicket, DEAL_MAGIC))
+   );
+  }
+
 string connectorDealTimeUtcIso(ulong dealTicket)
   {
    // A deal that was just added may not be in the history cache yet, so HistoryDealSelect can miss it.
@@ -603,6 +635,7 @@ string connectorBuildTransactionEventJson(const MqlTradeTransaction& trans)
          ",\"price\":" + DoubleToString(trans.price, 5) +
          ",\"side\":\"" + connectorMt5DealSide((long)trans.deal_type) +
          "\",\"deal_type\":" + IntegerToString((long)trans.deal_type) +
+         connectorDealCostFieldsJson(trans.deal) +
          ",\"time\":\"" + dealTime +
          "\",\"login\":\"" + login + "\"}}"
       );
@@ -708,6 +741,8 @@ void connectorExecuteSyncHistoryCommand(string commandObject)
                ",\"price\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_PRICE), 5) +
                ",\"deal_type\":" + IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_TYPE)) +
                ",\"profit\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_PROFIT), 2) +
+               connectorDealCostFieldsJson(ticket) +
+               ",\"position_id\":\"" + IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_POSITION_ID)) + "\"" +
                ",\"comment\":\"" + connectorJsonEscape(HistoryDealGetString(ticket, DEAL_COMMENT)) +
                "\",\"time\":\"" + connectorUtcIso((datetime)HistoryDealGetInteger(ticket, DEAL_TIME)) +
                "\",\"login\":\"" + login + "\"}";
@@ -758,6 +793,8 @@ void connectorExecuteSyncHistoryCommand(string commandObject)
                ",\"price\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_PRICE), 5) +
                ",\"deal_type\":" + IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_TYPE)) +
                ",\"profit\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_PROFIT), 2) +
+               connectorDealCostFieldsJson(ticket) +
+               ",\"position_id\":\"" + IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_POSITION_ID)) + "\"" +
                ",\"comment\":\"" + connectorJsonEscape(HistoryDealGetString(ticket, DEAL_COMMENT)) +
                "\",\"time\":\"" + connectorUtcIso((datetime)HistoryDealGetInteger(ticket, DEAL_TIME)) +
                "\",\"login\":\"" + login + "\"}";
