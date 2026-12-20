@@ -55,3 +55,9 @@ History emission remains held on a concrete scan-identity/expiry-renewal contrac
 prerequisite. No production UTC periods, native runtime acceptance or release is
 asserted. Preserve scoped state and unresolved command fences; never bypass this
 hold by deleting journals, resetting epochs, changing credentials or guessing UTC.
+
+## Repeated order commands (EA 1.0.15+)
+
+If Background redelivers an order command whose result was lost, the EA answers it from its
+in-memory outcome list (last 200 command ids) and does not trade again. After an EA restart the list
+is empty; the deadline check (`expires_at_ms`) still bounds how late a repeat can run.

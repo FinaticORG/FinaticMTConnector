@@ -1,15 +1,15 @@
-#property version   "1.14"
+#property version   "1.15"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT4 Connector v1.0.14 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.15 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT4 Connector v1.0.14 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.15 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT4 Connector v1.0.14 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.15 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.14"
+#define CONNECTOR_VERSION "1.0.15"
 
 input string Platform = "mt4";
 input string ConnectorId = "";
@@ -244,9 +244,9 @@ int OnInit()
    EventSetTimer(HeartbeatSeconds);
    Print(
 #ifdef CONNECTOR_HOSTED_BUILD
-      "MT4 Connector v1.0.14 (hosted build): timer=",
+      "MT4 Connector v1.0.15 (hosted build): timer=",
 #else
-      "MT4 Connector v1.0.14: timer=",
+      "MT4 Connector v1.0.15: timer=",
 #endif
       HeartbeatSeconds,
       "s base=",
@@ -1167,6 +1167,43 @@ bool connectorExtractJsonBoolField(string jsonObjectText, string fieldName, bool
    return(defaultValue);
   }
 
+// Recent command outcomes by command_id. Core never reuses an id, but the same command can reach
+// the EA twice (a lost response, a redelivery). A repeat is answered with the stored outcome and
+// never re-executed, so an order cannot be placed twice (MT-10).
+#define CONNECTOR_COMMAND_MEMORY_SLOTS 200
+string g_commandMemoryId[CONNECTOR_COMMAND_MEMORY_SLOTS];
+bool g_commandMemoryAccepted[CONNECTOR_COMMAND_MEMORY_SLOTS];
+long g_commandMemoryTicket[CONNECTOR_COMMAND_MEMORY_SLOTS];
+long g_commandMemoryRetcode[CONNECTOR_COMMAND_MEMORY_SLOTS];
+string g_commandMemoryComment[CONNECTOR_COMMAND_MEMORY_SLOTS];
+string g_commandMemoryExtra[CONNECTOR_COMMAND_MEMORY_SLOTS];
+int g_commandMemoryNext = 0;
+
+int connectorFindCommandMemory(string commandIdentifier)
+  {
+   if(StringLen(commandIdentifier) < 1)
+      return(-1);
+   for(int slot = 0; slot < CONNECTOR_COMMAND_MEMORY_SLOTS; slot++)
+      if(g_commandMemoryId[slot] == commandIdentifier)
+         return(slot);
+   return(-1);
+  }
+
+void connectorRememberCommandResult(string commandIdentifier, bool accepted, long ticket, long retcode,
+                                    string commentText, string extraEaResultJson)
+  {
+   if(StringLen(commandIdentifier) < 1 || connectorFindCommandMemory(commandIdentifier) >= 0)
+      return;
+   int slot = g_commandMemoryNext;
+   g_commandMemoryNext = (g_commandMemoryNext + 1) % CONNECTOR_COMMAND_MEMORY_SLOTS;
+   g_commandMemoryId[slot] = commandIdentifier;
+   g_commandMemoryAccepted[slot] = accepted;
+   g_commandMemoryTicket[slot] = ticket;
+   g_commandMemoryRetcode[slot] = retcode;
+   g_commandMemoryComment[slot] = commentText;
+   g_commandMemoryExtra[slot] = extraEaResultJson;
+  }
+
 void connectorPostCommandResultDetailed(
    string commandIdentifier,
    bool accepted,
@@ -1176,6 +1213,7 @@ void connectorPostCommandResultDetailed(
    string extraEaResultJson = ""
   )
   {
+   connectorRememberCommandResult(commandIdentifier, accepted, (long)ticket, (long)retcode, commentText, extraEaResultJson);
    string escapedComment = connectorJsonEscape(commentText);
    string eaResult =
       "{\"received_at_ms\":" + IntegerToString(GetTickCount()) +
@@ -1213,6 +1251,26 @@ void connectorWaitForQuote(string symbolValue)
      }
   }
 
+// Time-in-force the EA can honour exactly as asked. Returns "" when it can, otherwise why not:
+// the order is then refused before any trade call, never sent as something else. MT4 pending
+// orders can only be GTC here: DAY and GTD need a UTC to trade-server time conversion that MT4
+// cannot do reliably (TimeCurrent is the last quote time, stale over a weekend), and IOC/FOK
+// have no MT4 request field. Market orders execute immediately, so DAY/GTC/GTD hold trivially.
+string connectorTifRefusal(string tifValue, bool isMarket)
+  {
+   if(StringLen(tifValue) < 1 || tifValue == "gtc")
+      return("");
+   if(tifValue == "day" || tifValue == "gtd")
+     {
+      if(isMarket)
+         return("");
+      return("MT4 pending orders support time_in_force gtc only");
+     }
+   if(tifValue == "ioc" || tifValue == "fok")
+      return("MT4 does not support time_in_force " + tifValue);
+   return("unsupported time_in_force");
+  }
+
 void connectorExecutePlaceOrderCommand(string commandObject)
   {
    string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
@@ -1248,6 +1306,17 @@ void connectorExecutePlaceOrderCommand(string commandObject)
       connectorPostCommandResultDetailed(commandIdentifier, false, 0, GetLastError(), "symbol select failed");
       return;
      }
+   string tifValue = connectorExtractJsonStringField(payloadObject, "time_in_force");  // [tif]
+   string clientOrderId = connectorExtractJsonStringField(payloadObject, "client_order_id");  // [tif]
+   string tifRefusal = connectorTifRefusal(tifValue, orderTypeValue == "market");  // [tif]
+   if(StringLen(tifRefusal) > 0)  // [tif]
+     {  // [tif]
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, tifRefusal);  // [tif]
+      return;  // [tif]
+     }  // [tif]
+   string orderComment = "connector";  // [tif]
+   if(StringLen(clientOrderId) > 0)  // [tif]
+      orderComment = StringSubstr(clientOrderId, 0, 27);  // [tif]
    if(orderTypeValue == "market")
       connectorWaitForQuote(symbolValue);
 
@@ -1274,7 +1343,7 @@ void connectorExecutePlaceOrderCommand(string commandObject)
       20,
       stopLossPrice,
       takeProfitPrice,
-      "connector",
+      orderComment,
       CONNECTOR_EA_MAGIC,
       0,
       CLR_NONE
@@ -1284,7 +1353,8 @@ void connectorExecutePlaceOrderCommand(string commandObject)
       connectorPostCommandResultDetailed(commandIdentifier, false, 0, GetLastError(), "OrderSend failed");
       return;
      }
-   connectorPostCommandResultDetailed(commandIdentifier, true, ticket, 0, "ok");
+   string appliedTifJson = ",\"applied_tif\":\"" + (StringLen(tifValue) > 0 ? tifValue : "gtc") + "\"";  // [tif]
+   connectorPostCommandResultDetailed(commandIdentifier, true, ticket, 0, "ok", appliedTifJson);
   }
 
 void connectorExecuteCancelOrderCommand(string commandObject)
@@ -1489,12 +1559,26 @@ bool connectorCommandExpired(double expiresAtMs, double nowMs)
    return(expiresAtMs > 0.0 && nowMs > expiresAtMs);
   }
 
+// True when this command id already has an outcome: it is posted again, nothing is executed.
+bool connectorReplayCommandResult(string commandIdentifier)
+  {
+   int slot = connectorFindCommandMemory(commandIdentifier);
+   if(slot < 0)
+      return(false);
+   connectorPostCommandResultDetailed(commandIdentifier, g_commandMemoryAccepted[slot], (int)g_commandMemoryTicket[slot],
+                                      (int)g_commandMemoryRetcode[slot], g_commandMemoryComment[slot],
+                                      g_commandMemoryExtra[slot]);
+   return(true);
+  }
+
 // True when the command was refused here (a failed result is already posted).
 bool connectorOrderCommandRefused(string commandKind, string commandObject)
   {
    if(!connectorIsOrderCommandKind(commandKind))
       return(false);
    string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+   if(connectorReplayCommandResult(commandIdentifier))
+      return(true);
    double expiresAtMs = connectorExtractJsonDoubleField(commandObject, "expires_at_ms", 0.0);
    if(connectorCommandExpired(expiresAtMs, (double)TimeGMT() * 1000.0))
      {

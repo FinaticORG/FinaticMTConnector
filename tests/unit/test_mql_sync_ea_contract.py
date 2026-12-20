@@ -162,6 +162,17 @@ def _without_fill_evidence_edit(body: str) -> str:
     )
 
 
+def _without_tif_edits(body: str) -> str:
+    """Undo the documented time-in-force / client_order_id edits (lines tagged ``[tif]``, plus the
+    MT4 comment argument and ack extra) so the rest of the place executor can still be compared
+    byte for byte with the sync EA."""
+    body = "\n".join(
+        line for line in body.split("\n") if "// [tif]" not in line
+    )
+    body = body.replace("      orderComment,\n", '      "finatic",\n')
+    return body.replace(', "ok", appliedTifJson);', ', "ok");')
+
+
 @pytest.mark.parametrize(("platform", "ea", "core", "legacy"), EAS)
 def test_executors_and_json_helpers_are_unchanged_from_legacy(
     platform: str, ea: Path, core: Path, legacy: Path
@@ -182,7 +193,12 @@ def test_executors_and_json_helpers_are_unchanged_from_legacy(
             ) == _without_utc_time_edits(old[name]), name
             continue
         if name == "finaticExecutePlaceOrderCommand" and platform == "mt5":
-            assert new[name] == _without_fill_evidence_edit(old[name]), name
+            assert new[name] == _without_fill_evidence_edit(
+                _without_tif_edits(old[name])
+            ), name
+            continue
+        if name == "finaticExecutePlaceOrderCommand":
+            assert new[name] == _without_tif_edits(old[name]), name
             continue
         assert new[name] == old[name], name
 

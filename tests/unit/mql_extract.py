@@ -85,3 +85,10 @@ def build_and_run(
     run = subprocess.run([str(binary)], capture_output=True, text=True)
     assert run.returncode == 0, run.stdout + run.stderr
     return run.stdout
+
+
+def between(source: str, start: str, last: str) -> str:
+    """Text from ``start`` through the end of ``last`` (module-level declarations)."""
+    begin = source.index(start)
+    end = source.index(last, begin) + len(last)
+    return source[begin:end]

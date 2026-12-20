@@ -99,3 +99,22 @@ with `accepted:false`, comment `command expired`, and never reaches the trade se
 zero deadline (older Core) runs as before. Non-order commands (`sync_history`, `get_bars`) are not
 gated. Never drop this check: it is what makes "the caller was told it failed" and "it did not run"
 the same statement when a terminal comes back online late.
+
+## Time in force, client order id and repeated commands (EA 1.0.15+)
+
+`place_order` carries `time_in_force` (`day|gtc|gtd|ioc|fok`, lowercase), `expire_time_ts` (UTC epoch
+seconds, GTD only) and `client_order_id`. The EA honours the time in force exactly or refuses the
+order before any trade call (`accepted:false` with the reason); it never sends a different one.
+
+- MT5 pending: `gtc` -> `ORDER_TIME_GTC`, `day` -> `ORDER_TIME_DAY`, `gtd` -> `ORDER_TIME_SPECIFIED` with
+  `expiration` = `expire_time_ts` converted to trade-server time (refused when missing or past).
+  `ioc`/`fok` are refused on pending orders.
+- MT5 market: `ioc`/`fok` select that filling mode only when the symbol's `SYMBOL_FILLING_MODE` allows
+  it, otherwise refused.
+- MT4: pending orders accept `gtc` only (`day`/`gtd` need a reliable UTC to server-time conversion
+  MT4 lacks; refused). `ioc`/`fok` are refused. Market orders accept `day|gtc|gtd`.
+- Unknown values are refused. Empty means `gtc` (older Core).
+- The success result echoes `applied_tif`. `client_order_id` is written to the order comment
+  (31 characters on MT5, 27 on MT4, truncated).
+- The EA remembers the last 200 command outcomes by `command_id`. A repeated id is answered with the
+  stored outcome and is never executed again.
