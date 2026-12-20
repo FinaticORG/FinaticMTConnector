@@ -496,3 +496,31 @@ def test_update_entrypoint_without_a_connector_stops_cleanly(
         "Update stopped: No MetaTrader with the connector was found."
     )
     assert not list((data / "MQL5" / "Experts").iterdir())
+
+
+def test_write_text_replaces_in_one_step(tmp_path: Path) -> None:
+    """COV20-169: the target is replaced, never removed first; no temp or old file is left behind."""
+    target = tmp_path / "common.ini"
+    target.write_bytes(utf16("[Common]\nA=1\n"))
+    result = ps(
+        f"Write-ConnectorText '{target}' \"[Common]`nA=2`n\" $true\n"
+        f"Write-ConnectorText '{tmp_path / 'new.ini'}' \"[Common]`nB=1`n\" $true"
+    )
+    assert result.returncode == 0, result.stderr
+    assert read_utf16(target)[1] == "A=2"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "common.ini",
+        "new.ini",
+    ]
+
+
+def test_release_scripts_checksum_the_update_files_and_hide_local_paths() -> (
+    None
+):
+    """COV20-170: local_release.ps1 lists the update files its own publish check requires."""
+    text = (ROOT / "scripts/release/local_release.ps1").read_text()
+    tail = text.split("$checksumAssetNames = @(", 1)[1]
+    names = tail.split(")", 1)[0]
+    for name in ("update-connector.cmd", "update-connector.sh"):
+        assert f'"{name}"' in names
+    assert "compiler_path=" not in text

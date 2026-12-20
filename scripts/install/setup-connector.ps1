@@ -110,7 +110,22 @@ function Read-ConnectorText([string]$Path) {
   return @{ Text = [Text.Encoding]::Default.GetString($bytes); Unicode = $false }
 }
 
-function Write-ConnectorText([string]$Path, [string]$Text, [bool]$Unicode) {
+# Limits a file to the current user (no inherited access). The chart holds the connector secret.
+function Set-ConnectorOwnerOnlyAcl([string]$Path) {
+  if ($PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {  # fixtures on Linux/macOS
+    [IO.File]::SetUnixFileMode($Path, [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite)
+    return
+  }
+  $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+  $acl = New-Object Security.AccessControl.FileSecurity
+  $acl.SetAccessRuleProtection($true, $false)
+  $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($user, 'FullControl', 'Allow')))
+  Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+# Writes through a temp file and replaces the target in one step, so a crash never leaves the user's file missing.
+# -Private creates the temp file owner-only before the content (a secret) goes in; it applies to a new file.
+function Write-ConnectorText([string]$Path, [string]$Text, [bool]$Unicode, [switch]$Private) {
   $text = ($Text -replace "`r`n", "`n") -replace "`n", "`r`n"
   if ($Unicode) {
     $bytes = [byte[]](0xFF, 0xFE) + [Text.Encoding]::Unicode.GetBytes($text)
@@ -118,9 +133,21 @@ function Write-ConnectorText([string]$Path, [string]$Text, [bool]$Unicode) {
     $bytes = [Text.Encoding]::Default.GetBytes($text)
   }
   $temp = "$Path.connector-tmp"
+  if (Test-Path -LiteralPath $temp) { [IO.File]::Delete($temp) }
+  if ($Private) {
+    [IO.File]::WriteAllBytes($temp, [byte[]]@())
+    Set-ConnectorOwnerOnlyAcl $temp
+  }
   [IO.File]::WriteAllBytes($temp, $bytes)
-  if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
-  Move-Item -LiteralPath $temp -Destination $Path
+  if (Test-Path -LiteralPath $Path) {
+    # An explicit discard path: PS 5.1 marshals null strings as empty.
+    $discard = "$Path.connector-old"
+    if (Test-Path -LiteralPath $discard) { [IO.File]::Delete($discard) }
+    [IO.File]::Replace($temp, $Path, $discard)
+    [IO.File]::Delete($discard)
+  } else {
+    [IO.File]::Move($temp, $Path)
+  }
 }
 
 function Set-ConnectorIniValue([string]$Path, [string]$Section, [string]$Key, [string]$Value, [bool]$UnicodeWhenNew) {
@@ -233,7 +260,7 @@ function Write-ConnectorChart([string]$Data, [hashtable]$Setup) {
   $n = 1
   while ((Test-Path -LiteralPath (Join-Path $dir ('chart{0:D2}.chr' -f $n)))) { $n++ }
   $path = Join-Path $dir ('chart{0:D2}.chr' -f $n)
-  Write-ConnectorText $path (($out -join "`n").TrimEnd("`n") + "`n") $unicode
+  Write-ConnectorText $path (($out -join "`n").TrimEnd("`n") + "`n") $unicode -Private
   return @{ Profile = $profileName; Chart = $path }
 }
 
@@ -287,23 +314,46 @@ function Stop-ConnectorTerminal([string]$InstallPath, [hashtable]$Names) {
 # different file there, and only the newest backup). $Asset is the release file whose bytes are installed.
 function Install-ConnectorEaFile([string]$Stage, [hashtable]$Hashes, [string]$Experts, [string]$Asset, [string]$FileName) {
   $expected = $Hashes[$Asset]
+  Assert-ConnectorPlainPath $Experts
   $target = Join-Path $Experts $FileName
-  if ((Test-Path -LiteralPath $target) -and (Get-ConnectorHash $target) -ceq $expected) { return 'current' }
-  $incoming = Join-Path $Experts ('.connector-incoming-' + [guid]::NewGuid().ToString('N'))
-  Copy-Item -LiteralPath (Join-Path $Stage $Asset) -Destination $incoming
-  if ((Get-ConnectorHash $incoming) -cne $expected) { Remove-Item -LiteralPath $incoming -Force; throw 'Staged copy mismatch.' }
-  if (Test-Path -LiteralPath $target) {
-    $extension = [IO.Path]::GetExtension($FileName)
-    $backup = Join-Path $Experts ('.connector-backup-' + [guid]::NewGuid().ToString('N') + $extension)
-    Invoke-ConnectorReplace $incoming $target $backup
-    foreach ($old in @(Get-ChildItem -LiteralPath $Experts -Filter ('.connector-backup-*' + $extension) -File -Force | Where-Object { $_.FullName -cne $backup })) {
-      Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue
+  $lockPath = Join-Path $Experts '.connector-install.lock'
+  $lock = $null; $incoming = $null
+  try {
+    # CreateNew refuses an existing lock (including a reparse point), like the verified installer core.
+    $lock = [IO.File]::Open($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    if (Test-Path -LiteralPath $target) {
+      Assert-ConnectorPlainPath $target
+      if ((Get-Item -LiteralPath $target).PSIsContainer) { throw 'Occupied target.' }
+      if ((Get-ConnectorHash $target) -ceq $expected) { return 'current' }
     }
-  } else {
-    [IO.File]::Move($incoming, $target)
+    $incoming = Join-Path $Experts ('.connector-incoming-' + [guid]::NewGuid().ToString('N'))
+    $source = [IO.File]::OpenRead((Join-Path $Stage $Asset))
+    try {
+      $dest = [IO.File]::Open($incoming, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+      try { $source.CopyTo($dest); $dest.Flush($true) } finally { $dest.Dispose() }
+    } finally { $source.Dispose() }
+    if ((Get-ConnectorHash $incoming) -cne $expected) { throw 'Staged copy mismatch.' }
+    Assert-ConnectorPlainPath $incoming
+    if (Test-Path -LiteralPath $target) {
+      Assert-ConnectorPlainPath $target
+      # Refuse an occupied (running) file instead of failing half way.
+      $probe = [IO.File]::Open($target, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+      $probe.Dispose()
+      $extension = [IO.Path]::GetExtension($FileName)
+      $backup = Join-Path $Experts ('.connector-backup-' + [guid]::NewGuid().ToString('N') + $extension)
+      Invoke-ConnectorReplace $incoming $target $backup
+      foreach ($old in @(Get-ChildItem -LiteralPath $Experts -Filter ('.connector-backup-*' + $extension) -File -Force | Where-Object { $_.FullName -cne $backup })) {
+        Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue
+      }
+    } else {
+      [IO.File]::Move($incoming, $target)
+    }
+    if ((Get-ConnectorHash $target) -cne $expected) { throw 'Installation verification failed.' }
+    return 'installed'
+  } finally {
+    if ($incoming -and [IO.File]::Exists($incoming)) { [IO.File]::Delete($incoming) }
+    if ($lock) { $lock.Dispose(); [IO.File]::Delete($lockPath) }
   }
-  if ((Get-ConnectorHash $target) -cne $expected) { throw 'Installation verification failed.' }
-  return 'installed'
 }
 
 # Downloads the release through the verified installer core and puts the EA in place (keeps a backup of a different EA file).

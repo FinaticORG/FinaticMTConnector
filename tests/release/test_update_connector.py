@@ -34,7 +34,9 @@ FILES = (
     "MT5ConnectorEANoDLL.ex5",
     "MT4ConnectorEA.ex4",
     "MT4ConnectorEANoDLL.ex4",
+    "build-provenance.txt",
 )
+PROVENANCE = f"release_tag={TAG}\ncommit_sha={'a' * 40}\n"
 
 pytestmark = pytest.mark.skipif(
     os.name == "nt" or not shutil.which("bash") or not shutil.which("iconv"),
@@ -48,6 +50,7 @@ def assets(tmp_path: Path) -> Iterator[tuple[str, Path]]:
     directory.mkdir(parents=True)
     for name in FILES:
         (directory / name).write_bytes(f"release {name}".encode())
+    (directory / "build-provenance.txt").write_text(PROVENANCE)
     # Releases are built on Windows, so the real checksum list has CRLF line endings.
     (directory / "checksums.sha256").write_bytes(
         "".join(
