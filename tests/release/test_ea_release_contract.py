@@ -487,3 +487,14 @@ def test_position_rows_carry_current_price_and_profit() -> None:
         if platform == "mt5":
             assert "PositionGetDouble(POSITION_PRICE_CURRENT)" in source
             assert "PositionGetDouble(POSITION_PROFIT)" in source
+
+
+def test_no_compiled_ea_binaries_are_tracked() -> None:
+    tracked = subprocess.run(
+        ["git", "ls-files", "*.ex4", "*.ex5"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    assert tracked == []
