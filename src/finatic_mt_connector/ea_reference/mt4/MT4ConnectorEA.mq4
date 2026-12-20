@@ -1,15 +1,15 @@
-#property version   "1.20"
+#property version   "1.21"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT4 Connector v1.0.20 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.21 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT4 Connector v1.0.20 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.21 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT4 Connector v1.0.20 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.21 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.20"
+#define CONNECTOR_VERSION "1.0.21"
 
 input string Platform = "mt4";
 input string ConnectorId = "";
@@ -244,9 +244,9 @@ int OnInit()
    EventSetTimer(HeartbeatSeconds);
    Print(
 #ifdef CONNECTOR_HOSTED_BUILD
-      "MT4 Connector v1.0.20 (hosted build): timer=",
+      "MT4 Connector v1.0.21 (hosted build): timer=",
 #else
-      "MT4 Connector v1.0.20: timer=",
+      "MT4 Connector v1.0.21: timer=",
 #endif
       HeartbeatSeconds,
       "s base=",
@@ -1335,6 +1335,42 @@ string connectorTifRefusal(string tifValue, bool isMarket)
    return("unsupported time_in_force");
   }
 
+// Errors after which the server may still have executed the order: trade timeout, order queued, order accepted
+// for execution. Any other OrderSend error means it was not executed.
+bool connectorIsIndeterminateOrderError(int errorCode)
+  {
+   return(errorCode == 128 || errorCode == 142 || errorCode == 143);
+  }
+
+// Looks for the order a timed-out OrderSend may have created: our magic, symbol, type and volume, a comment that
+// starts with the one we sent, opened since sentAt. Returns its ticket, or -1 when the order pool has none.
+int connectorFindSentOrder(string symbolValue, int orderCommand, double volumeLots, string orderComment, datetime sentAt)
+  {
+   for(int attempt = 0; attempt < 5; attempt++)
+     {
+      if(attempt > 0)
+         Sleep(500);
+      for(int pool = 0; pool < 2; pool++)
+        {
+         int total = (pool == 0) ? OrdersTotal() : OrdersHistoryTotal();
+         int oldest = MathMax(0, total - 200);
+         for(int index = total - 1; index >= oldest; index--)
+           {
+            if(!OrderSelect(index, SELECT_BY_POS, (pool == 0) ? MODE_TRADES : MODE_HISTORY))
+               continue;
+            if(OrderMagicNumber() != CONNECTOR_EA_MAGIC || OrderSymbol() != symbolValue || OrderType() != orderCommand)
+               continue;
+            if(OrderOpenTime() < sentAt || MathAbs(OrderLots() - volumeLots) > 0.0000001)
+               continue;
+            if(StringFind(OrderComment(), orderComment) != 0)
+               continue;
+            return(OrderTicket());
+           }
+        }
+     }
+   return(-1);
+  }
+
 void connectorExecutePlaceOrderCommand(string commandObject)
   {
    string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
@@ -1398,6 +1434,7 @@ void connectorExecutePlaceOrderCommand(string commandObject)
       return;
      }
 
+   datetime sentAt = TimeCurrent() - 5;
    ResetLastError();
    int ticket = OrderSend(
       symbolValue,
@@ -1414,8 +1451,20 @@ void connectorExecutePlaceOrderCommand(string commandObject)
    );
    if(ticket < 0)
      {
-      connectorPostCommandResultDetailed(commandIdentifier, false, 0, GetLastError(), "OrderSend failed");
-      return;
+      int sendError = GetLastError();
+      if(!connectorIsIndeterminateOrderError(sendError))
+        {
+         connectorPostCommandResultDetailed(commandIdentifier, false, 0, sendError, "OrderSend failed");
+         return;
+        }
+      // Unknown whether the server executed it: look in the order pool before answering.
+      ticket = connectorFindSentOrder(symbolValue, orderCommand, volumeLots, orderComment, sentAt);
+      if(ticket < 0)
+        {
+         connectorPostCommandResultDetailed(commandIdentifier, false, 0, sendError,
+            "OrderSend outcome unknown: the order may still execute", ",\"indeterminate\":true");
+         return;
+        }
      }
    string appliedTifJson = ",\"applied_tif\":\"" + (StringLen(tifValue) > 0 ? tifValue : "gtc") + "\"";  // [tif]
    connectorPostCommandResultDetailed(commandIdentifier, true, ticket, 0, "ok", appliedTifJson);
@@ -1793,7 +1842,7 @@ string connectorHmacSha256Hex(string secretValue, string messageValue)
    int i;
    int j;
    char secretBytes[];
-   StringToCharArray(secretValue, secretBytes, 0, WHOLE_ARRAY);
+   StringToCharArray(secretValue, secretBytes, 0, WHOLE_ARRAY, CP_UTF8);
    if(ArraySize(secretBytes) > 0 && secretBytes[ArraySize(secretBytes) - 1] == 0)
       ArrayResize(secretBytes, ArraySize(secretBytes) - 1);
 
@@ -1825,7 +1874,7 @@ string connectorHmacSha256Hex(string secretValue, string messageValue)
      }
 
    char messageBytes[];
-   StringToCharArray(messageValue, messageBytes, 0, WHOLE_ARRAY);
+   StringToCharArray(messageValue, messageBytes, 0, WHOLE_ARRAY, CP_UTF8);
    if(ArraySize(messageBytes) > 0 && messageBytes[ArraySize(messageBytes) - 1] == 0)
       ArrayResize(messageBytes, ArraySize(messageBytes) - 1);
 
@@ -1876,7 +1925,7 @@ int connectorPostMinimalRouteAttempt(
       innerPayloadJson
    );
    char postData[];
-   int postLen = StringToCharArray(canonicalBody, postData, 0, WHOLE_ARRAY);
+   int postLen = StringToCharArray(canonicalBody, postData, 0, WHOLE_ARRAY, CP_UTF8);
    if(postLen > 0)
       postLen -= 1;
    ArrayResize(postData, postLen);
@@ -1944,7 +1993,7 @@ int connectorPostMinimalRouteAttempt(
          return(-1);
         }
      }
-   responseText = CharArrayToString(responseData, 0, WHOLE_ARRAY);
+   responseText = CharArrayToString(responseData, 0, WHOLE_ARRAY, CP_UTF8);
    return(httpCode);
   }
 

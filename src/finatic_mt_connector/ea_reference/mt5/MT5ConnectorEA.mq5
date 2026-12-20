@@ -1,15 +1,15 @@
-#property version   "1.20"
+#property version   "1.21"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT5 Connector v1.0.20 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.21 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT5 Connector v1.0.20 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.21 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT5 Connector v1.0.20 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.21 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.20"
+#define CONNECTOR_VERSION "1.0.21"
 
 input string Platform = "mt5";
 input string ConnectorId = "";
@@ -238,9 +238,9 @@ int OnInit()
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
 #ifdef CONNECTOR_HOSTED_BUILD
-   Print("MT5 Connector v1.0.20 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.21 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #else
-   Print("MT5 Connector v1.0.20: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
+   Print("MT5 Connector v1.0.21: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
          " transport=", (g_directHttp ? "direct" : "webrequest"));
 #endif
    return(INIT_SUCCEEDED);
@@ -1489,6 +1489,53 @@ ENUM_ORDER_TYPE_TIME connectorMt5TypeTime(string tifValue)
    return(ORDER_TIME_GTC);
   }
 
+// Retcodes after which the server may still have executed the request: timeout and no connection to the trade
+// server. Any other failing retcode means it was not executed.
+bool connectorIsIndeterminateTradeRetcode(uint retcode)
+  {
+   return(retcode == TRADE_RETCODE_TIMEOUT || retcode == TRADE_RETCODE_CONNECTION);
+  }
+
+// Looks for the order a timed-out OrderSend may have created: our magic, symbol, type and volume, a comment that
+// starts with the one we sent, set up since sentAt (pending orders and order history). Returns its ticket, or 0.
+long connectorFindSentOrder(const MqlTradeRequest &request, datetime sentAt)
+  {
+   for(int attempt = 0; attempt < 5; attempt++)
+     {
+      if(attempt > 0)
+         Sleep(500);
+      for(int pending = OrdersTotal() - 1; pending >= 0; pending--)
+        {
+         ulong pendingTicket = OrderGetTicket(pending);
+         if(pendingTicket == 0)
+            continue;
+         if(OrderGetInteger(ORDER_MAGIC) == (long)request.magic && OrderGetString(ORDER_SYMBOL) == request.symbol &&
+            OrderGetInteger(ORDER_TYPE) == (long)request.type &&
+            MathAbs(OrderGetDouble(ORDER_VOLUME_INITIAL) - request.volume) < 0.0000001 &&
+            OrderGetInteger(ORDER_TIME_SETUP) >= (long)sentAt &&
+            StringFind(OrderGetString(ORDER_COMMENT), request.comment) == 0)
+            return((long)pendingTicket);
+        }
+      if(!HistorySelect(sentAt, TimeCurrent() + 60))
+         continue;
+      for(int past = HistoryOrdersTotal() - 1; past >= 0; past--)
+        {
+         ulong pastTicket = HistoryOrderGetTicket(past);
+         if(pastTicket == 0)
+            continue;
+         if(HistoryOrderGetInteger(pastTicket, ORDER_MAGIC) == (long)request.magic &&
+            HistoryOrderGetString(pastTicket, ORDER_SYMBOL) == request.symbol &&
+            HistoryOrderGetInteger(pastTicket, ORDER_TYPE) == (long)request.type &&
+            MathAbs(HistoryOrderGetDouble(pastTicket, ORDER_VOLUME_INITIAL) - request.volume) < 0.0000001 &&
+            StringFind(HistoryOrderGetString(pastTicket, ORDER_COMMENT), request.comment) == 0 &&
+            HistoryOrderGetInteger(pastTicket, ORDER_STATE) != ORDER_STATE_REJECTED &&
+            HistoryOrderGetInteger(pastTicket, ORDER_STATE) != ORDER_STATE_CANCELED)
+            return((long)pastTicket);
+        }
+     }
+   return(0);
+  }
+
 void connectorExecutePlaceOrderCommand(string commandObject)
   {
    string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
@@ -1581,27 +1628,36 @@ void connectorExecutePlaceOrderCommand(string commandObject)
       return;
      }
 
+   datetime sentAt = TimeCurrent() - 5;
    ResetLastError();
    bool sent = OrderSend(tradeRequest, tradeResult);
    long ticket = (long)tradeResult.order;
    if(ticket <= 0)
       ticket = (long)tradeResult.deal;
+   bool recovered = false;
    if(!sent || (tradeResult.retcode != TRADE_RETCODE_DONE && tradeResult.retcode != TRADE_RETCODE_PLACED &&
       tradeResult.retcode != TRADE_RETCODE_DONE_PARTIAL))
      {
+      uint failureCode = tradeResult.retcode != 0 ? tradeResult.retcode : (uint)GetLastError();
       string failureComment = tradeResult.comment;
       if(StringLen(failureComment) < 1)
          failureComment = "OrderSend failed";
-      connectorPostCommandResultDetailed(
-         commandIdentifier,
-         false,
-         ticket,
-         tradeResult.retcode != 0 ? tradeResult.retcode : (uint)GetLastError(),
-         failureComment
-      );
-      return;
+      if(!connectorIsIndeterminateTradeRetcode(failureCode))
+        {
+         connectorPostCommandResultDetailed(commandIdentifier, false, ticket, failureCode, failureComment);
+         return;
+        }
+      // Unknown whether the server executed it: look for the order before answering.
+      ticket = connectorFindSentOrder(tradeRequest, sentAt);
+      if(ticket <= 0)
+        {
+         connectorPostCommandResultDetailed(commandIdentifier, false, 0, failureCode,
+            "OrderSend outcome unknown: the order may still execute", ",\"indeterminate\":true");
+         return;
+        }
+      recovered = true;
      }
-   string fillEvidence = (orderTypeValue == "market") ? connectorMarketFillEvidenceJson(tradeResult) : "";
+   string fillEvidence = (orderTypeValue == "market" && !recovered) ? connectorMarketFillEvidenceJson(tradeResult) : "";
    fillEvidence += ",\"applied_tif\":\"" + (StringLen(tifValue) > 0 ? tifValue : "gtc") + "\"";  // [tif]
    connectorPostCommandResultDetailed(commandIdentifier, true, ticket, tradeResult.retcode, tradeResult.comment, fillEvidence);
   }
