@@ -25,3 +25,7 @@ reports/
 
 # Release build output
 /dist/
+
+# Compiled EA binaries are CI/release artifacts only (see .github/workflows/ea-build.yml); never commit them.
+*.ex4
+*.ex5

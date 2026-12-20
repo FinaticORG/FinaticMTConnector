@@ -132,11 +132,6 @@ LEGACY = {
     "mt4": REF / "mt4/MT4ConnectorEA.mq4",
     "mt5": REF / "mt5/MT5ConnectorEA.mq5",
 }
-SYNC = {
-    "mt4": REF / "mt4/FinaticMT4SyncEA.mq4",
-    "mt5": REF / "mt5/FinaticMT5SyncEA.mq5",
-}
-CORE = REF / "mt5/FinaticSyncCore.mqh"
 
 
 @pytest.mark.parametrize("platform", ["mt4", "mt5"])
@@ -161,20 +156,3 @@ def test_legacy_ea_runner_token_and_standby(platform: str) -> None:
     )
     assert "CONNECTOR_STANDBY_HEARTBEAT_SECONDS 60" in source
     assert "on standby" in source
-
-
-def test_sync_core_runner_token_and_standby() -> None:
-    core = CORE.read_text(encoding="utf-8")
-    assert core == (REF / "mt4/FinaticSyncCore.mqh").read_text(encoding="utf-8")
-    assert (
-        'httpHeaders += "X-Finatic-Runner-Token: " + FinaticRunnerToken' in core
-    )
-    assert 'finaticExtractJsonStringField(body, "runner") == "standby"' in core
-    assert "!g_runnerStandby && finaticSnapshotDue()" in core
-    assert "if(!g_runnerStandby) // standby: never execute commands" in core
-    enqueue = core.split("bool finaticOutboxEnqueue(", 1)[1]
-    assert enqueue.split("\n", 3)[2].strip() == "if(g_runnerStandby)"
-    for path in SYNC.values():
-        assert 'input string FinaticRunnerToken = "";' in path.read_text(
-            encoding="utf-8"
-        )

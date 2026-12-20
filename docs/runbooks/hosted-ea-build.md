@@ -17,7 +17,7 @@ Market Watch: the EA hides every symbol the terminal lets go of. The terminal it
 symbols with open positions or pending orders. An order command selects its symbol first (and waits up to 3 s for
 a quote on market orders); the next trim releases it once nothing is open on it.
 
-Standby (`runner: "standby"`, see `docs/protocol/sync-v1.md`) behaves as in the customer build: no commands, no
+Standby (`runner: "standby"`, see the EA runtime specs) behaves as in the customer build: no commands, no
 events or snapshots, a 60 s heartbeat, and a fresh snapshot on return to `active`.
 
 ## Artifacts

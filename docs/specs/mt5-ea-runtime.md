@@ -37,8 +37,7 @@ incremented.
 Every ingest response may carry `runner: "active" | "standby"` (missing = active). On standby the EA executes no
 commands, posts no `events` or `snapshot`, heartbeats every 60 s and shows "This account is running on a hosted
 cloud terminal; this EA is on standby." on the chart. It resumes by itself (fresh snapshot first) when the server
-answers `runner: "active"`. The server enforces the same rules for EAs that predate the field. See
-`docs/protocol/sync-v1.md`, "Single runner: standby".
+answers `runner: "active"`. The server enforces the same rules for EAs that predate the field. The hosted terminal sends `X-Finatic-Runner-Token` (EA input `RunnerToken`, empty on a customer terminal, then no header). While standby the server answers `pending_commands: []`, `should_send_snapshot: false`, records no heartbeat, and still processes `command-result`.
 
 ## Security
 
