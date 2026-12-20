@@ -1,15 +1,15 @@
-#property version   "1.17"
+#property version   "1.18"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT5 Connector v1.0.17 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.18 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT5 Connector v1.0.17 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.18 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT5 Connector v1.0.17 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.18 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.17"
+#define CONNECTOR_VERSION "1.0.18"
 
 input string Platform = "mt5";
 input string ConnectorId = "";
@@ -238,9 +238,9 @@ int OnInit()
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
 #ifdef CONNECTOR_HOSTED_BUILD
-   Print("MT5 Connector v1.0.17 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.18 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #else
-   Print("MT5 Connector v1.0.17: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
+   Print("MT5 Connector v1.0.18: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
          " transport=", (g_directHttp ? "direct" : "webrequest"));
 #endif
    return(INIT_SUCCEEDED);
@@ -452,6 +452,20 @@ string connectorAccountTradeModeName(ENUM_ACCOUNT_TRADE_MODE tradeMode)
    return("");
   }
 
+// A snapshot may say "this is the complete open set of the logged-in account" only when the terminal is
+// connected to its trade server, a login is active and every list was built without a skipped row
+// (a disconnected terminal reports empty lists, which Core must never read as "everything closed").
+string connectorSnapshotCompleteJson(bool listsComplete)
+  {
+   if(!listsComplete)
+      return("");
+   if(TerminalInfoInteger(TERMINAL_CONNECTED) == 0)
+      return("");
+   if(AccountInfoInteger(ACCOUNT_LOGIN) <= 0)
+      return("");
+   return(",\"snapshot_complete\":true");
+  }
+
 string connectorBuildSnapshotInnerPayload()
   {
    string login = IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN));
@@ -476,6 +490,8 @@ string connectorBuildSnapshotInnerPayload()
       ",\"margin\":" + DoubleToString(margin, 2) +
       ",\"free_margin\":" + DoubleToString(freeMargin, 2) + "}]";
 
+   int positionsRead = 0;  // [snap]
+   int ordersRead = 0;  // [snap]
    string positionsJson = "[";
    int positionCount = PositionsTotal();
    for(int i = 0; i < positionCount; i++)
@@ -483,6 +499,7 @@ string connectorBuildSnapshotInnerPayload()
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0)
          continue;
+      positionsRead++;  // [snap]
       if(StringLen(positionsJson) > 1)
          positionsJson += ",";
       string symbol = connectorJsonEscape(PositionGetString(POSITION_SYMBOL));
@@ -517,6 +534,7 @@ string connectorBuildSnapshotInnerPayload()
       ulong orderTicket = OrderGetTicket(j);
       if(orderTicket == 0)
          continue;
+      ordersRead++;  // [snap]
       if(StringLen(ordersJson) > 1)
          ordersJson += ",";
       string orderSymbol = connectorJsonEscape(OrderGetString(ORDER_SYMBOL));
@@ -552,12 +570,15 @@ string connectorBuildSnapshotInnerPayload()
          "\",\"login\":\"" + login + "\"}";
      }
    ordersJson += "]";
+   // A skipped row or a set that changed while it was read means the lists are not whole.  // [snap]
+   bool listsComplete = (positionsRead == positionCount && ordersRead == orderCount &&  // [snap]
+                         PositionsTotal() == positionCount && OrdersTotal() == orderCount);  // [snap]
 
    return(
       "{\"accounts\":" + accountsJson +
       ",\"positions\":" + positionsJson +
       ",\"orders\":" + ordersJson +
-      ",\"balances\":[]}"
+      ",\"balances\":[]" + connectorSnapshotCompleteJson(listsComplete) + "}"
    );
   }
 

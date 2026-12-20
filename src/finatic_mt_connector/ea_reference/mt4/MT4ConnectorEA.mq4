@@ -1,15 +1,15 @@
-#property version   "1.17"
+#property version   "1.18"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT4 Connector v1.0.17 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.18 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT4 Connector v1.0.17 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.18 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT4 Connector v1.0.17 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.18 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.17"
+#define CONNECTOR_VERSION "1.0.18"
 
 input string Platform = "mt4";
 input string ConnectorId = "";
@@ -244,9 +244,9 @@ int OnInit()
    EventSetTimer(HeartbeatSeconds);
    Print(
 #ifdef CONNECTOR_HOSTED_BUILD
-      "MT4 Connector v1.0.17 (hosted build): timer=",
+      "MT4 Connector v1.0.18 (hosted build): timer=",
 #else
-      "MT4 Connector v1.0.17: timer=",
+      "MT4 Connector v1.0.18: timer=",
 #endif
       HeartbeatSeconds,
       "s base=",
@@ -463,6 +463,20 @@ string connectorAccountTradeModeName(ENUM_ACCOUNT_TRADE_MODE tradeMode)
    return("");
   }
 
+// A snapshot may say "this is the complete open set of the logged-in account" only when the terminal is
+// connected to its trade server, a login is active and every list was built without a skipped row
+// (a disconnected terminal reports empty lists, which Core must never read as "everything closed").
+string connectorSnapshotCompleteJson(bool listsComplete)
+  {
+   if(!listsComplete)
+      return("");
+   if(!IsConnected())
+      return("");
+   if(AccountNumber() <= 0)
+      return("");
+   return(",\"snapshot_complete\":true");
+  }
+
 string connectorBuildSnapshotInnerPayload()
   {
    string login = IntegerToString(AccountNumber());
@@ -487,6 +501,7 @@ string connectorBuildSnapshotInnerPayload()
       ",\"margin\":" + DoubleToString(margin, 2) +
       ",\"free_margin\":" + DoubleToString(freeMargin, 2) + "}]";
 
+   int ordersRead = 0;  // [snap]
    string positionsJson = "[";
    string ordersJson = "[";
    int orderCount = OrdersTotal();
@@ -494,6 +509,7 @@ string connectorBuildSnapshotInnerPayload()
      {
       if(!OrderSelect(j, SELECT_BY_POS, MODE_TRADES))
          continue;
+      ordersRead++;  // [snap]
       string orderSymbol = connectorJsonEscape(OrderSymbol());
       double orderVolume = OrderLots();
       int orderTicket = OrderTicket();
@@ -542,12 +558,14 @@ string connectorBuildSnapshotInnerPayload()
      }
    positionsJson += "]";
    ordersJson += "]";
+   // A skipped row or a set that changed while it was read means the list is not whole.  // [snap]
+   bool listsComplete = (ordersRead == orderCount && OrdersTotal() == orderCount);  // [snap]
 
    return(
       "{\"accounts\":" + accountsJson +
       ",\"positions\":" + positionsJson +
       ",\"orders\":" + ordersJson +
-      ",\"balances\":[]}"
+      ",\"balances\":[]" + connectorSnapshotCompleteJson(listsComplete) + "}"
    );
   }
 
