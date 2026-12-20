@@ -258,3 +258,59 @@ def test_place_executor_applies_tif_and_client_order_id(platform: str) -> None:
         )
     else:
         assert "StringSubstr(clientOrderId, 0, 27)" in place
+
+
+ACCOUNT_HARNESS = r"""
+string place(string id, string payload)
+  { return "{\"command_id\":\"" + id + "\",\"kind\":\"place_order\",\"payload\":" + payload + "}"; }
+
+int main()
+  {
+   g_accountLogin = 4242;
+   // the logged-in account: runs
+   check(!connectorOrderCommandRefused("place_order", place("a", "{\"account_number\":\"4242\",\"symbol\":\"EURUSD\"}")), "same account runs");
+   check(wire.empty(), "nothing posted when running");
+   // another account: refused with the login named, before any trade call
+   check(connectorOrderCommandRefused("place_order", place("b", "{\"account_number\":\"9999\"}")), "other account refused");
+   check(wire.size() == 1 && wire[0].find("\"accepted\":false") != string::npos
+         && wire[0].find("account mismatch: terminal is logged in to 4242") != string::npos, "mismatch result");
+   // every order kind is guarded
+   for (string kind : {"close_position", "cancel_order", "modify_order"})
+     {
+      wire.clear();
+      string body = "{\"command_id\":\"k" + kind + "\",\"kind\":\"" + kind + "\",\"payload\":{\"account_number\":\"1\"}}";
+      check(connectorOrderCommandRefused(kind, body), "kind guarded");
+     }
+   // a bare number works the same
+   wire.clear();
+   check(!connectorOrderCommandRefused("place_order", place("n1", "{\"account_number\":4242}")), "numeric same account runs");
+   check(connectorOrderCommandRefused("place_order", place("n2", "{\"account_number\":7}")), "numeric other account refused");
+   // no account named (older Core): run as before
+   wire.clear();
+   check(!connectorOrderCommandRefused("place_order", place("c", "{\"symbol\":\"EURUSD\"}")), "no account runs");
+   // the terminal switched login: the old account's order is refused
+   g_accountLogin = 5555;
+   check(connectorOrderCommandRefused("place_order", place("d", "{\"account_number\":\"4242\"}")), "login switched, refused");
+   std::cout << (failures ? "FAILED" : "OK") << "\n";
+   return failures ? 1 : 0;
+  }
+"""
+
+
+@pytest.mark.parametrize("platform", sorted(EAS))
+def test_order_for_another_account_is_refused(
+    platform: str, tmp_path: Path
+) -> None:
+    source = EAS[platform].read_text()
+    out = build_and_run(
+        tmp_path,
+        source=source,
+        roots=[
+            "connectorOrderCommandRefused",
+            "connectorPostCommandResultDetailed",
+        ],
+        stub={"connectorPostMinimalRoute"},
+        extra_globals=REPLAY_PRELUDE + memory_globals(source),
+        harness=ACCOUNT_HARNESS,
+    )
+    assert out.strip().endswith("OK"), out
