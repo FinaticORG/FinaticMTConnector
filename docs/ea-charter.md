@@ -112,3 +112,11 @@ stop-loss as `stop_price` on MT4 limit/stop rows and on MT5 limit rows.
 `modify_order` keeps a pending order's expiration (MT4 `OrderModify` and MT5 `TRADE_ACTION_MODIFY` used to clear it).
 MT4 refuses a modify whose `order_qty` differs from the order's volume (`MT4 cannot change the volume of an order`)
 instead of answering ok. JSON strings escape control characters as `\u00XX`.
+
+## Place-order timeouts (EA 1.0.21+)
+
+When `OrderSend` ends in an unknown state (MT4 errors 128, 142, 143; MT5 retcodes 10012 and 10031) the EA looks for the
+order in the order pool (our magic, symbol, type, volume, the comment it sent, opened since the send) for about two
+seconds. If it finds the order it reports it as accepted with its ticket. If not, it reports `accepted=false` with
+`"indeterminate": true` in `ea_result`; the order may still execute, so the caller must not blindly retry. MT4 also signs
+and posts text as UTF-8 (as MT5 does), so non-ASCII symbols and comments match what the server verifies.
