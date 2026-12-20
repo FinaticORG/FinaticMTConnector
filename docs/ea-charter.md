@@ -126,3 +126,12 @@ A connection can hold several MT logins and the terminal trades whichever is cur
 trade call the EA compares it with the logged-in account (`ACCOUNT_LOGIN` / `AccountNumber()`). A
 different account is answered `accepted:false`, `account mismatch: terminal is logged in to <login>`.
 No `account_number` (older Core) runs as before.
+
+## Deal costs (EA 1.0.17+)
+
+MT5 deal rows (history `deals[]` and the live `order.fill` event) carry `commission`, `swap`, `fee`
+(`DEAL_FEE`), `entry` (`in|out|inout|out_by`) and `magic`; history rows also carry `position_id`. Charges are
+signed account-currency amounts as the terminal reports them (a charge is negative). A deal the terminal's
+history cannot read yet sends none of the charge fields (never a false 0); the history sync fills them in.
+MT4 history rows carry `commission`, `swap` and `open_price` (`OrderOpenPrice()`) of the trade.
+Core maps `commission` + `fee` to the fill's `commission_fee`.
