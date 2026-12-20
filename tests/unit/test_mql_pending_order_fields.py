@@ -8,11 +8,7 @@ from mql_extract import REF, build_and_run
 MT5 = REF / "mt5/MT5ConnectorEA.mq5"
 MT4 = REF / "mt4/MT4ConnectorEA.mq4"
 
-COMMON = (
-    "#include <algorithm>\nint MathMax(int a, int b) { return std::max(a, b); }\n"
-    "inline string ShortToString(ushort c) { return string(1, (char)c); }\n"
-    "inline string StringFormat(const char *f, int v) { char b[32]; snprintf(b, sizeof(b), f, v); return b; }\n"
-)
+COMMON = "#include <algorithm>\nint MathMax(int a, int b) { return std::max(a, b); }\n"
 MOCK = {
     "mt5": COMMON + "#define SYMBOL_DIGITS 1\n"
     "long SymbolInfoInteger(string, int) { return 5; }\n",
