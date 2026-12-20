@@ -31,3 +31,7 @@ inline long AccountNumber() { return g_accountLogin; }
 #define ACCOUNT_LOGIN 0
 inline long AccountInfoInteger(int) { return g_accountLogin; }
 inline unsigned long GetTickCount() { return 0; }
+#ifndef SYMBOL_FILLING_FOK
+#define SYMBOL_FILLING_FOK 1
+#define SYMBOL_FILLING_IOC 2
+#endif
