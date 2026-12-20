@@ -1,4 +1,4 @@
-# Internal implementation. Customer entrypoint: install-ea.ps1 (Windows only).
+# Internal implementation. Customer entrypoints: setup-connector.ps1 (one-step setup) and install-ea.ps1 (EA file only). Windows only.
 Set-StrictMode -Version Latest
 $script:Assets = @(
   'MT4ConnectorEA.ex4', 'MT5ConnectorEA.ex5',
@@ -6,6 +6,8 @@ $script:Assets = @(
   'MT4ConnectorEA.build.log', 'MT5ConnectorEA.build.log',
   'build-provenance.txt', 'release-notes.md', 'install-ea.ps1', 'installer-core.ps1'
 )
+# Built when the release carries them (v1.0.7+): the no-DLL builds. Verified like the rest, never required.
+$script:OptionalAssets = @('MT4ConnectorEANoDLL.ex4', 'MT5ConnectorEANoDLL.ex5')
 $script:Repository = ('https://api.github.com/repos/' + (-join [char[]](70,105,110,97,116,105,99,79,82,71,47,70,105,110,97,116,105,99,77,84,67,111,110,110,101,99,116,111,114)))
 
 function Assert-ConnectorTag([string]$Tag) {
@@ -78,14 +80,23 @@ function Get-ConnectorRelease([string]$Tag, [string]$Directory) {
   if ($obj.type -cne 'commit' -or $obj.sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Unresolved release commit.' }
   $commit = $obj.sha
   $names = @($script:Assets) + @('checksums.sha256')
+  # Releases may carry more assets than this installer needs (for example the one-step setup scripts).
+  # Every asset must still be well formed and canonical; only the required ones are downloaded.
   $seen = @{}
-  if (@($release.assets).Count -ne $names.Count) { throw 'Unexpected release asset set.' }
   foreach ($asset in $release.assets) {
     $name = [string]$asset.name
-    if ($name -cnotin $names -or $seen.ContainsKey($name) -or $asset.size -le 0 -or $asset.size -gt 20971520) { throw 'Invalid release asset.' }
+    if ($name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9.-]*$' -or $seen.ContainsKey($name) -or $asset.size -le 0 -or $asset.size -gt 20971520) { throw 'Invalid release asset.' }
     $seen[$name] = $true
     $expectedUrl = "$($script:Repository.Replace('api.github.com/repos', 'github.com'))/releases/download/$Tag/$name"
     if ($asset.browser_download_url -cne $expectedUrl) { throw 'Noncanonical asset URL.' }
+  }
+  if (@($names | Where-Object { $seen.ContainsKey($_) }).Count -ne $names.Count) { throw 'Unexpected release asset set.' }
+  $optional = @($script:OptionalAssets | Where-Object { $seen.ContainsKey($_) })
+  $names = @($names) + $optional
+  foreach ($asset in $release.assets) {
+    $name = [string]$asset.name
+    if ($name -cnotin $names) { continue }
+    $expectedUrl = "$($script:Repository.Replace('api.github.com/repos', 'github.com'))/releases/download/$Tag/$name"
     $out = Join-Path $Directory $name
     # GitHub redirects to its asset CDN. Never execute a downloaded file here.
     Invoke-WebRequest -UseBasicParsing -Uri $expectedUrl -OutFile $out -TimeoutSec 120 -ErrorAction Stop | Out-Null
@@ -97,18 +108,18 @@ function Get-ConnectorRelease([string]$Tag, [string]$Directory) {
   foreach ($line in [IO.File]::ReadAllLines((Join-Path $Directory 'checksums.sha256'))) {
     if ($line -cnotmatch '^([0-9a-f]{64})  ([A-Za-z0-9.-]+)$') { throw 'Invalid checksum manifest.' }
     $hash = $Matches[1]; $name = $Matches[2]
-    if ($name -cnotin $script:Assets -or $hashes.ContainsKey($name)) { throw 'Invalid checksum asset.' }
+    if ($name -ceq 'checksums.sha256' -or -not $seen.ContainsKey($name) -or $hashes.ContainsKey($name)) { throw 'Invalid checksum asset.' }
     $hashes[$name] = $hash
   }
-  if ($hashes.Count -ne $script:Assets.Count) { throw 'Incomplete checksum manifest.' }
-  foreach ($name in $script:Assets) {
+  if (@(@($script:Assets) + $optional | Where-Object { $hashes.ContainsKey($_) }).Count -ne ($script:Assets.Count + $optional.Count)) { throw 'Incomplete checksum manifest.' }
+  foreach ($name in (@($script:Assets) + $optional)) {
     if ((Get-ConnectorHash (Join-Path $Directory $name)) -cne $hashes[$name]) { throw 'Checksum mismatch.' }
   }
   $provenance = [IO.File]::ReadAllLines((Join-Path $Directory 'build-provenance.txt'))
   $tags = @($provenance | Where-Object { $_ -cmatch '^release_tag=' })
   $commits = @($provenance | Where-Object { $_ -cmatch '^commit_sha=' })
   if ($tags.Count -ne 1 -or $tags[0] -cne "release_tag=$Tag" -or $commits.Count -ne 1 -or $commits[0] -cne "commit_sha=$commit") { throw 'Release provenance mismatch.' }
-  # Sources must declare the requested semantic version; never install Sync previews.
+  # Sources must declare the requested semantic version.
   foreach ($ext in @('4', '5')) {
     $source = [IO.File]::ReadAllText((Join-Path $Directory "MT$($ext)ConnectorEA.mq$ext"))
     $marker = '#define CONNECTOR_VERSION "' + $Tag.Substring(1) + '"'

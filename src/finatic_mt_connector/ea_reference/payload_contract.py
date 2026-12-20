@@ -20,6 +20,29 @@ from __future__ import annotations
 
 from typing import Any
 
+# Single runner (hosted MT coverage v2). A Finatic-hosted terminal sends its runner
+# token in this header; the customer's own EA sends no token. Every ingest and
+# /sync response carries ``runner``: ``active`` or ``standby``. A standby EA
+# executes no commands, sends no events or snapshots, and keeps a slow heartbeat
+# so it resumes by itself when the server answers ``active`` again. A response
+# without the field (older server) means active.
+RUNNER_TOKEN_HEADER = "X-Finatic-Runner-Token"
+RUNNER_FIELD = "runner"
+RUNNER_ACTIVE = "active"
+RUNNER_STANDBY = "standby"
+STANDBY_HEARTBEAT_INTERVAL_SECONDS = 60
+STANDBY_SKIPPED_ROUTES = frozenset({"events", "snapshot"})
+
+
+def runner_role_from_response(response_body: Any) -> str:
+    """Return ``standby`` only when the server says so; anything else is active."""
+    if (
+        isinstance(response_body, dict)
+        and response_body.get(RUNNER_FIELD) == RUNNER_STANDBY
+    ):
+        return RUNNER_STANDBY
+    return RUNNER_ACTIVE
+
 
 def _default_account_row(
     *,

@@ -1,7 +1,15 @@
-#property version   "1.05"
-#property description "MT4 Connector v1.0.5 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property version   "1.20"
+#ifdef CONNECTOR_HOSTED_BUILD
+#property description "MT4 Connector v1.0.20 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#else
+#ifdef CONNECTOR_NO_DLL_BUILD
+#property description "MT4 Connector v1.0.20 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#else
+#property description "MT4 Connector v1.0.20 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#endif
+#endif
 
-#define CONNECTOR_VERSION "1.0.5"
+#define CONNECTOR_VERSION "1.0.20"
 
 input string Platform = "mt4";
 input string ConnectorId = "";
@@ -13,6 +21,8 @@ input bool   SnapshotRequired = true;
 input int    HeartbeatSeconds = 15;
 input int    SecretVersion = 1;
 input bool   SignEnvelopes = true;
+// Set only on hosted cloud terminals by the provisioner. Leave empty on your own terminal.
+input string RunnerToken = "";
 input int    HistoryMaxRows = 80;
 
 #define CONNECTOR_MAX_PERSISTED_SEQUENCE 2147483647
@@ -24,6 +34,181 @@ bool   g_ingestConfigurationValid = false;
 string g_ingestBaseUrl = "";
 string g_webRequestAllowlistOrigin = "";
 string g_sequenceStateKey = "";
+// Single runner: true while the server answers runner:"standby" (a hosted cloud terminal runs this
+// account). A standby EA executes no commands and sends no events or snapshots; it keeps a
+// slow heartbeat and resumes by itself when the server answers runner:"active".
+bool     g_runnerStandby = false;
+datetime g_lastStandbyHeartbeat = 0;
+#define CONNECTOR_STANDBY_HEARTBEAT_SECONDS 60
+
+// ---- Transport. Three builds from this one source:
+// - Standard build (this file): HTTP goes through WinINet, so the terminal needs no WebRequest
+//   allow-list and any port works. MetaTrader only starts it with DLL imports allowed for this EA
+//   (the one-step setup allows that for this EA only).
+// - No-DLL build (the NoDLL wrapper defines CONNECTOR_NO_DLL_BUILD): WebRequest only, no DLL import at
+//   all, for terminals that forbid DLLs. It needs the ingest URL in the WebRequest allow-list.
+// - Hosted build (CONNECTOR_HOSTED_BUILD): WinINet, hosted cloud terminals only.
+#ifndef CONNECTOR_NO_DLL_BUILD
+#import "wininet.dll"
+int InternetOpenW(string agent, int accessType, string proxy, string proxyBypass, int flags);
+int InternetConnectW(int internet, string server, int port, string user, string password, int service, int flags, int context);
+int HttpOpenRequestW(int connection, string verb, string object, string version, string referer, int acceptTypes, uint flags, int context);
+int HttpSendRequestW(int request, string headers, int headersLength, char &optional[], int optionalLength);
+int HttpQueryInfoW(int request, int infoLevel, int &buffer, int &bufferLength, int &index);
+int InternetReadFile(int file, char &buffer[], int toRead, int &read);
+int InternetSetOptionW(int internet, int option, int &buffer, int bufferLength);
+int InternetCloseHandle(int internet);
+#import
+#define CONNECTOR_INET_OPEN_TYPE_PRECONFIG 0
+#define CONNECTOR_INET_SERVICE_HTTP 3
+#define CONNECTOR_INET_FLAG_SECURE 0x00800000
+#define CONNECTOR_INET_FLAG_RELOAD 0x80000000
+#define CONNECTOR_INET_FLAG_NO_CACHE_WRITE 0x04000000
+#define CONNECTOR_INET_FLAG_KEEP_CONNECTION 0x00400000
+#define CONNECTOR_INET_FLAG_NO_COOKIES 0x00080000
+#define CONNECTOR_HTTP_QUERY_STATUS_CODE 19
+#define CONNECTOR_HTTP_QUERY_FLAG_NUMBER 0x20000000
+#define CONNECTOR_INET_OPTION_CONNECT_TIMEOUT 2
+#define CONNECTOR_INET_OPTION_SEND_TIMEOUT 5
+#define CONNECTOR_INET_OPTION_RECEIVE_TIMEOUT 6
+int      g_directInternet = 0;  // one WinINet session per EA, reused (keeps TLS connections alive)
+
+// User-Agent of the direct (WinINet) transport.
+string connectorUserAgent()
+  {
+#ifdef CONNECTOR_HOSTED_BUILD
+   return("Connector/" + CONNECTOR_VERSION + " (hosted)");
+#else
+   return("Connector/" + CONNECTOR_VERSION);
+#endif
+  }
+
+// POSTs body to url through WinINet. Returns the HTTP status, or -1 when no response arrived.
+int connectorDirectHttpPost(string url, string headers, int timeoutMs, char &body[], char &response[])
+  {
+   ArrayResize(response, 0);
+   bool secure = (StringFind(url, "https://") == 0);
+   int schemeLength = secure ? 8 : (StringFind(url, "http://") == 0 ? 7 : -1);
+   if(schemeLength < 0)
+      return(-1);
+   string rest = StringSubstr(url, schemeLength);
+   int slash = StringFind(rest, "/");
+   string hostPort = (slash < 0) ? rest : StringSubstr(rest, 0, slash);
+   string path = (slash < 0) ? "/" : StringSubstr(rest, slash);
+   int port = secure ? 443 : 80;
+   string host = hostPort;
+   int colon = StringFind(hostPort, ":");
+   if(colon > 0)
+     {
+      host = StringSubstr(hostPort, 0, colon);
+      port = (int)StringToInteger(StringSubstr(hostPort, colon + 1));
+     }
+   if(g_directInternet == 0)
+     {
+      g_directInternet = InternetOpenW(connectorUserAgent(), CONNECTOR_INET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+      if(g_directInternet == 0)
+        {
+         Print("Connector HTTP: InternetOpen failed");
+         return(-1);
+        }
+      int timeout = timeoutMs;
+      InternetSetOptionW(g_directInternet, CONNECTOR_INET_OPTION_CONNECT_TIMEOUT, timeout, 4);
+      InternetSetOptionW(g_directInternet, CONNECTOR_INET_OPTION_SEND_TIMEOUT, timeout, 4);
+      InternetSetOptionW(g_directInternet, CONNECTOR_INET_OPTION_RECEIVE_TIMEOUT, timeout, 4);
+     }
+   int connection = InternetConnectW(g_directInternet, host, port, NULL, NULL, CONNECTOR_INET_SERVICE_HTTP, 0, 0);
+   if(connection == 0)
+     {
+      Print("Connector HTTP: InternetConnect failed");
+      return(-1);
+     }
+   uint flags = CONNECTOR_INET_FLAG_RELOAD | CONNECTOR_INET_FLAG_NO_CACHE_WRITE |
+                CONNECTOR_INET_FLAG_KEEP_CONNECTION | CONNECTOR_INET_FLAG_NO_COOKIES;
+   if(secure)
+      flags |= CONNECTOR_INET_FLAG_SECURE;
+   int request = HttpOpenRequestW(connection, "POST", path, "HTTP/1.1", NULL, 0, flags, 0);
+   if(request == 0)
+     {
+      Print("Connector HTTP: HttpOpenRequest failed");
+      InternetCloseHandle(connection);
+      return(-1);
+     }
+   int statusCode = -1;
+   if(HttpSendRequestW(request, headers, StringLen(headers), body, ArraySize(body)) == 0)
+      Print("Connector HTTP: HttpSendRequest failed");
+   else
+     {
+      int status = 0;
+      int statusLength = 4;
+      int index = 0;
+      if(HttpQueryInfoW(request, CONNECTOR_HTTP_QUERY_STATUS_CODE | CONNECTOR_HTTP_QUERY_FLAG_NUMBER, status, statusLength, index) != 0)
+         statusCode = status;
+      char chunk[];
+      ArrayResize(chunk, 8192);
+      int received = 0;
+      while(InternetReadFile(request, chunk, 8192, received) != 0 && received > 0)
+        {
+         int previous = ArraySize(response);
+         ArrayResize(response, previous + received);
+         ArrayCopy(response, chunk, previous, 0, received);
+        }
+     }
+   InternetCloseHandle(request);
+   InternetCloseHandle(connection);
+   return(statusCode);
+  }
+
+#else
+// No DLL import in this build: the WinINet transport does not exist and is never selected.
+int connectorDirectHttpPost(string url, string headers, int timeoutMs, char &body[], char &response[])
+  {
+   ArrayResize(response, 0);
+   return(-1);
+  }
+#endif
+
+bool     g_directHttp = false;  // true: WinINet transport (standard and hosted builds); false: WebRequest (no-DLL build)
+
+#ifdef CONNECTOR_HOSTED_BUILD
+// ---- Hosted build: MT4ConnectorEAHosted.mq4 defines CONNECTOR_HOSTED_BUILD and includes this file.
+// It runs only on hosted cloud terminals started by the provisioner:
+// - HTTP always goes through the direct transport above, so the terminal needs no WebRequest
+//   allow-list (and custom ports work). The terminal must allow DLL imports.
+// - RunnerToken is required (the single-runner token the provisioner registered).
+// - Market Watch stays empty: a symbol is selected only for an order and released afterwards.
+//   The terminal itself refuses to hide symbols with open orders or an open chart.
+// MT4 is 32-bit: WinINet handles are 32-bit ints.
+#define HOSTED_MARKET_WATCH_TRIM_SECONDS 300
+datetime g_hostedLastMarketWatchTrim = 0;
+
+// Hides every Market Watch symbol the terminal lets go of. The terminal keeps the chart symbol and
+// symbols with open orders, which is exactly what the connector still needs.
+void connectorHostedTrimMarketWatch()
+  {
+   g_hostedLastMarketWatchTrim = TimeLocal();
+   for(int index = SymbolsTotal(true) - 1; index >= 0; index--)
+     {
+      string symbolName = SymbolName(index, true);
+      if(symbolName != Symbol())
+         SymbolSelect(symbolName, false);
+     }
+  }
+
+bool connectorHostedValidateRuntime()
+  {
+   if(StringLen(RunnerToken) < 1)
+     {
+      Print("Connector hosted build: RunnerToken is required. This build runs only on hosted cloud terminals.");
+      return(false);
+     }
+   if(!MQLInfoInteger(MQL_DLLS_ALLOWED))
+     {
+      Print("Connector hosted build: allow DLL imports for this EA.");
+      return(false);
+     }
+   return(true);
+  }
+#endif
 
 int OnInit()
   {
@@ -35,6 +220,21 @@ int OnInit()
    g_ingestConfigurationValid = connectorValidateIngestConfiguration();
    if(!g_ingestConfigurationValid)
       return(INIT_FAILED);
+#ifdef CONNECTOR_HOSTED_BUILD
+   if(!connectorHostedValidateRuntime())
+     {
+      g_ingestConfigurationValid = false;
+      return(INIT_PARAMETERS_INCORRECT);
+     }
+   connectorHostedTrimMarketWatch();
+   g_directHttp = true;
+#else
+#ifdef CONNECTOR_NO_DLL_BUILD
+   g_directHttp = false;
+#else
+   g_directHttp = true;
+#endif
+#endif
    g_ingestBaseUrl = connectorTrimBaseUrl(IngestUrl);
    g_webRequestAllowlistOrigin = connectorExtractWebRequestAllowlistOrigin(g_ingestBaseUrl);
    g_sequenceStateKey = legacySequencePrefix() + ConnectorId;
@@ -43,16 +243,23 @@ int OnInit()
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
    Print(
-      "MT4 Connector v1.0.5: timer=",
+#ifdef CONNECTOR_HOSTED_BUILD
+      "MT4 Connector v1.0.20 (hosted build): timer=",
+#else
+      "MT4 Connector v1.0.20: timer=",
+#endif
       HeartbeatSeconds,
       "s base=",
       g_ingestBaseUrl,
       " signed=",
       SignEnvelopes,
       " allowlist=",
-      g_webRequestAllowlistOrigin
+      g_webRequestAllowlistOrigin,
+      " transport=",
+      (g_directHttp ? "direct" : "webrequest")
    );
-   connectorWarnIfIngestUrlUsesCustomPort();
+   if(!g_directHttp)
+      connectorWarnIfIngestUrlUsesCustomPort();  // WebRequest-only limit
    return(INIT_SUCCEEDED);
   }
 
@@ -81,6 +288,8 @@ void connectorWarnIfIngestUrlUsesCustomPort()
 void OnDeinit(const int reason)
   {
    EventKillTimer();
+   if(g_runnerStandby)
+      Comment("");
   }
 
 void OnTick()
@@ -91,10 +300,22 @@ void OnTimer()
   {
    if(!g_ingestConfigurationValid)
       return;
+#ifdef CONNECTOR_HOSTED_BUILD
+   if(TimeLocal() - g_hostedLastMarketWatchTrim >= HOSTED_MARKET_WATCH_TRIM_SECONDS)
+      connectorHostedTrimMarketWatch();
+#endif
+   if(g_runnerStandby)
+     {
+      if(TimeLocal() - g_lastStandbyHeartbeat < CONNECTOR_STANDBY_HEARTBEAT_SECONDS)
+         return;
+      g_lastStandbyHeartbeat = TimeLocal();
+     }
+   bool wasStandby = g_runnerStandby;
    string responseBody = connectorPostMinimalRoute("heartbeat", "{}");
-   if(StringLen(responseBody) == 0)
+   if(StringLen(responseBody) == 0 || g_runnerStandby)
       return;
-   if(connectorResponseRequestsSnapshot(responseBody))
+   // Back from standby: send a fresh snapshot (no data was sent while on standby).
+   if(wasStandby || connectorResponseRequestsSnapshot(responseBody))
       connectorPushSnapshot();
    connectorDrainPendingCommands(responseBody);
   }
@@ -195,6 +416,9 @@ string connectorJsonEscape(string value)
    string out = value;
    StringReplace(out, "\\", "\\\\");
    StringReplace(out, "\"", "\\\"");
+   // Control characters (a newline in an order comment) would make the JSON invalid.
+   for(int code = 1; code < 32; code++)
+      StringReplace(out, ShortToString((ushort)code), StringFormat("\\u%04x", code));
    return(out);
   }
 
@@ -242,6 +466,47 @@ string connectorAccountTradeModeName(ENUM_ACCOUNT_TRADE_MODE tradeMode)
    return("");
   }
 
+// Prices go on the wire with the symbol's own digits, never fewer than five: an instrument quoted
+// with more than five decimals used to serialize rounded or as 0.00000. An unknown symbol keeps
+// eight decimals so nothing is cut.
+string connectorPriceText(string symbolValue, double price)
+  {
+   int digits = 8;
+   if(StringLen(symbolValue) > 0)
+      digits = MathMax(5, (int)MarketInfo(symbolValue, MODE_DIGITS));
+   return(DoubleToString(price, digits));
+  }
+
+// Price fields of a pending order row. The entry price of a stop order is its trigger (stop_price);
+// the entry price of a limit order is its limit_price; a stop-limit order's limit is stopLimitPrice.
+// The attached stop-loss and take-profit travel in their own fields and never in stop_price.
+string connectorPendingOrderPricesJson(string symbolValue, bool isStopTrigger, double entryPrice,
+                                       double stopLimitPrice, double stopLoss, double takeProfit)
+  {
+   double limitPrice = isStopTrigger ? stopLimitPrice : entryPrice;
+   double stopPrice = isStopTrigger ? entryPrice : 0.0;
+   return(
+      "\"limit_price\":" + connectorPriceText(symbolValue, limitPrice) +
+      ",\"stop_price\":" + connectorPriceText(symbolValue, stopPrice) +
+      ",\"stop_loss\":" + connectorPriceText(symbolValue, stopLoss) +
+      ",\"take_profit\":" + connectorPriceText(symbolValue, takeProfit)
+   );
+  }
+
+// A snapshot may say "this is the complete open set of the logged-in account" only when the terminal is
+// connected to its trade server, a login is active and every list was built without a skipped row
+// (a disconnected terminal reports empty lists, which Core must never read as "everything closed").
+string connectorSnapshotCompleteJson(bool listsComplete)
+  {
+   if(!listsComplete)
+      return("");
+   if(!IsConnected())
+      return("");
+   if(AccountNumber() <= 0)
+      return("");
+   return(",\"snapshot_complete\":true");
+  }
+
 string connectorBuildSnapshotInnerPayload()
   {
    string login = IntegerToString(AccountNumber());
@@ -266,6 +531,7 @@ string connectorBuildSnapshotInnerPayload()
       ",\"margin\":" + DoubleToString(margin, 2) +
       ",\"free_margin\":" + DoubleToString(freeMargin, 2) + "}]";
 
+   int ordersRead = 0;  // [snap]
    string positionsJson = "[";
    string ordersJson = "[";
    int orderCount = OrdersTotal();
@@ -273,6 +539,7 @@ string connectorBuildSnapshotInnerPayload()
      {
       if(!OrderSelect(j, SELECT_BY_POS, MODE_TRADES))
          continue;
+      ordersRead++;  // [snap]
       string orderSymbol = connectorJsonEscape(OrderSymbol());
       double orderVolume = OrderLots();
       int orderTicket = OrderTicket();
@@ -286,9 +553,11 @@ string connectorBuildSnapshotInnerPayload()
             "{\"position_id\":\"" + IntegerToString(orderTicket) +
             "\",\"symbol\":\"" + orderSymbol +
             "\",\"volume\":" + DoubleToString(orderVolume, 4) +
-            ",\"price_open\":" + DoubleToString(OrderOpenPrice(), 5) +
-            ",\"stop_loss\":" + DoubleToString(OrderStopLoss(), 5) +
-            ",\"take_profit\":" + DoubleToString(OrderTakeProfit(), 5) +
+            ",\"price_open\":" + connectorPriceText(orderSymbol, OrderOpenPrice()) +
+            ",\"stop_loss\":" + connectorPriceText(orderSymbol, OrderStopLoss()) +
+            ",\"take_profit\":" + connectorPriceText(orderSymbol, OrderTakeProfit()) +
+            ",\"price_current\":" + connectorPriceText(orderSymbol, OrderClosePrice()) +
+            ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
             ",\"side\":\"" + side +
             "\",\"login\":\"" + login + "\"}";
          if(StringLen(ordersJson) > 1)
@@ -298,7 +567,7 @@ string connectorBuildSnapshotInnerPayload()
             "\",\"symbol\":\"" + orderSymbol +
             "\",\"volume_current\":" + DoubleToString(orderVolume, 4) +
             ",\"order_type\":\"market\",\"side\":\"" + side +
-            "\",\"status\":\"filled\",\"limit_price\":" + DoubleToString(OrderOpenPrice(), 5) +
+            "\",\"status\":\"filled\",\"limit_price\":" + connectorPriceText(orderSymbol, OrderOpenPrice()) +
             ",\"login\":\"" + login + "\"}";
         }
       else
@@ -311,20 +580,36 @@ string connectorBuildSnapshotInnerPayload()
             "\",\"volume_current\":" + DoubleToString(orderVolume, 4) +
             ",\"order_type\":\"" + connectorMt4OrderTypeName(orderType) +
             "\",\"side\":\"" + connectorMt4OrderSide(orderType) +
-            "\",\"status\":\"new\",\"limit_price\":" + DoubleToString(OrderOpenPrice(), 5) +
-            ",\"stop_price\":" + DoubleToString(OrderStopLoss(), 5) +
+            "\",\"status\":\"new\"," +
+            connectorPendingOrderPricesJson(
+               orderSymbol, (orderType == OP_BUYSTOP || orderType == OP_SELLSTOP), OrderOpenPrice(), 0.0,
+               OrderStopLoss(), OrderTakeProfit()) +
             ",\"time_setup\":\"" + TimeToString(OrderOpenTime(), TIME_DATE|TIME_SECONDS) +
             "\",\"login\":\"" + login + "\"}";
         }
      }
    positionsJson += "]";
    ordersJson += "]";
+   // A skipped row or a set that changed while it was read means the list is not whole.  // [snap]
+   bool listsComplete = (ordersRead == orderCount && OrdersTotal() == orderCount);  // [snap]
 
    return(
       "{\"accounts\":" + accountsJson +
       ",\"positions\":" + positionsJson +
       ",\"orders\":" + ordersJson +
-      ",\"balances\":[]}"
+      ",\"balances\":[]" + connectorSnapshotCompleteJson(listsComplete) + "}"
+   );
+  }
+
+// Broker charges and the entry price of the order currently selected in the history pool. MT4 keeps
+// one record per trade (open then close), so commission and swap are the trade's totals as the
+// terminal reports them (a charge is negative); Core turns commission into the fill's commission_fee.
+string connectorMt4TradeCostFieldsJson()
+  {
+   return(
+      ",\"commission\":" + DoubleToString(OrderCommission(), 8) +
+      ",\"swap\":" + DoubleToString(OrderSwap(), 8) +
+      ",\"open_price\":" + DoubleToString(OrderOpenPrice(), 8)
    );
   }
 
@@ -345,7 +630,7 @@ string connectorBuildTradeEventJson()
          "\",\"order_id\":\"" + IntegerToString(orderTicket) +
          "\",\"symbol\":\"" + symbol +
          "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
-         ",\"price\":" + DoubleToString(OrderOpenPrice(), 5) +
+         ",\"price\":" + connectorPriceText(symbol, OrderOpenPrice()) +
          ",\"side\":\"" + connectorMt4OrderSide(orderType) +
          "\",\"login\":\"" + login + "\"}}"
       );
@@ -356,7 +641,7 @@ string connectorBuildTradeEventJson()
       "\",\"symbol\":\"" + symbol +
       "\",\"side\":\"" + side +
       "\",\"status\":\"new\",\"order_type\":\"" + connectorMt4OrderTypeName(orderType) +
-      "\",\"limit_price\":" + DoubleToString(OrderOpenPrice(), 5) +
+      "\",\"limit_price\":" + connectorPriceText(symbol, OrderOpenPrice()) +
       ",\"volume\":" + DoubleToString(OrderLots(), 4) +
       ",\"login\":\"" + login + "\"}}"
    );
@@ -464,8 +749,9 @@ void connectorExecuteSyncHistoryCommand(string commandObject)
             "\",\"side\":\"" + connectorMt4OrderSide(orderType) +
             "\",\"status\":\"filled\",\"order_type\":\"" + connectorMt4OrderTypeName(orderType) +
             "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
-            ",\"close_price\":" + DoubleToString(OrderClosePrice(), 5) +
+            ",\"close_price\":" + connectorPriceText(orderSymbol, OrderClosePrice()) +
             ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
+            connectorMt4TradeCostFieldsJson() +
             // comment MUST close its quote before the next key or /events 422s
             // (orjson \"Extra data\") and transactions_synced_at never stamps → Syncing forever.
             ",\"comment\":\"" + connectorJsonEscape(OrderComment()) + "\"" +
@@ -499,8 +785,9 @@ void connectorExecuteSyncHistoryCommand(string commandObject)
             "\",\"side\":\"" + connectorMt4OrderSide(orderType) +
             "\",\"status\":\"filled\",\"order_type\":\"" + connectorMt4OrderTypeName(orderType) +
             "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
-            ",\"close_price\":" + DoubleToString(OrderClosePrice(), 5) +
+            ",\"close_price\":" + connectorPriceText(orderSymbol, OrderClosePrice()) +
             ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
+            connectorMt4TradeCostFieldsJson() +
             ",\"comment\":\"" + connectorJsonEscape(OrderComment()) + "\"" +
             ",\"open_time\":\"" + TimeToString(OrderOpenTime(), TIME_DATE|TIME_SECONDS) + "\"" +
             ",\"close_time\":\"" + TimeToString(OrderCloseTime(), TIME_DATE|TIME_SECONDS) + "\"" +
@@ -944,14 +1231,53 @@ bool connectorExtractJsonBoolField(string jsonObjectText, string fieldName, bool
    return(defaultValue);
   }
 
+// Recent command outcomes by command_id. Core never reuses an id, but the same command can reach
+// the EA twice (a lost response, a redelivery). A repeat is answered with the stored outcome and
+// never re-executed, so an order cannot be placed twice (MT-10).
+#define CONNECTOR_COMMAND_MEMORY_SLOTS 200
+string g_commandMemoryId[CONNECTOR_COMMAND_MEMORY_SLOTS];
+bool g_commandMemoryAccepted[CONNECTOR_COMMAND_MEMORY_SLOTS];
+long g_commandMemoryTicket[CONNECTOR_COMMAND_MEMORY_SLOTS];
+long g_commandMemoryRetcode[CONNECTOR_COMMAND_MEMORY_SLOTS];
+string g_commandMemoryComment[CONNECTOR_COMMAND_MEMORY_SLOTS];
+string g_commandMemoryExtra[CONNECTOR_COMMAND_MEMORY_SLOTS];
+int g_commandMemoryNext = 0;
+
+int connectorFindCommandMemory(string commandIdentifier)
+  {
+   if(StringLen(commandIdentifier) < 1)
+      return(-1);
+   for(int slot = 0; slot < CONNECTOR_COMMAND_MEMORY_SLOTS; slot++)
+      if(g_commandMemoryId[slot] == commandIdentifier)
+         return(slot);
+   return(-1);
+  }
+
+void connectorRememberCommandResult(string commandIdentifier, bool accepted, long ticket, long retcode,
+                                    string commentText, string extraEaResultJson)
+  {
+   if(StringLen(commandIdentifier) < 1 || connectorFindCommandMemory(commandIdentifier) >= 0)
+      return;
+   int slot = g_commandMemoryNext;
+   g_commandMemoryNext = (g_commandMemoryNext + 1) % CONNECTOR_COMMAND_MEMORY_SLOTS;
+   g_commandMemoryId[slot] = commandIdentifier;
+   g_commandMemoryAccepted[slot] = accepted;
+   g_commandMemoryTicket[slot] = ticket;
+   g_commandMemoryRetcode[slot] = retcode;
+   g_commandMemoryComment[slot] = commentText;
+   g_commandMemoryExtra[slot] = extraEaResultJson;
+  }
+
 void connectorPostCommandResultDetailed(
    string commandIdentifier,
    bool accepted,
    int ticket,
    int retcode,
-   string commentText
+   string commentText,
+   string extraEaResultJson = ""
   )
   {
+   connectorRememberCommandResult(commandIdentifier, accepted, (long)ticket, (long)retcode, commentText, extraEaResultJson);
    string escapedComment = connectorJsonEscape(commentText);
    string eaResult =
       "{\"received_at_ms\":" + IntegerToString(GetTickCount()) +
@@ -960,7 +1286,7 @@ void connectorPostCommandResultDetailed(
    if(ticket > 0)
       eaResult = eaResult + ",\"ticket\":" + IntegerToString(ticket) +
                  ",\"order_id\":\"" + IntegerToString(ticket) + "\"";
-   eaResult = eaResult + "}";
+   eaResult = eaResult + extraEaResultJson + "}";
    string acceptedLiteral = accepted ? "true" : "false";
    string innerPayload =
       "{\"command_id\":\"" + commandIdentifier +
@@ -977,6 +1303,36 @@ int connectorResolveMt4OrderCommand(string actionValue, string orderTypeValue)
    if(orderTypeValue == "limit")
       return(isBuy ? OP_BUYLIMIT : OP_SELLLIMIT);
    return(isBuy ? OP_BUYSTOP : OP_SELLSTOP);
+  }
+
+// A symbol just added to Market Watch has no quote until the terminal syncs it (about 1 s).
+void connectorWaitForQuote(string symbolValue)
+  {
+   for(int attempt = 0; attempt < 30 && MarketInfo(symbolValue, MODE_BID) <= 0.0; attempt++)
+     {
+      Sleep(100);
+      RefreshRates();
+     }
+  }
+
+// Time-in-force the EA can honour exactly as asked. Returns "" when it can, otherwise why not:
+// the order is then refused before any trade call, never sent as something else. MT4 pending
+// orders can only be GTC here: DAY and GTD need a UTC to trade-server time conversion that MT4
+// cannot do reliably (TimeCurrent is the last quote time, stale over a weekend), and IOC/FOK
+// have no MT4 request field. Market orders execute immediately, so DAY/GTC/GTD hold trivially.
+string connectorTifRefusal(string tifValue, bool isMarket)
+  {
+   if(StringLen(tifValue) < 1 || tifValue == "gtc")
+      return("");
+   if(tifValue == "day" || tifValue == "gtd")
+     {
+      if(isMarket)
+         return("");
+      return("MT4 pending orders support time_in_force gtc only");
+     }
+   if(tifValue == "ioc" || tifValue == "fok")
+      return("MT4 does not support time_in_force " + tifValue);
+   return("unsupported time_in_force");
   }
 
 void connectorExecutePlaceOrderCommand(string commandObject)
@@ -1009,6 +1365,25 @@ void connectorExecutePlaceOrderCommand(string commandObject)
       return;
      }
 
+   if(!SymbolSelect(symbolValue, true))
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, GetLastError(), "symbol select failed");
+      return;
+     }
+   string tifValue = connectorExtractJsonStringField(payloadObject, "time_in_force");  // [tif]
+   string clientOrderId = connectorExtractJsonStringField(payloadObject, "client_order_id");  // [tif]
+   string tifRefusal = connectorTifRefusal(tifValue, orderTypeValue == "market");  // [tif]
+   if(StringLen(tifRefusal) > 0)  // [tif]
+     {  // [tif]
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, tifRefusal);  // [tif]
+      return;  // [tif]
+     }  // [tif]
+   string orderComment = "connector";  // [tif]
+   if(StringLen(clientOrderId) > 0)  // [tif]
+      orderComment = StringSubstr(clientOrderId, 0, 27);  // [tif]
+   if(orderTypeValue == "market")
+      connectorWaitForQuote(symbolValue);
+
    int orderCommand = connectorResolveMt4OrderCommand(actionValue, orderTypeValue);
    double sendPrice = 0.0;
    if(orderTypeValue == "market")
@@ -1032,7 +1407,7 @@ void connectorExecutePlaceOrderCommand(string commandObject)
       20,
       stopLossPrice,
       takeProfitPrice,
-      "connector",
+      orderComment,
       CONNECTOR_EA_MAGIC,
       0,
       CLR_NONE
@@ -1042,7 +1417,8 @@ void connectorExecutePlaceOrderCommand(string commandObject)
       connectorPostCommandResultDetailed(commandIdentifier, false, 0, GetLastError(), "OrderSend failed");
       return;
      }
-   connectorPostCommandResultDetailed(commandIdentifier, true, ticket, 0, "ok");
+   string appliedTifJson = ",\"applied_tif\":\"" + (StringLen(tifValue) > 0 ? tifValue : "gtc") + "\"";  // [tif]
+   connectorPostCommandResultDetailed(commandIdentifier, true, ticket, 0, "ok", appliedTifJson);
   }
 
 void connectorExecuteCancelOrderCommand(string commandObject)
@@ -1120,8 +1496,17 @@ void connectorExecuteModifyOrderCommand(string commandObject)
    double nextStopLoss = clearStopLoss ? 0.0 : (stopLossPrice >= 0.0 ? stopLossPrice : OrderStopLoss());
    double nextTakeProfit = clearTakeProfit ? 0.0 : (takeProfitPrice >= 0.0 ? takeProfitPrice : OrderTakeProfit());
 
+   // MT4 cannot change the volume of an existing order; say so instead of answering "ok".
+   double requestedQuantity = connectorExtractJsonDoubleField(payloadObject, "order_qty", -1.0);
+   if(modifyTarget != "position_risk" && requestedQuantity >= 0.0 && MathAbs(requestedQuantity - OrderLots()) > 0.0000001)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, targetTicket, 0, "MT4 cannot change the volume of an order");
+      return;
+     }
+
    ResetLastError();
-   if(!OrderModify(targetTicket, nextPrice, nextStopLoss, nextTakeProfit, 0, CLR_NONE))
+   // Keep the pending order's own expiration: passing 0 would clear it.
+   if(!OrderModify(targetTicket, nextPrice, nextStopLoss, nextTakeProfit, OrderExpiration(), CLR_NONE))
      {
       connectorPostCommandResultDetailed(commandIdentifier, false, targetTicket, GetLastError(), "OrderModify failed");
       return;
@@ -1129,8 +1514,187 @@ void connectorExecuteModifyOrderCommand(string commandObject)
    connectorPostCommandResultDetailed(commandIdentifier, true, targetTicket, 0, "ok");
   }
 
+// get_bars (1.0.13): candles for one symbol and timeframe over a UTC range from the
+// terminal's own history (iTime/iOpen/...). Times go back raw (trade-server clock) with the
+// server and UTC clocks so Core converts. Capped lower than MT5 (200): WebRequest bodies
+// stay small. Nothing is sent to the broker; no order path is touched.
+int connectorTimeframeFromName(string name)
+  {
+   if(name == "M1")  return(PERIOD_M1);
+   if(name == "M5")  return(PERIOD_M5);
+   if(name == "M15") return(PERIOD_M15);
+   if(name == "M30") return(PERIOD_M30);
+   if(name == "H1")  return(PERIOD_H1);
+   if(name == "H4")  return(PERIOD_H4);
+   if(name == "D1")  return(PERIOD_D1);
+   return(0);
+  }
+
+void connectorExecuteGetBarsCommand(string commandObject)
+  {
+   string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+   string payloadObject = connectorExtractJsonObjectField(commandObject, "payload");
+   if(StringLen(commandIdentifier) < 1 || StringLen(payloadObject) < 2)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "missing command_id or payload");
+      return;
+     }
+   string barSymbol = connectorExtractJsonStringField(payloadObject, "symbol");
+   string timeframeName = connectorExtractJsonStringField(payloadObject, "timeframe");
+   int fromUtc = connectorExtractJsonIntField(payloadObject, "from_ts", 0);
+   int toUtc = connectorExtractJsonIntField(payloadObject, "to_ts", 0);
+   int maxBars = connectorExtractJsonIntField(payloadObject, "max_bars", 200);
+   int timeframe = connectorTimeframeFromName(timeframeName);
+   if(StringLen(barSymbol) < 1 || timeframe == 0 || fromUtc <= 0 || toUtc <= fromUtc)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "invalid get_bars payload (symbol, timeframe, from_ts, to_ts)");
+      return;
+     }
+   if(maxBars < 1)
+      maxBars = 1;
+   if(maxBars > 200)
+      maxBars = 200;
+   if(!SymbolSelect(barSymbol, true))
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "symbol not available on this account");
+      return;
+     }
+   // MT4 has no TimeTradeServer: the last tick time is the server clock (stale when the
+   // market is closed; Core checks the offset against the expected zone before using it).
+   int offsetSeconds = (int)(MathRound((double)(TimeCurrent() - TimeGMT()) / 900.0) * 900.0);
+   datetime fromServer = (datetime)(fromUtc + offsetSeconds);
+   datetime toServer = (datetime)(toUtc + offsetSeconds);
+   int newestIndex = iBarShift(barSymbol, timeframe, toServer, false);
+   int oldestIndex = iBarShift(barSymbol, timeframe, fromServer, false);
+   // The first read of a symbol/timeframe starts the history download and answers empty
+   // (seen live on Vantage MT4: first D1 and first H1 call fail, the next succeeds). Give
+   // the terminal a few seconds to load it before giving up.
+   for(int attempt = 0; attempt < 6 && (newestIndex < 0 || oldestIndex < 0 || iBars(barSymbol, timeframe) < 1); attempt++)
+     {
+      Sleep(500);
+      RefreshRates();
+      newestIndex = iBarShift(barSymbol, timeframe, toServer, false);
+      oldestIndex = iBarShift(barSymbol, timeframe, fromServer, false);
+     }
+   if(newestIndex < 0 || oldestIndex < 0 || iBars(barSymbol, timeframe) < 1)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, 0, GetLastError(), "no history for this symbol and timeframe");
+      return;
+     }
+   int digits = (int)MarketInfo(barSymbol, MODE_DIGITS);
+   string barsJson = "[";
+   int emitted = 0;
+   bool truncated = false;
+   for(int index = oldestIndex; index >= newestIndex; index--)
+     {
+      datetime barTime = iTime(barSymbol, timeframe, index);
+      if(barTime < fromServer || barTime > toServer)
+         continue;
+      if(emitted >= maxBars)
+        {
+         truncated = true;
+         break;
+        }
+      if(emitted > 0)
+         barsJson += ",";
+      barsJson += "[" + IntegerToString((int)barTime) +
+                  "," + DoubleToString(iOpen(barSymbol, timeframe, index), digits) +
+                  "," + DoubleToString(iHigh(barSymbol, timeframe, index), digits) +
+                  "," + DoubleToString(iLow(barSymbol, timeframe, index), digits) +
+                  "," + DoubleToString(iClose(barSymbol, timeframe, index), digits) +
+                  "," + IntegerToString((int)iVolume(barSymbol, timeframe, index)) + "]";
+      emitted++;
+     }
+   barsJson += "]";
+   string extra =
+      ",\"symbol\":\"" + connectorJsonEscape(barSymbol) + "\"" +
+      ",\"timeframe\":\"" + timeframeName + "\"" +
+      ",\"server_now_ts\":" + IntegerToString((int)TimeCurrent()) +
+      ",\"gmt_now_ts\":" + IntegerToString((int)TimeGMT()) +
+      ",\"server_offset_s\":" + IntegerToString(offsetSeconds) +
+      ",\"truncated\":" + (truncated ? "true" : "false") +
+      ",\"bars\":" + barsJson;
+   connectorPostCommandResultDetailed(commandIdentifier, true, 0, 0, "ok", extra);
+  }
+
+// Order-affecting commands are gated before any trade call (see connectorOrderCommandRefused).
+bool connectorIsOrderCommandKind(string commandKind)
+  {
+   return(commandKind == "place_order" || commandKind == "close_position" ||
+          commandKind == "cancel_order" || commandKind == "modify_order");
+  }
+
+// expires_at_ms is the server's epoch-ms deadline stamped when the command was queued, which is
+// the moment the API stops waiting and tells the caller the order failed. A command past it must
+// never reach the trade server. 0 / absent means no deadline (older Core), run as before.
+bool connectorCommandExpired(double expiresAtMs, double nowMs)
+  {
+   return(expiresAtMs > 0.0 && nowMs > expiresAtMs);
+  }
+
+// True when this command id already has an outcome: it is posted again, nothing is executed.
+bool connectorReplayCommandResult(string commandIdentifier)
+  {
+   int slot = connectorFindCommandMemory(commandIdentifier);
+   if(slot < 0)
+      return(false);
+   connectorPostCommandResultDetailed(commandIdentifier, g_commandMemoryAccepted[slot], (int)g_commandMemoryTicket[slot],
+                                      (int)g_commandMemoryRetcode[slot], g_commandMemoryComment[slot],
+                                      g_commandMemoryExtra[slot]);
+   return(true);
+  }
+
+// The account the order was meant for. Core sends it as a digit string; a bare number is accepted too.
+string connectorExtractAccountNumber(string payloadObject)
+  {
+   string accountText = connectorExtractJsonStringField(payloadObject, "account_number");
+   if(StringLen(accountText) > 0)
+      return(accountText);
+   double accountNumeric = connectorExtractJsonDoubleField(payloadObject, "account_number", 0.0);
+   if(accountNumeric > 0.0)
+      return(IntegerToString((long)accountNumeric));
+   return("");
+  }
+
+// An order must trade the account it was placed for. One connection can hold several logins, and the
+// terminal trades whichever login is current, so a command for another account is refused. Empty
+// means no account was named (older Core): run as before.
+bool connectorAccountMismatch(string wantedAccount, string loggedInAccount)
+  {
+   return(StringLen(wantedAccount) > 0 && wantedAccount != loggedInAccount);
+  }
+
+// True when the command was refused here (a failed result is already posted).
+bool connectorOrderCommandRefused(string commandKind, string commandObject)
+  {
+   if(!connectorIsOrderCommandKind(commandKind))
+      return(false);
+   string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+   if(connectorReplayCommandResult(commandIdentifier))
+      return(true);
+   double expiresAtMs = connectorExtractJsonDoubleField(commandObject, "expires_at_ms", 0.0);
+   if(connectorCommandExpired(expiresAtMs, (double)TimeGMT() * 1000.0))
+     {
+      if(StringLen(commandIdentifier) > 0)
+         connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "command expired");
+      return(true);
+     }
+   string loggedInAccount = IntegerToString((long)AccountNumber());
+   string wantedAccount = connectorExtractAccountNumber(connectorExtractJsonObjectField(commandObject, "payload"));
+   if(connectorAccountMismatch(wantedAccount, loggedInAccount))
+     {
+      if(StringLen(commandIdentifier) > 0)
+         connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0,
+            "account mismatch: terminal is logged in to " + loggedInAccount);
+      return(true);
+     }
+   return(false);
+  }
+
 void connectorDrainPendingCommands(string heartbeatResponseBody)
   {
+   if(g_runnerStandby)
+      return;  // standby: never execute commands (the server withholds them too)
    int searchPosition = StringFind(heartbeatResponseBody, "\"pending_commands\"", 0);
    if(searchPosition < 0)
       return;
@@ -1153,10 +1717,17 @@ void connectorDrainPendingCommands(string heartbeatResponseBody)
       if(StringLen(commandObject) < 2)
          break;
       string commandKind = connectorExtractJsonStringField(commandObject, "kind");
+      if(connectorOrderCommandRefused(commandKind, commandObject))
+        {
+         commandCursor = objectStart + StringLen(commandObject);
+         continue;
+        }
       if(commandKind == "sync_history")
          connectorExecuteSyncHistoryCommand(commandObject);
       else if(commandKind == "place_order")
          connectorExecutePlaceOrderCommand(commandObject);
+      else if(commandKind == "get_bars")
+         connectorExecuteGetBarsCommand(commandObject);
       else if(commandKind == "cancel_order")
          connectorExecuteCancelOrderCommand(commandObject);
       else if(commandKind == "modify_order")
@@ -1169,6 +1740,9 @@ void connectorDrainPendingCommands(string heartbeatResponseBody)
         }
       commandCursor = objectStart + StringLen(commandObject);
      }
+#ifdef CONNECTOR_HOSTED_BUILD
+   connectorHostedTrimMarketWatch();  // release order symbols the terminal no longer needs
+#endif
   }
 
 string connectorExtractJsonStringField(string jsonObjectText, string fieldName)
@@ -1317,43 +1891,58 @@ int connectorPostMinimalRouteAttempt(
       string signatureHex = connectorHmacSha256Hex(ConnectorSecret, canonicalBody);
       httpHeaders += wireHeaderPrefix() + "Signature: " + signatureHex + "\r\n";
      }
+   if(StringLen(RunnerToken) > 0)
+      httpHeaders += wireHeaderPrefix() + "Runner-Token: " + RunnerToken + "\r\n";
 
    char responseData[];
-   string responseHeaders;
    ResetLastError();
-   int httpCode = WebRequest(
-      "POST",
-      requestUrl,
-      httpHeaders,
-      12000,
-      postData,
-      responseData,
-      responseHeaders
-   );
-   if(httpCode == -1)
+   int httpCode = -1;
+   if(g_directHttp)
      {
-      int lastErrorCode = GetLastError();
-      Print(
-         "Connector WebRequest failed route=",
-         routeSuffix,
-         " err=",
-         lastErrorCode
+      httpCode = connectorDirectHttpPost(requestUrl, httpHeaders, 12000, postData, responseData);
+      if(httpCode == -1)
+        {
+         Print("Connector HTTP failed route=", routeSuffix);
+         return(-1);
+        }
+     }
+   else
+     {
+      string responseHeaders;
+      httpCode = WebRequest(
+         "POST",
+         requestUrl,
+         httpHeaders,
+         12000,
+         postData,
+         responseData,
+         responseHeaders
       );
-      if(lastErrorCode == 4060)
+      if(httpCode == -1)
+        {
+         int lastErrorCode = GetLastError();
          Print(
-            "Connector err 4060: URL not allowed. Add ",
-            g_webRequestAllowlistOrigin,
-            " under Tools->Options->Expert Advisors, then restart MT4."
+            "Connector WebRequest failed route=",
+            routeSuffix,
+            " err=",
+            lastErrorCode
          );
-      else if(lastErrorCode == 5200)
-         Print(
-            "Connector err 5200: TCP connect failed (allowlist is OK). Confirm Background is running at ",
-            g_webRequestAllowlistOrigin,
-            ". Test in cmd: curl ",
-            g_webRequestAllowlistOrigin,
-            "/docs — broker-branded MT4 builds may block external WebRequest entirely."
-         );
-      return(-1);
+         if(lastErrorCode == 4060)
+            Print(
+               "Connector err 4060: URL not allowed. Add ",
+               g_webRequestAllowlistOrigin,
+               " under Tools->Options->Expert Advisors (Allow WebRequest for listed URL), then restart MT4."
+            );
+         else if(lastErrorCode == 5200)
+            Print(
+               "Connector err 5200: TCP connect failed (allowlist is OK). Confirm Background is running at ",
+               g_webRequestAllowlistOrigin,
+               ". Test in cmd: curl ",
+               g_webRequestAllowlistOrigin,
+               "/docs — broker-branded MT4 builds may block external WebRequest entirely."
+            );
+         return(-1);
+        }
      }
    responseText = CharArrayToString(responseData, 0, WHOLE_ARRAY);
    return(httpCode);
@@ -1448,8 +2037,30 @@ bool connectorSequenceRecoveryParserSelfTest()
    return(true);
   }
 
+// Reads the additive "runner" field of an ingest response. Missing field (older server) = active.
+void connectorUpdateRunnerRole(string responseText)
+  {
+   bool standby = (connectorExtractJsonStringField(responseText, "runner") == "standby");
+   if(standby == g_runnerStandby)
+      return;
+   g_runnerStandby = standby;
+   if(standby)
+     {
+      g_lastStandbyHeartbeat = TimeLocal();
+      Print("This account is running on a hosted cloud terminal; this EA is on standby (no orders, no data sent).");
+      Comment("This account is running on a hosted cloud terminal; this EA is on standby.");
+     }
+   else
+     {
+      Print("Connector: this EA is the active connector again; resuming.");
+      Comment("");
+     }
+  }
+
 string connectorPostMinimalRoute(string routeSuffix, string innerPayloadJson)
   {
+   if(g_runnerStandby && (routeSuffix == "events" || routeSuffix == "snapshot"))
+      return("");  // standby: the cloud terminal reports this account
    if(g_ingestSequence > CONNECTOR_MAX_RECOVERABLE_SEQUENCE)
      {
       Print("Connector sequence exhausted; refusing request before send.");
@@ -1466,6 +2077,7 @@ string connectorPostMinimalRoute(string routeSuffix, string innerPayloadJson)
      {
       g_ingestSequence++;
       connectorPersistIngestSequence();
+      connectorUpdateRunnerRole(responseText);
       return(responseText);
      }
 
@@ -1493,6 +2105,7 @@ string connectorPostMinimalRoute(string routeSuffix, string innerPayloadJson)
         {
          g_ingestSequence = expectedSequence + 1;
          connectorPersistIngestSequence();
+         connectorUpdateRunnerRole(retryResponseText);
          return(retryResponseText);
         }
       Print("Connector sequence recovery failed route=", routeSuffix, " status=", retryHttpCode);

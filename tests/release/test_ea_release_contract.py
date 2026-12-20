@@ -43,8 +43,9 @@ def _project_version() -> str:
 
 
 def _property_version(version: str) -> str:
+    # major.(minor*100+patch, at least two digits): numerically increasing (1.0.9 -> 1.09, 1.0.10 -> 1.10, 1.1.0 -> 1.100).
     major, minor, patch = version.split(".")
-    return f"{major}.{minor}{patch}"
+    return f"{major}.{int(minor) * 100 + int(patch):02d}"
 
 
 def test_ea_version_markers_match_package_version() -> None:
@@ -404,7 +405,12 @@ def test_metaeditor_is_awaited_and_judged_by_log_not_exit_code() -> None:
             " | Out-Null"
         ) in workflow
     assert "compilation command failed. Exit code" not in workflow
-    assert workflow.count("$global:LASTEXITCODE = 0") == 2
+    # Customer MT4, customer MT5, the no-DLL loop and the hosted loop (one reset per MetaEditor call).
+    assert workflow.count("$global:LASTEXITCODE = 0") == 4
+    assert (
+        '& $hostedEditorPath /compile:"$wrapperPath" /log:"$hostedLogPath"'
+        " | Out-Null"
+    ) in workflow
 
 
 def test_local_metaeditor_is_awaited_and_judged_by_outputs_not_exit_code() -> (
@@ -445,7 +451,8 @@ def test_local_metaeditor_is_awaited_and_judged_by_outputs_not_exit_code() -> (
         assert compile_position < exit_code_position < reset_position
         assert reset_position < min(log_gate_position, binary_gate_position)
 
-    assert local_release.count("$global:LASTEXITCODE = 0") == 2
+    # Customer MT4, customer MT5, and the no-DLL loop.
+    assert local_release.count("$global:LASTEXITCODE = 0") == 3
     assert "$LASTEXITCODE -ne 0" not in local_release
     assert "compilation failed." not in local_release
     assert "$compiledFile.Length -le 0" in local_release
@@ -470,3 +477,24 @@ def test_dry_run_never_touches_a_release() -> None:
     dry_run_guard = "github.event.inputs.dry_run != 'true'"
     assert dry_run_guard in workflow[refuse_step : refuse_step + 200]
     assert dry_run_guard in workflow[release_step : release_step + 200]
+
+
+def test_position_rows_carry_current_price_and_profit() -> None:
+    for platform, path in (("mt4", MT4_SOURCE), ("mt5", MT5_SOURCE)):
+        source = path.read_text(encoding="utf-8")
+        assert '\\"price_current\\":' in source, path
+        assert '\\"profit\\":' in source, path
+        if platform == "mt5":
+            assert "PositionGetDouble(POSITION_PRICE_CURRENT)" in source
+            assert "PositionGetDouble(POSITION_PROFIT)" in source
+
+
+def test_no_compiled_ea_binaries_are_tracked() -> None:
+    tracked = subprocess.run(
+        ["git", "ls-files", "*.ex4", "*.ex5"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    assert tracked == []
