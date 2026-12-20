@@ -21,6 +21,8 @@ inline string DoubleToString(double n, int digits) { char b[64]; snprintf(b, siz
 inline double StringToDouble(string s) { return atof(s.c_str()); }
 inline long StringToInteger(string s) { return atol(s.c_str()); }
 inline int StringReplace(string &s, string from, string to) { size_t p = 0; int n = 0; while ((p = s.find(from, p)) != s.npos) { s.replace(p, from.size(), to); p += to.size(); n++; } return n; }
+inline string ShortToString(ushort c) { return string(1, (char)c); }
+template<class... T> string StringFormat(const char *f, T... a) { char b[256]; snprintf(b, sizeof(b), f, a...); return b; }
 inline int StringToLower(string &s) { for (auto &c : s) c = (char)tolower(c); return 1; }
 template<class... T> void Print(T... args) {}
 long g_nowGmt = 1000000;         // seconds

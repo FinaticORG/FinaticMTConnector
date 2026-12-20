@@ -101,3 +101,14 @@ Price fields on the wire (snapshot, history, live events, market-order `fill_pri
 (`SYMBOL_DIGITS` / `MODE_DIGITS`) with a floor of five decimals, so existing output for 5-digit symbols is
 unchanged and instruments quoted with more decimals are no longer rounded to `0.00000`. A symbol whose digits
 cannot be read keeps eight decimals. Volume keeps four decimals (unchanged).
+
+## Pending-order rows and modify (EA 1.0.20+)
+
+Snapshot pending-order rows report `stop_price` only for stop and stop-limit orders (the trigger); a limit order carries
+`limit_price` and `stop_price: 0`, and a stop order carries `limit_price: 0` (a stop-limit order's `limit_price` is its limit).
+The attached stop-loss and take-profit are sent as `stop_loss` and `take_profit` on the row. Earlier EAs sent the
+stop-loss as `stop_price` on MT4 limit/stop rows and on MT5 limit rows.
+
+`modify_order` keeps a pending order's expiration (MT4 `OrderModify` and MT5 `TRADE_ACTION_MODIFY` used to clear it).
+MT4 refuses a modify whose `order_qty` differs from the order's volume (`MT4 cannot change the volume of an order`)
+instead of answering ok. JSON strings escape control characters as `\u00XX`.

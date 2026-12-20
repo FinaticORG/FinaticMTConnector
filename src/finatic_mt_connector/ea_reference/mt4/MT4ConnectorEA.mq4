@@ -1,15 +1,15 @@
-#property version   "1.19"
+#property version   "1.20"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT4 Connector v1.0.19 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.20 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT4 Connector v1.0.19 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.20 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT4 Connector v1.0.19 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.20 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.19"
+#define CONNECTOR_VERSION "1.0.20"
 
 input string Platform = "mt4";
 input string ConnectorId = "";
@@ -244,9 +244,9 @@ int OnInit()
    EventSetTimer(HeartbeatSeconds);
    Print(
 #ifdef CONNECTOR_HOSTED_BUILD
-      "MT4 Connector v1.0.19 (hosted build): timer=",
+      "MT4 Connector v1.0.20 (hosted build): timer=",
 #else
-      "MT4 Connector v1.0.19: timer=",
+      "MT4 Connector v1.0.20: timer=",
 #endif
       HeartbeatSeconds,
       "s base=",
@@ -416,6 +416,9 @@ string connectorJsonEscape(string value)
    string out = value;
    StringReplace(out, "\\", "\\\\");
    StringReplace(out, "\"", "\\\"");
+   // Control characters (a newline in an order comment) would make the JSON invalid.
+   for(int code = 1; code < 32; code++)
+      StringReplace(out, ShortToString((ushort)code), StringFormat("\\u%04x", code));
    return(out);
   }
 
@@ -472,6 +475,22 @@ string connectorPriceText(string symbolValue, double price)
    if(StringLen(symbolValue) > 0)
       digits = MathMax(5, (int)MarketInfo(symbolValue, MODE_DIGITS));
    return(DoubleToString(price, digits));
+  }
+
+// Price fields of a pending order row. The entry price of a stop order is its trigger (stop_price);
+// the entry price of a limit order is its limit_price; a stop-limit order's limit is stopLimitPrice.
+// The attached stop-loss and take-profit travel in their own fields and never in stop_price.
+string connectorPendingOrderPricesJson(string symbolValue, bool isStopTrigger, double entryPrice,
+                                       double stopLimitPrice, double stopLoss, double takeProfit)
+  {
+   double limitPrice = isStopTrigger ? stopLimitPrice : entryPrice;
+   double stopPrice = isStopTrigger ? entryPrice : 0.0;
+   return(
+      "\"limit_price\":" + connectorPriceText(symbolValue, limitPrice) +
+      ",\"stop_price\":" + connectorPriceText(symbolValue, stopPrice) +
+      ",\"stop_loss\":" + connectorPriceText(symbolValue, stopLoss) +
+      ",\"take_profit\":" + connectorPriceText(symbolValue, takeProfit)
+   );
   }
 
 // A snapshot may say "this is the complete open set of the logged-in account" only when the terminal is
@@ -561,8 +580,10 @@ string connectorBuildSnapshotInnerPayload()
             "\",\"volume_current\":" + DoubleToString(orderVolume, 4) +
             ",\"order_type\":\"" + connectorMt4OrderTypeName(orderType) +
             "\",\"side\":\"" + connectorMt4OrderSide(orderType) +
-            "\",\"status\":\"new\",\"limit_price\":" + connectorPriceText(orderSymbol, OrderOpenPrice()) +
-            ",\"stop_price\":" + connectorPriceText(orderSymbol, OrderStopLoss()) +
+            "\",\"status\":\"new\"," +
+            connectorPendingOrderPricesJson(
+               orderSymbol, (orderType == OP_BUYSTOP || orderType == OP_SELLSTOP), OrderOpenPrice(), 0.0,
+               OrderStopLoss(), OrderTakeProfit()) +
             ",\"time_setup\":\"" + TimeToString(OrderOpenTime(), TIME_DATE|TIME_SECONDS) +
             "\",\"login\":\"" + login + "\"}";
         }
@@ -1475,8 +1496,17 @@ void connectorExecuteModifyOrderCommand(string commandObject)
    double nextStopLoss = clearStopLoss ? 0.0 : (stopLossPrice >= 0.0 ? stopLossPrice : OrderStopLoss());
    double nextTakeProfit = clearTakeProfit ? 0.0 : (takeProfitPrice >= 0.0 ? takeProfitPrice : OrderTakeProfit());
 
+   // MT4 cannot change the volume of an existing order; say so instead of answering "ok".
+   double requestedQuantity = connectorExtractJsonDoubleField(payloadObject, "order_qty", -1.0);
+   if(modifyTarget != "position_risk" && requestedQuantity >= 0.0 && MathAbs(requestedQuantity - OrderLots()) > 0.0000001)
+     {
+      connectorPostCommandResultDetailed(commandIdentifier, false, targetTicket, 0, "MT4 cannot change the volume of an order");
+      return;
+     }
+
    ResetLastError();
-   if(!OrderModify(targetTicket, nextPrice, nextStopLoss, nextTakeProfit, 0, CLR_NONE))
+   // Keep the pending order's own expiration: passing 0 would clear it.
+   if(!OrderModify(targetTicket, nextPrice, nextStopLoss, nextTakeProfit, OrderExpiration(), CLR_NONE))
      {
       connectorPostCommandResultDetailed(commandIdentifier, false, targetTicket, GetLastError(), "OrderModify failed");
       return;
