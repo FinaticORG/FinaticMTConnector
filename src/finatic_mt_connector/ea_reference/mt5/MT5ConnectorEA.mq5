@@ -804,11 +804,12 @@ void connectorExecuteSyncHistoryCommand(string commandObject)
                ordersJson += ",";
             string orderSymbol = connectorJsonEscape(HistoryOrderGetString(orderTicket, ORDER_SYMBOL));
             long orderType = HistoryOrderGetInteger(orderTicket, ORDER_TYPE);
+            string orderStatus = connectorMt5TerminalOrderStatus(HistoryOrderGetInteger(orderTicket, ORDER_STATE));
             ordersJson +=
                "{\"order_id\":\"" + IntegerToString((long)orderTicket) +
                "\",\"symbol\":\"" + orderSymbol +
                "\",\"side\":\"" + connectorMt5OrderSide(orderType) +
-               "\",\"status\":\"filled\",\"order_type\":\"" + connectorMt5OrderTypeName(orderType) +
+               "\",\"status\":\"" + orderStatus + "\",\"order_type\":\"" + connectorMt5OrderTypeName(orderType) +
                "\",\"limit_price\":" + connectorPriceText(orderSymbol, HistoryOrderGetDouble(orderTicket, ORDER_PRICE_OPEN)) +
                ",\"volume_current\":" + DoubleToString(HistoryOrderGetDouble(orderTicket, ORDER_VOLUME_CURRENT), 4) +
                ",\"login\":\"" + login + "\"}";
@@ -852,11 +853,12 @@ void connectorExecuteSyncHistoryCommand(string commandObject)
                ordersJson += ",";
             string orderSymbol = connectorJsonEscape(HistoryOrderGetString(orderTicket, ORDER_SYMBOL));
             long orderType = HistoryOrderGetInteger(orderTicket, ORDER_TYPE);
+            string orderStatus = connectorMt5TerminalOrderStatus(HistoryOrderGetInteger(orderTicket, ORDER_STATE));
             ordersJson +=
                "{\"order_id\":\"" + IntegerToString((long)orderTicket) +
                "\",\"symbol\":\"" + orderSymbol +
                "\",\"side\":\"" + connectorMt5OrderSide(orderType) +
-               "\",\"status\":\"filled\",\"order_type\":\"" + connectorMt5OrderTypeName(orderType) +
+               "\",\"status\":\"" + orderStatus + "\",\"order_type\":\"" + connectorMt5OrderTypeName(orderType) +
                "\",\"limit_price\":" + connectorPriceText(orderSymbol, HistoryOrderGetDouble(orderTicket, ORDER_PRICE_OPEN)) +
                ",\"volume_current\":" + DoubleToString(HistoryOrderGetDouble(orderTicket, ORDER_VOLUME_CURRENT), 4) +
                ",\"login\":\"" + login + "\"}";
