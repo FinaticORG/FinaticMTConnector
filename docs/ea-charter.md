@@ -135,3 +135,12 @@ signed account-currency amounts as the terminal reports them (a charge is negati
 history cannot read yet sends none of the charge fields (never a false 0); the history sync fills them in.
 MT4 history rows carry `commission`, `swap` and `open_price` (`OrderOpenPrice()`) of the trade.
 Core maps `commission` + `fee` to the fill's `commission_fee`.
+
+## Complete snapshots (EA 1.0.18+)
+
+The snapshot payload carries `"snapshot_complete": true` only when it is the complete open set of the
+logged-in account: the terminal is connected to its trade server (`TERMINAL_CONNECTED` / `IsConnected()`), a
+login is active, no row was skipped while reading positions/orders, and the position/order count did not
+change during the read. Otherwise the field is omitted. Core closes positions and orders missing from a
+snapshot only when the field is `true`; a disconnected terminal reports empty lists and must never close
+anything. EAs before 1.0.18 never send it, so Core leaves their rows untouched.

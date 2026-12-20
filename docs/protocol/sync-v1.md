@@ -74,6 +74,7 @@ baseline.
 - `events[].seq` is the outbox sequence (per connector and `epoch`), not the legacy HMAC sequence. Sync polls never
   consume the legacy sequence.
 - `hold_ms` is `0` whenever the EA has an outbox, pending results or a due snapshot, so acks are not delayed.
+- `snapshot` may carry `snapshot_complete: true` (EA 1.0.18+): the full open set of the logged-in account, built while connected to the trade server with no skipped row. Core closes rows absent from a complete snapshot only; absent or false means close nothing.
 - `snapshot` is sent at start, when the server asks (`should_send_snapshot`), and after outbox overflow or an MT4
   close; a refused snapshot is retried at most every 30 s.
 - `retcode` is the raw broker result: MT5 trade-server retcode, MT4 `GetLastError()` code. Policy and

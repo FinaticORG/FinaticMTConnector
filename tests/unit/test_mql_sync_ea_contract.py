@@ -173,6 +173,18 @@ def _without_tif_edits(body: str) -> str:
     return body.replace(', "ok", appliedTifJson);', ', "ok");')
 
 
+def _without_snapshot_complete_edit(body: str) -> str:
+    """Undo the documented snapshot_complete edit (lines tagged ``[snap]`` and the return tail)."""
+    body = "\n".join(
+        line for line in body.split("\n") if "// [snap]" not in line
+    )
+    return re.sub(
+        r'",\\"balances\\":\[\]" \+ (?:connector|finatic)SnapshotCompleteJson\(listsComplete\) \+ "\}"',
+        '",\\"balances\\":[]}"',
+        body,
+    )
+
+
 @pytest.mark.parametrize(("platform", "ea", "core", "legacy"), EAS)
 def test_executors_and_json_helpers_are_unchanged_from_legacy(
     platform: str, ea: Path, core: Path, legacy: Path
@@ -190,7 +202,9 @@ def test_executors_and_json_helpers_are_unchanged_from_legacy(
             # still sends trade-server wall clock.
             assert _without_utc_time_edits(
                 new[name]
-            ) == _without_utc_time_edits(old[name]), name
+            ) == _without_utc_time_edits(
+                _without_snapshot_complete_edit(old[name])
+            ), name
             continue
         if name == "finaticExecutePlaceOrderCommand" and platform == "mt5":
             assert new[name] == _without_fill_evidence_edit(
