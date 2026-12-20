@@ -112,6 +112,10 @@ function Read-ConnectorText([string]$Path) {
 
 # Limits a file to the current user (no inherited access). The chart holds the connector secret.
 function Set-ConnectorOwnerOnlyAcl([string]$Path) {
+  if ($PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {  # fixtures on Linux/macOS
+    [IO.File]::SetUnixFileMode($Path, [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite)
+    return
+  }
   $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
   $acl = New-Object Security.AccessControl.FileSecurity
   $acl.SetAccessRuleProtection($true, $false)
