@@ -1,15 +1,15 @@
-#property version   "1.15"
+#property version   "1.16"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT5 Connector v1.0.15 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.16 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT5 Connector v1.0.15 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.16 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT5 Connector v1.0.15 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.16 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.15"
+#define CONNECTOR_VERSION "1.0.16"
 
 input string Platform = "mt5";
 input string ConnectorId = "";
@@ -238,9 +238,9 @@ int OnInit()
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
 #ifdef CONNECTOR_HOSTED_BUILD
-   Print("MT5 Connector v1.0.15 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.16 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #else
-   Print("MT5 Connector v1.0.15: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
+   Print("MT5 Connector v1.0.16: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
          " transport=", (g_directHttp ? "direct" : "webrequest"));
 #endif
    return(INIT_SUCCEEDED);
@@ -1891,6 +1891,26 @@ bool connectorReplayCommandResult(string commandIdentifier)
    return(true);
   }
 
+// The account the order was meant for. Core sends it as a digit string; a bare number is accepted too.
+string connectorExtractAccountNumber(string payloadObject)
+  {
+   string accountText = connectorExtractJsonStringField(payloadObject, "account_number");
+   if(StringLen(accountText) > 0)
+      return(accountText);
+   double accountNumeric = connectorExtractJsonDoubleField(payloadObject, "account_number", 0.0);
+   if(accountNumeric > 0.0)
+      return(IntegerToString((long)accountNumeric));
+   return("");
+  }
+
+// An order must trade the account it was placed for. One connection can hold several logins, and the
+// terminal trades whichever login is current, so a command for another account is refused. Empty
+// means no account was named (older Core): run as before.
+bool connectorAccountMismatch(string wantedAccount, string loggedInAccount)
+  {
+   return(StringLen(wantedAccount) > 0 && wantedAccount != loggedInAccount);
+  }
+
 // True when the command was refused here (a failed result is already posted).
 bool connectorOrderCommandRefused(string commandKind, string commandObject)
   {
@@ -1904,6 +1924,15 @@ bool connectorOrderCommandRefused(string commandKind, string commandObject)
      {
       if(StringLen(commandIdentifier) > 0)
          connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "command expired");
+      return(true);
+     }
+   string loggedInAccount = IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN));
+   string wantedAccount = connectorExtractAccountNumber(connectorExtractJsonObjectField(commandObject, "payload"));
+   if(connectorAccountMismatch(wantedAccount, loggedInAccount))
+     {
+      if(StringLen(commandIdentifier) > 0)
+         connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0,
+            "account mismatch: terminal is logged in to " + loggedInAccount);
       return(true);
      }
    return(false);

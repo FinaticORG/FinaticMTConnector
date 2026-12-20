@@ -118,3 +118,11 @@ order before any trade call (`accepted:false` with the reason); it never sends a
   (31 characters on MT5, 27 on MT4, truncated).
 - The EA remembers the last 200 command outcomes by `command_id`. A repeated id is answered with the
   stored outcome and is never executed again.
+
+## Account guard (EA 1.0.16+)
+
+`place_order`, `close_position`, `cancel_order` and `modify_order` carry `account_number` (digit string).
+A connection can hold several MT logins and the terminal trades whichever is current, so before any
+trade call the EA compares it with the logged-in account (`ACCOUNT_LOGIN` / `AccountNumber()`). A
+different account is answered `accepted:false`, `account mismatch: terminal is logged in to <login>`.
+No `account_number` (older Core) runs as before.
