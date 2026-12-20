@@ -1,15 +1,15 @@
-#property version   "1.18"
+#property version   "1.19"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT5 Connector v1.0.18 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.19 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT5 Connector v1.0.18 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.19 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT5 Connector v1.0.18 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.19 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.18"
+#define CONNECTOR_VERSION "1.0.19"
 
 input string Platform = "mt5";
 input string ConnectorId = "";
@@ -238,9 +238,9 @@ int OnInit()
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
 #ifdef CONNECTOR_HOSTED_BUILD
-   Print("MT5 Connector v1.0.18 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.19 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #else
-   Print("MT5 Connector v1.0.18: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
+   Print("MT5 Connector v1.0.19: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
          " transport=", (g_directHttp ? "direct" : "webrequest"));
 #endif
    return(INIT_SUCCEEDED);
@@ -452,6 +452,17 @@ string connectorAccountTradeModeName(ENUM_ACCOUNT_TRADE_MODE tradeMode)
    return("");
   }
 
+// Prices go on the wire with the symbol's own digits, never fewer than five: an instrument quoted
+// with more than five decimals (crypto, some CFDs) used to serialize rounded or as 0.00000. An unknown
+// symbol (no digits to read) keeps eight decimals so nothing is cut.
+string connectorPriceText(string symbolValue, double price)
+  {
+   int digits = 8;
+   if(StringLen(symbolValue) > 0)
+      digits = MathMax(5, (int)SymbolInfoInteger(symbolValue, SYMBOL_DIGITS));
+   return(DoubleToString(price, digits));
+  }
+
 // A snapshot may say "this is the complete open set of the logged-in account" only when the terminal is
 // connected to its trade server, a login is active and every list was built without a skipped row
 // (a disconnected terminal reports empty lists, which Core must never read as "everything closed").
@@ -517,10 +528,10 @@ string connectorBuildSnapshotInnerPayload()
          "\",\"time_open\":\"" + connectorUtcIso(openTime) +
          "\",\"symbol\":\"" + symbol +
          "\",\"volume\":" + DoubleToString(volume, 4) +
-         ",\"price_open\":" + DoubleToString(priceOpen, 5) +
-         ",\"stop_loss\":" + DoubleToString(stopLoss, 5) +
-         ",\"take_profit\":" + DoubleToString(takeProfit, 5) +
-         ",\"price_current\":" + DoubleToString(priceCurrent, 5) +
+         ",\"price_open\":" + connectorPriceText(symbol, priceOpen) +
+         ",\"stop_loss\":" + connectorPriceText(symbol, stopLoss) +
+         ",\"take_profit\":" + connectorPriceText(symbol, takeProfit) +
+         ",\"price_current\":" + connectorPriceText(symbol, priceCurrent) +
          ",\"profit\":" + DoubleToString(positionProfit, 2) +
          ",\"side\":\"" + side +
          "\",\"login\":\"" + login + "\"}";
@@ -564,8 +575,8 @@ string connectorBuildSnapshotInnerPayload()
          ",\"order_type\":\"" + connectorMt5OrderTypeName(orderType) +
          "\",\"side\":\"" + connectorMt5OrderSide(orderType) +
          "\",\"status\":\"" + connectorMt5OrderStateName(orderState) +
-         "\",\"limit_price\":" + DoubleToString(limitPrice, 5) +
-         ",\"stop_price\":" + DoubleToString(stopPrice, 5) +
+         "\",\"limit_price\":" + connectorPriceText(orderSymbol, limitPrice) +
+         ",\"stop_price\":" + connectorPriceText(orderSymbol, stopPrice) +
          ",\"time_setup\":\"" + connectorUtcIso(setupTime) +
          "\",\"login\":\"" + login + "\"}";
      }
@@ -653,7 +664,7 @@ string connectorBuildTransactionEventJson(const MqlTradeTransaction& trans)
          "\",\"position_id\":\"" + IntegerToString((long)trans.position) +
          "\",\"symbol\":\"" + symbol +
          "\",\"volume\":" + DoubleToString(trans.volume, 4) +
-         ",\"price\":" + DoubleToString(trans.price, 5) +
+         ",\"price\":" + connectorPriceText(symbol, trans.price) +
          ",\"side\":\"" + connectorMt5DealSide((long)trans.deal_type) +
          "\",\"deal_type\":" + IntegerToString((long)trans.deal_type) +
          connectorDealCostFieldsJson(trans.deal) +
@@ -672,7 +683,7 @@ string connectorBuildTransactionEventJson(const MqlTradeTransaction& trans)
       "\",\"side\":\"" + side +
       "\",\"status\":\"" + status +
       "\",\"order_type\":\"" + connectorMt5OrderTypeName((long)trans.order_type) +
-      "\",\"limit_price\":" + DoubleToString(trans.price, 5) +
+      "\",\"limit_price\":" + connectorPriceText(symbol2, trans.price) +
       ",\"volume\":" + DoubleToString(trans.volume, 4) +
       ",\"login\":\"" + login + "\"}}"
    );
@@ -759,7 +770,7 @@ void connectorExecuteSyncHistoryCommand(string commandObject)
                "\",\"order_id\":\"" + IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_ORDER)) +
                "\",\"symbol\":\"" + symbol +
                "\",\"volume\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_VOLUME), 4) +
-               ",\"price\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_PRICE), 5) +
+               ",\"price\":" + connectorPriceText(symbol, HistoryDealGetDouble(ticket, DEAL_PRICE)) +
                ",\"deal_type\":" + IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_TYPE)) +
                ",\"profit\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_PROFIT), 2) +
                connectorDealCostFieldsJson(ticket) +
@@ -788,7 +799,7 @@ void connectorExecuteSyncHistoryCommand(string commandObject)
                "\",\"symbol\":\"" + orderSymbol +
                "\",\"side\":\"" + connectorMt5OrderSide(orderType) +
                "\",\"status\":\"filled\",\"order_type\":\"" + connectorMt5OrderTypeName(orderType) +
-               "\",\"limit_price\":" + DoubleToString(HistoryOrderGetDouble(orderTicket, ORDER_PRICE_OPEN), 5) +
+               "\",\"limit_price\":" + connectorPriceText(orderSymbol, HistoryOrderGetDouble(orderTicket, ORDER_PRICE_OPEN)) +
                ",\"volume_current\":" + DoubleToString(HistoryOrderGetDouble(orderTicket, ORDER_VOLUME_CURRENT), 4) +
                ",\"login\":\"" + login + "\"}";
             orderRows++;
@@ -811,7 +822,7 @@ void connectorExecuteSyncHistoryCommand(string commandObject)
                "\",\"order_id\":\"" + IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_ORDER)) +
                "\",\"symbol\":\"" + symbol +
                "\",\"volume\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_VOLUME), 4) +
-               ",\"price\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_PRICE), 5) +
+               ",\"price\":" + connectorPriceText(symbol, HistoryDealGetDouble(ticket, DEAL_PRICE)) +
                ",\"deal_type\":" + IntegerToString((long)HistoryDealGetInteger(ticket, DEAL_TYPE)) +
                ",\"profit\":" + DoubleToString(HistoryDealGetDouble(ticket, DEAL_PROFIT), 2) +
                connectorDealCostFieldsJson(ticket) +
@@ -836,7 +847,7 @@ void connectorExecuteSyncHistoryCommand(string commandObject)
                "\",\"symbol\":\"" + orderSymbol +
                "\",\"side\":\"" + connectorMt5OrderSide(orderType) +
                "\",\"status\":\"filled\",\"order_type\":\"" + connectorMt5OrderTypeName(orderType) +
-               "\",\"limit_price\":" + DoubleToString(HistoryOrderGetDouble(orderTicket, ORDER_PRICE_OPEN), 5) +
+               "\",\"limit_price\":" + connectorPriceText(orderSymbol, HistoryOrderGetDouble(orderTicket, ORDER_PRICE_OPEN)) +
                ",\"volume_current\":" + DoubleToString(HistoryOrderGetDouble(orderTicket, ORDER_VOLUME_CURRENT), 4) +
                ",\"login\":\"" + login + "\"}";
             orderRows++;
@@ -1314,8 +1325,10 @@ string connectorMarketFillEvidenceJson(const MqlTradeResult& tradeResult)
    string dealTime = (tradeResult.deal > 0)
       ? connectorDealTimeUtcIso(tradeResult.deal)
       : connectorUtcIso(TimeTradeServer());
+   string fillSymbol = (tradeResult.deal > 0 && HistoryDealSelect(tradeResult.deal))  // [digits]
+      ? HistoryDealGetString(tradeResult.deal, DEAL_SYMBOL) : "";  // [digits]
    string evidence =
-      ",\"fill_price\":" + DoubleToString(fillPrice, 5) +
+      ",\"fill_price\":" + connectorPriceText(fillSymbol, fillPrice) +
       ",\"executed_at\":\"" + dealTime + "\"";
    if(tradeResult.deal > 0)
       evidence += ",\"deal_id\":\"" + IntegerToString((long)tradeResult.deal) + "\"";
