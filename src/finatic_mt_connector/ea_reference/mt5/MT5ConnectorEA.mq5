@@ -1,15 +1,15 @@
-#property version   "1.19"
+#property version   "1.20"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT5 Connector v1.0.19 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.20 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT5 Connector v1.0.19 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.20 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT5 Connector v1.0.19 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.20 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.19"
+#define CONNECTOR_VERSION "1.0.20"
 
 input string Platform = "mt5";
 input string ConnectorId = "";
@@ -238,9 +238,9 @@ int OnInit()
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
 #ifdef CONNECTOR_HOSTED_BUILD
-   Print("MT5 Connector v1.0.19 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.20 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #else
-   Print("MT5 Connector v1.0.19: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
+   Print("MT5 Connector v1.0.20: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
          " transport=", (g_directHttp ? "direct" : "webrequest"));
 #endif
    return(INIT_SUCCEEDED);
@@ -366,6 +366,9 @@ string connectorJsonEscape(string value)
    string out = value;
    StringReplace(out, "\\", "\\\\");
    StringReplace(out, "\"", "\\\"");
+   // Control characters (a newline in an order comment) would make the JSON invalid.
+   for(int code = 1; code < 32; code++)
+      StringReplace(out, ShortToString((ushort)code), StringFormat("\\u%04x", code));
    return(out);
   }
 
@@ -463,6 +466,22 @@ string connectorPriceText(string symbolValue, double price)
    return(DoubleToString(price, digits));
   }
 
+// Price fields of a pending order row. The entry price of a stop order is its trigger (stop_price);
+// the entry price of a limit order is its limit_price; a stop-limit order's limit is stopLimitPrice.
+// The attached stop-loss and take-profit travel in their own fields and never in stop_price.
+string connectorPendingOrderPricesJson(string symbolValue, bool isStopTrigger, double entryPrice,
+                                       double stopLimitPrice, double stopLoss, double takeProfit)
+  {
+   double limitPrice = isStopTrigger ? stopLimitPrice : entryPrice;
+   double stopPrice = isStopTrigger ? entryPrice : 0.0;
+   return(
+      "\"limit_price\":" + connectorPriceText(symbolValue, limitPrice) +
+      ",\"stop_price\":" + connectorPriceText(symbolValue, stopPrice) +
+      ",\"stop_loss\":" + connectorPriceText(symbolValue, stopLoss) +
+      ",\"take_profit\":" + connectorPriceText(symbolValue, takeProfit)
+   );
+  }
+
 // A snapshot may say "this is the complete open set of the logged-in account" only when the terminal is
 // connected to its trade server, a login is active and every list was built without a skipped row
 // (a disconnected terminal reports empty lists, which Core must never read as "everything closed").
@@ -553,20 +572,9 @@ string connectorBuildSnapshotInnerPayload()
       long orderType = (long)OrderGetInteger(ORDER_TYPE);
       long orderState = (long)OrderGetInteger(ORDER_STATE);
       double orderPriceOpen = OrderGetDouble(ORDER_PRICE_OPEN);
-      double stopLoss = OrderGetDouble(ORDER_SL);
-      double stopLimitPrice = OrderGetDouble(ORDER_PRICE_STOPLIMIT);
-      double limitPrice = orderPriceOpen;
-      double stopPrice = stopLoss;
-      if(orderType == ORDER_TYPE_BUY_STOP || orderType == ORDER_TYPE_SELL_STOP)
-        {
-         stopPrice = orderPriceOpen;
-         limitPrice = 0.0;
-        }
-      else if(orderType == ORDER_TYPE_BUY_STOP_LIMIT || orderType == ORDER_TYPE_SELL_STOP_LIMIT)
-        {
-         stopPrice = orderPriceOpen;
-         limitPrice = stopLimitPrice;
-        }
+      bool isStopLimit = (orderType == ORDER_TYPE_BUY_STOP_LIMIT || orderType == ORDER_TYPE_SELL_STOP_LIMIT);
+      bool isStopTrigger = (isStopLimit || orderType == ORDER_TYPE_BUY_STOP || orderType == ORDER_TYPE_SELL_STOP);
+      double stopLimitPrice = isStopLimit ? OrderGetDouble(ORDER_PRICE_STOPLIMIT) : 0.0;
       datetime setupTime = (datetime)OrderGetInteger(ORDER_TIME_SETUP);
       ordersJson +=
          "{\"order_id\":\"" + IntegerToString((long)orderTicket) +
@@ -575,8 +583,10 @@ string connectorBuildSnapshotInnerPayload()
          ",\"order_type\":\"" + connectorMt5OrderTypeName(orderType) +
          "\",\"side\":\"" + connectorMt5OrderSide(orderType) +
          "\",\"status\":\"" + connectorMt5OrderStateName(orderState) +
-         "\",\"limit_price\":" + connectorPriceText(orderSymbol, limitPrice) +
-         ",\"stop_price\":" + connectorPriceText(orderSymbol, stopPrice) +
+         "\"," +
+         connectorPendingOrderPricesJson(
+            orderSymbol, isStopTrigger, orderPriceOpen, stopLimitPrice,
+            OrderGetDouble(ORDER_SL), OrderGetDouble(ORDER_TP)) +
          ",\"time_setup\":\"" + connectorUtcIso(setupTime) +
          "\",\"login\":\"" + login + "\"}";
      }
@@ -1824,6 +1834,10 @@ void connectorExecuteModifyOrderCommand(string commandObject)
    tradeRequest.magic = CONNECTOR_EA_MAGIC;
    tradeRequest.symbol = OrderGetString(ORDER_SYMBOL);
    tradeRequest.type = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+   // A modify that omits these resets a day/expiry order to good-till-cancelled.
+   tradeRequest.type_time = (ENUM_ORDER_TYPE_TIME)OrderGetInteger(ORDER_TYPE_TIME);
+   tradeRequest.expiration = (datetime)OrderGetInteger(ORDER_TIME_EXPIRATION);
+   tradeRequest.stoplimit = OrderGetDouble(ORDER_PRICE_STOPLIMIT);
    ResetLastError();
    bool sent = OrderSend(tradeRequest, tradeResult);
    if(!sent || tradeResult.retcode != TRADE_RETCODE_DONE)
