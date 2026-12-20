@@ -387,9 +387,7 @@ $provenanceLines = @(
   "release_tag=$releaseTag"
   "commit_sha=$releaseCommit"
   "build_time_utc=$([datetime]::UtcNow.ToString('o'))"
-  "mt4_compiler_path=$mt4EditorPath"
   "mt4_compiler_version=$mt4EditorVersion"
-  "mt5_compiler_path=$mt5EditorPath"
   "mt5_compiler_version=$mt5EditorVersion"
   "mt4_source_sha256=$((Get-FileHash $mt4SourcePath -Algorithm SHA256).Hash.ToLower())"
   "mt5_source_sha256=$((Get-FileHash $mt5SourcePath -Algorithm SHA256).Hash.ToLower())"
@@ -467,6 +465,8 @@ $checksumAssetNames = @(
   "installer-core.ps1"
   "setup-connector.ps1"
   "setup-connector.sh"
+  "update-connector.cmd"
+  "update-connector.sh"
 )
 $checksumLines = $checksumAssetNames | ForEach-Object {
   $publishedPath = Join-Path $distDirectory $_

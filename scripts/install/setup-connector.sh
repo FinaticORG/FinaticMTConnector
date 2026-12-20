@@ -7,12 +7,13 @@
 # Normally started by the downloaded setup file, which sets:
 #   CONNECTOR_SETUP        base64 of {"platform","ingest_url","connector_id","connector_secret","secret_version"}
 #   CONNECTOR_RELEASE_TAG  release to install, for example v1.0.7
-#   CONNECTOR_ASSET_BASE   https URL of that release's assets (checksums.sha256, MT4/MT5 EA)
+#   CONNECTOR_ASSET_BASE   only a loopback http address (tests) is honoured; the assets always come from the
+#                          GitHub release of CONNECTOR_RELEASE_TAG
 #   CONNECTOR_SETUP_FILE   the downloaded setup file; deleted after success (it holds the secret)
 # Options: --data-dir DIR (pick the terminal data folder), --no-restart, --yes (no questions).
 #
 # Update mode (--update, started by the downloaded update file; no secret, no account data) needs only
-# CONNECTOR_RELEASE_TAG and CONNECTOR_ASSET_BASE. It finds every terminal that has the connector EA, keeps each
+# CONNECTOR_RELEASE_TAG. It finds every terminal that has the connector EA, keeps each
 # one's build (standard or no-DLL), verifies the release checksums, replaces only the EA file, and restarts the
 # terminals it had to close. Charts, inputs and account data are not read or changed. Open positions and
 # orders are never touched.
@@ -42,9 +43,17 @@ fail() { printf 'Setup stopped: %s\n' "$*" >&2; exit 1; }
 # ---- 1. Settings -----------------------------------------------------------------------------
 TAG="${CONNECTOR_RELEASE_TAG:-}"
 printf '%s' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || fail "invalid release tag."
-ASSET_BASE="${CONNECTOR_ASSET_BASE:-}"
-printf '%s' "$ASSET_BASE" | grep -Eq '^https?://[^[:space:]]+$' || fail "invalid download address."
-case "$ASSET_BASE" in http://127.0.0.1*|http://localhost*|https://*) ;; *) fail "downloads must use https." ;; esac
+# Release files come from the release itself. Only a loopback http address may replace that (tests): the
+# checksum list and the EA must not be trusted just because the environment (or a tampered setup file) names a host.
+REPO="$(printf '\106\151\156\141\164\151\143\117\122\107\057\106\151\156\141\164\151\143\115\124\103\157\156\156\145\143\164\157\162')"
+ASSET_BASE="https://github.com/$REPO/releases/download/$TAG"
+LOOPBACK=0
+if printf '%s' "${CONNECTOR_ASSET_BASE:-}" | grep -Eq '^http://(127\.0\.0\.1|localhost)(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'; then
+  ASSET_BASE="$CONNECTOR_ASSET_BASE"; LOOPBACK=1
+fi
+# Never follow a redirect to plain http; a loopback test server needs http for the first request only.
+if [ "$LOOPBACK" = 1 ]; then CURL_PROTO='=https,http'; else CURL_PROTO='=https'; fi
+download() { curl -fsSL --proto "$CURL_PROTO" --proto-redir '=https' --retry 2 --max-time 120 -o "$2" "$ASSET_BASE/$1"; }
 
 set_platform() { # PLATFORM -> EA_NAME EA_FILE NODLL_FILE MQL EXE APP_NAME
   if [ "$PLATFORM" = mt5 ]; then
@@ -197,6 +206,8 @@ ci_child() {
 # ---- 2b. No MetaTrader yet: offer to install the official MetaQuotes build -------------------------
 # Downloads come straight from MetaQuotes (we never re-host their installers) and are checked before they run.
 MQ_BASE="https://download.mql5.com/cdn/web/metaquotes.software.corp/$PLATFORM"
+# SHA-256 of MetaQuotes' mt5linux.sh as reviewed on 2026-12-20; update with each review (a changed script is not run).
+MT5LINUX_SHA256="f9418ed388beba4aa9e28cc552da5e1627a6812734887c89f284d0b76c101698"
 NOT_FOUND="no $APP_NAME found. Install $APP_NAME, start it once and log in to your account, then run this again."
 BROKER_NOTE="If your broker gives you its own $APP_NAME, answer n, install your broker's version, then run this setup file again."
 INSTALL_WORK=""
@@ -229,9 +240,12 @@ install_linux() {
     [ "$PLATFORM" = mt5 ] || fail "$APP_NAME needs Wine on Linux. Install Wine (https://www.winehq.org), then run this setup file again."
     # MetaQuotes' own Linux script installs Wine and MetaTrader 5 into ~/.mt5 (it asks for your password for Wine).
     mq_fetch mt5linux.sh "$INSTALL_WORK/mt5linux.sh" 1000
-    if [ "$(head -n1 "$INSTALL_WORK/mt5linux.sh")" != "#!/bin/bash" ] || ! grep -q 'MetaQuotes' "$INSTALL_WORK/mt5linux.sh" \
-      || ! grep -q "$MQ_BASE/mt5setup.exe" "$INSTALL_WORK/mt5linux.sh"; then
-      fail "the MetaQuotes Linux installer is not what we expected. Nothing was installed."
+    # The script runs with the trader's password for sudo, so only the exact script reviewed for this setup file runs.
+    # (A loopback test run may name its own fixture hash.)
+    local pinned="$MT5LINUX_SHA256"
+    [ "$LOOPBACK" = 1 ] && [ -n "${CONNECTOR_MT5LINUX_SHA256:-}" ] && pinned="$CONNECTOR_MT5LINUX_SHA256"
+    if [ "$(file_sha "$INSTALL_WORK/mt5linux.sh")" != "$pinned" ]; then
+      fail "the MetaQuotes Linux installer is not the version this setup file was checked against, so it was not run. Install Wine and MetaTrader 5 yourself (https://www.metatrader5.com/en/terminal/help/start_advanced/install_linux), then run this setup file again."
     fi
     say "Running the MetaQuotes installer. Follow its steps; it asks for your password to install Wine."
     (cd "$INSTALL_WORK" && bash ./mt5linux.sh) || fail "the MetaQuotes installer did not finish. Run this setup file again to retry."
@@ -402,6 +416,25 @@ EOF
 file_sha() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
 release_sha() { sed -n "s/^\([0-9a-f]\{64\}\)  $1\$/\1/p" "$WORK/checksums.sha256" | head -n1; }
 
+# The release must say it is this tag, built from the commit GitHub has under that tag (as the Windows installer checks).
+verify_provenance() {
+  local want got line commit resolved
+  fetch build-provenance.txt "$WORK/build-provenance.txt"
+  tr -d '\r' < "$WORK/build-provenance.txt" > "$WORK/build-provenance.lf"
+  want="$(release_sha build-provenance.txt)"
+  got="$(file_sha "$WORK/build-provenance.txt")"
+  [ -n "$want" ] && [ "$want" = "$got" ] || fail "the release provenance failed its checksum. Nothing was changed."
+  [ "$(grep -c '^release_tag=' "$WORK/build-provenance.lf")" = 1 ] && [ "$(grep '^release_tag=' "$WORK/build-provenance.lf")" = "release_tag=$TAG" ] \
+    || fail "the release provenance is for a different release. Nothing was changed."
+  [ "$(grep -c '^commit_sha=' "$WORK/build-provenance.lf")" = 1 ] || fail "the release provenance has no single commit. Nothing was changed."
+  line="$(grep '^commit_sha=' "$WORK/build-provenance.lf")"; commit="${line#commit_sha=}"
+  printf '%s' "$commit" | grep -Eq '^[0-9a-f]{40}$' || fail "the release provenance commit is malformed. Nothing was changed."
+  [ "$LOOPBACK" = 1 ] && return 0
+  resolved="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 2 --max-time 60 -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/$REPO/commits/$TAG" 2>/dev/null | tr -d '[:space:]')" \
+    || fail "could not confirm the release commit with GitHub. Check your internet connection and try again."
+  [ "$resolved" = "$commit" ] || fail "the release provenance does not match the release tag. Nothing was changed."
+}
+
 # One tab-separated line per installed connector file: platform prefix data file asset build status.
 # The no-DLL file stays the no-DLL build. The standard file stays standard only where its chart lets it use
 # DLLs: releases before v1.0.7 sent through WebRequest and need no DLL, so a terminal without DLL permission
@@ -434,6 +467,7 @@ run_update() {
   : > "$plan"
   fetch checksums.sha256 "$WORK/checksums.sha256"
 tr -d '\r' < "$WORK/checksums.sha256" > "$WORK/checksums.lf" && mv "$WORK/checksums.lf" "$WORK/checksums.sha256"  # releases are built on Windows: CRLF
+  verify_provenance
   for plat in mt5 mt4; do
     PLATFORM="$plat"; set_platform
     if [ -n "$DATA_DIR_OVERRIDE" ]; then
@@ -521,7 +555,7 @@ EOF
 if [ "$UPDATE" = 1 ]; then
   WORK="$(mktemp -d "${TMPDIR:-/tmp}/connector-update.XXXXXX")"
   trap 'rm -rf "$WORK"' EXIT
-  fetch() { curl -fsSL --proto '=https,http' --retry 2 --max-time 120 -o "$2" "$ASSET_BASE/$1" || fail "download failed ($1). Check your internet connection and try again."; }
+  fetch() { download "$1" "$2" || fail "download failed ($1). Check your internet connection and try again."; }
   run_update
   exit 0
 fi
@@ -550,9 +584,10 @@ close_terminal || true
 # ---- 4. Download and verify the EA ------------------------------------------------------------
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/connector-setup.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-fetch() { curl -fsSL --proto '=https,http' --retry 2 --max-time 120 -o "$2" "$ASSET_BASE/$1" || fail "download failed ($1). Check your internet connection and try again."; }
+fetch() { download "$1" "$2" || fail "download failed ($1). Check your internet connection and try again."; }
 fetch checksums.sha256 "$WORK/checksums.sha256"
 tr -d '\r' < "$WORK/checksums.sha256" > "$WORK/checksums.lf" && mv "$WORK/checksums.lf" "$WORK/checksums.sha256"  # releases are built on Windows: CRLF
+verify_provenance
 fetch "$EA_FILE" "$WORK/$EA_FILE"
 expected="$(sed -n "s/^\([0-9a-f]\{64\}\)  $EA_FILE\$/\1/p" "$WORK/checksums.sha256")"
 [ "$(printf '%s\n' "$expected" | grep -c .)" = 1 ] || fail "the release checksum list has no single entry for the EA."

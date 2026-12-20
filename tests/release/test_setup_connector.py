@@ -45,10 +45,17 @@ def assets(tmp_path: Path) -> Iterator[tuple[str, Path]]:
     directory.mkdir(parents=True)
     for name in ("MT5ConnectorEA.ex5", "MT4ConnectorEA.ex4"):
         (directory / name).write_bytes(f"synthetic {name}".encode())
+    (directory / "build-provenance.txt").write_text(
+        f"release_tag={TAG}\ncommit_sha={'a' * 40}\n"
+    )
     (directory / "checksums.sha256").write_text(
         "".join(
             f"{hashlib.sha256((directory / n).read_bytes()).hexdigest()}  {n}\n"
-            for n in ("MT5ConnectorEA.ex5", "MT4ConnectorEA.ex4")
+            for n in (
+                "MT5ConnectorEA.ex5",
+                "MT4ConnectorEA.ex4",
+                "build-provenance.txt",
+            )
         )
     )
     handler = functools.partial(
@@ -636,3 +643,122 @@ def test_start_reports_running_or_blocked_dll_imports(
     assert expected in result.stdout, result.stdout
     if start == "dll":
         assert "no-DLL build" in result.stdout
+
+
+# ---- Release trust (COV20-70, 168) --------------------------------------------------------------
+
+
+def test_provenance_for_another_release_changes_nothing(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    base, directory = assets
+    home = tmp_path / "home"
+    data = mt5_data(home)
+    provenance = directory / "build-provenance.txt"
+    provenance.write_text(f"release_tag=v9.9.9\ncommit_sha={'a' * 40}\n")
+    lines = [
+        f"{hashlib.sha256(provenance.read_bytes()).hexdigest()}  {provenance.name}\n"
+        if line.rstrip().endswith(provenance.name)
+        else line
+        for line in (directory / "checksums.sha256")
+        .read_text()
+        .splitlines(keepends=True)
+    ]
+    (directory / "checksums.sha256").write_text("".join(lines))
+    before = snapshot(data)
+    result = run(home, base)
+    assert result.returncode == 1
+    assert "different release" in result.stderr
+    assert snapshot(data) == before
+
+
+def test_unchecksummed_provenance_changes_nothing(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    base, directory = assets
+    home = tmp_path / "home"
+    data = mt5_data(home)
+    (directory / "build-provenance.txt").write_text("tampered\n")
+    before = snapshot(data)
+    result = run(home, base)
+    assert result.returncode == 1
+    assert "provenance" in result.stderr
+    assert snapshot(data) == before
+
+
+def test_asset_base_from_the_environment_is_not_trusted(
+    tmp_path: Path,
+) -> None:
+    """A non-loopback download address is ignored: files come from the GitHub release of the tag."""
+    home = tmp_path / "home"
+    mt5_data(home)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "curl").write_text(
+        '#!/bin/bash\necho "$*" >> "$HOME/curl.log"\nexit 22\n'
+    )
+    (tools / "curl").chmod(0o755)
+    env_path = f"{tools}:{os.environ['PATH']}"
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--no-restart", "--yes"],
+        env={
+            "PATH": env_path,
+            "HOME": str(home),
+            "TMPDIR": str(home),
+            "CONNECTOR_SETUP": base64.b64encode(
+                json.dumps(
+                    {
+                        "platform": "mt5",
+                        "ingest_url": "https://ingest.example.test/v1/x",
+                        "connector_id": "11111111-2222-3333-4444-555555555555",
+                        "connector_secret": SECRET,
+                        "secret_version": 4,
+                    }
+                ).encode()
+            ).decode(),
+            "CONNECTOR_RELEASE_TAG": TAG,
+            "CONNECTOR_ASSET_BASE": "https://evil.example/assets",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    log = (home / "curl.log").read_text()
+    assert "evil.example" not in log
+    assert (
+        f"https://github.com/FinaticORG/FinaticMTConnector/releases/download/{TAG}/checksums.sha256"
+        in log
+    )
+    assert "--proto-redir =https" in log
+    assert "=https,http" not in log
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="Linux install path")
+@pytest.mark.parametrize("matches", [True, False])
+def test_mt5linux_script_runs_only_when_its_hash_is_pinned(
+    tmp_path: Path, assets: tuple[str, Path], fake_tools: str, matches: bool
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    home.mkdir()
+    script = (
+        b'#!/bin/bash\n# MetaQuotes\ntouch "$HOME/mt5linux-ran"\nexit 1\n'
+        + b"#" * 1200
+    )
+    (tmp_path / "mq/mt5linux.sh").write_bytes(script)
+    pinned = hashlib.sha256(script if matches else b"other").hexdigest()
+    (
+        Path(fake_tools.split(":", 1)[0]) / "wine"
+    ).unlink()  # no Wine: MetaQuotes' script is offered
+    code, out = interactive(
+        home,
+        base,
+        b"y\n",
+        fake_tools,
+        extra_env={"CONNECTOR_MT5LINUX_SHA256": pinned},
+    )
+    assert code == 1, out
+    assert (home / "mt5linux-ran").exists() is matches
+    if not matches:
+        assert "not the version this setup file was checked against" in out
