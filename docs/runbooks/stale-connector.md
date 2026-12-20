@@ -80,3 +80,10 @@ History emission remains held on a concrete scan-identity/expiry-renewal contrac
 prerequisite. No production UTC periods, native runtime acceptance or release is
 asserted. Preserve scoped state and unresolved command fences; never bypass this
 hold by deleting journals, resetting epochs, changing credentials or guessing UTC.
+
+## Expired order commands (EA 1.0.14+)
+
+A terminal that was offline longer than a command's 90-second deadline answers it `command expired`
+(`accepted:false`) instead of trading at the then-current price. This is expected after an outage;
+the caller already received a failure. Do not requeue such an order. EAs before 1.0.14 do not check
+the deadline; Core and Background also drop expired commands before delivery.

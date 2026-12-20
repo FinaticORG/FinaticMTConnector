@@ -1,15 +1,15 @@
-#property version   "1.13"
+#property version   "1.14"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT4 Connector v1.0.13 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.14 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT4 Connector v1.0.13 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.14 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT4 Connector v1.0.13 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.14 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.13"
+#define CONNECTOR_VERSION "1.0.14"
 
 input string Platform = "mt4";
 input string ConnectorId = "";
@@ -244,9 +244,9 @@ int OnInit()
    EventSetTimer(HeartbeatSeconds);
    Print(
 #ifdef CONNECTOR_HOSTED_BUILD
-      "MT4 Connector v1.0.13 (hosted build): timer=",
+      "MT4 Connector v1.0.14 (hosted build): timer=",
 #else
-      "MT4 Connector v1.0.13: timer=",
+      "MT4 Connector v1.0.14: timer=",
 #endif
       HeartbeatSeconds,
       "s base=",
@@ -1474,6 +1474,37 @@ void connectorExecuteGetBarsCommand(string commandObject)
    connectorPostCommandResultDetailed(commandIdentifier, true, 0, 0, "ok", extra);
   }
 
+// Order-affecting commands are gated before any trade call (see connectorOrderCommandRefused).
+bool connectorIsOrderCommandKind(string commandKind)
+  {
+   return(commandKind == "place_order" || commandKind == "close_position" ||
+          commandKind == "cancel_order" || commandKind == "modify_order");
+  }
+
+// expires_at_ms is the server's epoch-ms deadline stamped when the command was queued, which is
+// the moment the API stops waiting and tells the caller the order failed. A command past it must
+// never reach the trade server. 0 / absent means no deadline (older Core), run as before.
+bool connectorCommandExpired(double expiresAtMs, double nowMs)
+  {
+   return(expiresAtMs > 0.0 && nowMs > expiresAtMs);
+  }
+
+// True when the command was refused here (a failed result is already posted).
+bool connectorOrderCommandRefused(string commandKind, string commandObject)
+  {
+   if(!connectorIsOrderCommandKind(commandKind))
+      return(false);
+   string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
+   double expiresAtMs = connectorExtractJsonDoubleField(commandObject, "expires_at_ms", 0.0);
+   if(connectorCommandExpired(expiresAtMs, (double)TimeGMT() * 1000.0))
+     {
+      if(StringLen(commandIdentifier) > 0)
+         connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "command expired");
+      return(true);
+     }
+   return(false);
+  }
+
 void connectorDrainPendingCommands(string heartbeatResponseBody)
   {
    if(g_runnerStandby)
@@ -1500,6 +1531,11 @@ void connectorDrainPendingCommands(string heartbeatResponseBody)
       if(StringLen(commandObject) < 2)
          break;
       string commandKind = connectorExtractJsonStringField(commandObject, "kind");
+      if(connectorOrderCommandRefused(commandKind, commandObject))
+        {
+         commandCursor = objectStart + StringLen(commandObject);
+         continue;
+        }
       if(commandKind == "sync_history")
          connectorExecuteSyncHistoryCommand(commandObject);
       else if(commandKind == "place_order")

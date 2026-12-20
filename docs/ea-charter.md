@@ -88,3 +88,14 @@ History emission remains held on a concrete scan-identity/expiry-renewal contrac
 prerequisite. No production UTC periods, native runtime acceptance or release is
 asserted. Preserve scoped state and unresolved command fences; never bypass this
 hold by deleting journals, resetting epochs, changing credentials or guessing UTC.
+
+## Order command guards (EA 1.0.14+)
+
+Order-affecting commands (`place_order`, `close_position`, `cancel_order`, `modify_order`) carry
+`expires_at_ms` (server epoch milliseconds) in the command envelope, stamped when Core queues the
+command. The deadline is the moment the API stops waiting and tells the caller the order failed.
+Before any trade call the EA compares it with `TimeGMT()`; a command past the deadline is answered
+with `accepted:false`, comment `command expired`, and never reaches the trade server. A missing or
+zero deadline (older Core) runs as before. Non-order commands (`sync_history`, `get_bars`) are not
+gated. Never drop this check: it is what makes "the caller was told it failed" and "it did not run"
+the same statement when a terminal comes back online late.
