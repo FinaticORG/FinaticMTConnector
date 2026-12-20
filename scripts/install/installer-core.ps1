@@ -119,7 +119,7 @@ function Get-ConnectorRelease([string]$Tag, [string]$Directory) {
   $tags = @($provenance | Where-Object { $_ -cmatch '^release_tag=' })
   $commits = @($provenance | Where-Object { $_ -cmatch '^commit_sha=' })
   if ($tags.Count -ne 1 -or $tags[0] -cne "release_tag=$Tag" -or $commits.Count -ne 1 -or $commits[0] -cne "commit_sha=$commit") { throw 'Release provenance mismatch.' }
-  # Sources must declare the requested semantic version; never install Sync previews.
+  # Sources must declare the requested semantic version.
   foreach ($ext in @('4', '5')) {
     $source = [IO.File]::ReadAllText((Join-Path $Directory "MT$($ext)ConnectorEA.mq$ext"))
     $marker = '#define CONNECTOR_VERSION "' + $Tag.Substring(1) + '"'

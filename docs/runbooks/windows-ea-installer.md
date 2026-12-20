@@ -33,7 +33,7 @@ powershell -NoProfile -File .\scripts\install\install-ea.ps1 -ReleaseTag v1.0.5 
 ~~~
 
 For MT5 select MT5 and its own data root. The only installed asset is the selected
-MT4ConnectorEA.ex4 or MT5ConnectorEA.ex5, never the Sync preview or
+MT4ConnectorEA.ex4 or MT5ConnectorEA.ex5, never the
 source. Sources and evidence are validated in private staging then removed. Existing
 sources in Experts are not replaced: do not compile a stale source over the binary.
 No credentials, broker accounts, inputs, charts, profiles, WebRequest allowlists,

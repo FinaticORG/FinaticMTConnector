@@ -480,16 +480,10 @@ def test_dry_run_never_touches_a_release() -> None:
 
 
 def test_position_rows_carry_current_price_and_profit() -> None:
-    root = MT4_SOURCE.parent.parent
-    sources = {
-        "mt4": (MT4_SOURCE, root / "mt4/FinaticMT4SyncEA.mq4"),
-        "mt5": (MT5_SOURCE, root / "mt5/FinaticMT5SyncEA.mq5"),
-    }
-    for platform, paths in sources.items():
-        for path in paths:
-            source = path.read_text(encoding="utf-8")
-            assert '\\"price_current\\":' in source, path
-            assert '\\"profit\\":' in source, path
-            if platform == "mt5":
-                assert "PositionGetDouble(POSITION_PRICE_CURRENT)" in source
-                assert "PositionGetDouble(POSITION_PROFIT)" in source
+    for platform, path in (("mt4", MT4_SOURCE), ("mt5", MT5_SOURCE)):
+        source = path.read_text(encoding="utf-8")
+        assert '\\"price_current\\":' in source, path
+        assert '\\"profit\\":' in source, path
+        if platform == "mt5":
+            assert "PositionGetDouble(POSITION_PRICE_CURRENT)" in source
+            assert "PositionGetDouble(POSITION_PROFIT)" in source
