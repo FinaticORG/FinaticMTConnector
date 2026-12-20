@@ -42,4 +42,7 @@ def test_terminal_state_names(tmp_path: Path) -> None:
 def test_history_pages_never_hardcode_filled() -> None:
     text = MT5.read_text()
     assert '\\"status\\":\\"filled\\"' not in text
-    assert text.count("connectorMt5TerminalOrderStatus(HistoryOrderGetInteger") == 2
+    assert (
+        text.count("connectorMt5TerminalOrderStatus(HistoryOrderGetInteger")
+        == 2
+    )
