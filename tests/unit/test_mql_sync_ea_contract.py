@@ -173,6 +173,29 @@ def _without_tif_edits(body: str) -> str:
     return body.replace(', "ok", appliedTifJson);', ', "ok");')
 
 
+def _without_price_digits_edit(body: str) -> str:
+    """Undo the documented price-digits edit: ``connectorPriceText(sym, expr)`` back to
+    ``DoubleToString(expr, 5)`` (balanced parentheses), and drop the ``[digits]`` lines."""
+    body = "\n".join(
+        line for line in body.split("\n") if "// [digits]" not in line
+    )
+    marker = re.compile(r"(?:connector|finatic)PriceText\(")
+    while True:
+        found = marker.search(body)
+        if not found:
+            return body
+        depth, i, comma = 1, found.end(), None
+        while depth:
+            ch = body[i]
+            depth += ch == "("
+            depth -= ch == ")"
+            if ch == "," and depth == 1 and comma is None:
+                comma = i
+            i += 1
+        expr = body[comma + 1 : i - 1].strip()
+        body = body[: found.start()] + f"DoubleToString({expr}, 5)" + body[i:]
+
+
 def _without_snapshot_complete_edit(body: str) -> str:
     """Undo the documented snapshot_complete edit (lines tagged ``[snap]`` and the return tail)."""
     body = "\n".join(
@@ -203,7 +226,9 @@ def test_executors_and_json_helpers_are_unchanged_from_legacy(
             assert _without_utc_time_edits(
                 new[name]
             ) == _without_utc_time_edits(
-                _without_snapshot_complete_edit(old[name])
+                _without_price_digits_edit(
+                    _without_snapshot_complete_edit(old[name])
+                )
             ), name
             continue
         if name == "finaticExecutePlaceOrderCommand" and platform == "mt5":

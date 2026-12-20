@@ -144,3 +144,10 @@ login is active, no row was skipped while reading positions/orders, and the posi
 change during the read. Otherwise the field is omitted. Core closes positions and orders missing from a
 snapshot only when the field is `true`; a disconnected terminal reports empty lists and must never close
 anything. EAs before 1.0.18 never send it, so Core leaves their rows untouched.
+
+## Price precision (EA 1.0.19+)
+
+Price fields on the wire (snapshot, history, live events, market-order `fill_price`) use the symbol's own digits
+(`SYMBOL_DIGITS` / `MODE_DIGITS`) with a floor of five decimals, so existing output for 5-digit symbols is
+unchanged and instruments quoted with more decimals are no longer rounded to `0.00000`. A symbol whose digits
+cannot be read keeps eight decimals. Volume keeps four decimals (unchanged).

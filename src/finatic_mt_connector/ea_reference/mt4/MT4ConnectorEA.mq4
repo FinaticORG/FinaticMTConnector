@@ -1,15 +1,15 @@
-#property version   "1.18"
+#property version   "1.19"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT4 Connector v1.0.18 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.19 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT4 Connector v1.0.18 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.19 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT4 Connector v1.0.18 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT4 Connector v1.0.19 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.18"
+#define CONNECTOR_VERSION "1.0.19"
 
 input string Platform = "mt4";
 input string ConnectorId = "";
@@ -244,9 +244,9 @@ int OnInit()
    EventSetTimer(HeartbeatSeconds);
    Print(
 #ifdef CONNECTOR_HOSTED_BUILD
-      "MT4 Connector v1.0.18 (hosted build): timer=",
+      "MT4 Connector v1.0.19 (hosted build): timer=",
 #else
-      "MT4 Connector v1.0.18: timer=",
+      "MT4 Connector v1.0.19: timer=",
 #endif
       HeartbeatSeconds,
       "s base=",
@@ -463,6 +463,17 @@ string connectorAccountTradeModeName(ENUM_ACCOUNT_TRADE_MODE tradeMode)
    return("");
   }
 
+// Prices go on the wire with the symbol's own digits, never fewer than five: an instrument quoted
+// with more than five decimals used to serialize rounded or as 0.00000. An unknown symbol keeps
+// eight decimals so nothing is cut.
+string connectorPriceText(string symbolValue, double price)
+  {
+   int digits = 8;
+   if(StringLen(symbolValue) > 0)
+      digits = MathMax(5, (int)MarketInfo(symbolValue, MODE_DIGITS));
+   return(DoubleToString(price, digits));
+  }
+
 // A snapshot may say "this is the complete open set of the logged-in account" only when the terminal is
 // connected to its trade server, a login is active and every list was built without a skipped row
 // (a disconnected terminal reports empty lists, which Core must never read as "everything closed").
@@ -523,10 +534,10 @@ string connectorBuildSnapshotInnerPayload()
             "{\"position_id\":\"" + IntegerToString(orderTicket) +
             "\",\"symbol\":\"" + orderSymbol +
             "\",\"volume\":" + DoubleToString(orderVolume, 4) +
-            ",\"price_open\":" + DoubleToString(OrderOpenPrice(), 5) +
-            ",\"stop_loss\":" + DoubleToString(OrderStopLoss(), 5) +
-            ",\"take_profit\":" + DoubleToString(OrderTakeProfit(), 5) +
-            ",\"price_current\":" + DoubleToString(OrderClosePrice(), 5) +
+            ",\"price_open\":" + connectorPriceText(orderSymbol, OrderOpenPrice()) +
+            ",\"stop_loss\":" + connectorPriceText(orderSymbol, OrderStopLoss()) +
+            ",\"take_profit\":" + connectorPriceText(orderSymbol, OrderTakeProfit()) +
+            ",\"price_current\":" + connectorPriceText(orderSymbol, OrderClosePrice()) +
             ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
             ",\"side\":\"" + side +
             "\",\"login\":\"" + login + "\"}";
@@ -537,7 +548,7 @@ string connectorBuildSnapshotInnerPayload()
             "\",\"symbol\":\"" + orderSymbol +
             "\",\"volume_current\":" + DoubleToString(orderVolume, 4) +
             ",\"order_type\":\"market\",\"side\":\"" + side +
-            "\",\"status\":\"filled\",\"limit_price\":" + DoubleToString(OrderOpenPrice(), 5) +
+            "\",\"status\":\"filled\",\"limit_price\":" + connectorPriceText(orderSymbol, OrderOpenPrice()) +
             ",\"login\":\"" + login + "\"}";
         }
       else
@@ -550,8 +561,8 @@ string connectorBuildSnapshotInnerPayload()
             "\",\"volume_current\":" + DoubleToString(orderVolume, 4) +
             ",\"order_type\":\"" + connectorMt4OrderTypeName(orderType) +
             "\",\"side\":\"" + connectorMt4OrderSide(orderType) +
-            "\",\"status\":\"new\",\"limit_price\":" + DoubleToString(OrderOpenPrice(), 5) +
-            ",\"stop_price\":" + DoubleToString(OrderStopLoss(), 5) +
+            "\",\"status\":\"new\",\"limit_price\":" + connectorPriceText(orderSymbol, OrderOpenPrice()) +
+            ",\"stop_price\":" + connectorPriceText(orderSymbol, OrderStopLoss()) +
             ",\"time_setup\":\"" + TimeToString(OrderOpenTime(), TIME_DATE|TIME_SECONDS) +
             "\",\"login\":\"" + login + "\"}";
         }
@@ -598,7 +609,7 @@ string connectorBuildTradeEventJson()
          "\",\"order_id\":\"" + IntegerToString(orderTicket) +
          "\",\"symbol\":\"" + symbol +
          "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
-         ",\"price\":" + DoubleToString(OrderOpenPrice(), 5) +
+         ",\"price\":" + connectorPriceText(symbol, OrderOpenPrice()) +
          ",\"side\":\"" + connectorMt4OrderSide(orderType) +
          "\",\"login\":\"" + login + "\"}}"
       );
@@ -609,7 +620,7 @@ string connectorBuildTradeEventJson()
       "\",\"symbol\":\"" + symbol +
       "\",\"side\":\"" + side +
       "\",\"status\":\"new\",\"order_type\":\"" + connectorMt4OrderTypeName(orderType) +
-      "\",\"limit_price\":" + DoubleToString(OrderOpenPrice(), 5) +
+      "\",\"limit_price\":" + connectorPriceText(symbol, OrderOpenPrice()) +
       ",\"volume\":" + DoubleToString(OrderLots(), 4) +
       ",\"login\":\"" + login + "\"}}"
    );
@@ -717,7 +728,7 @@ void connectorExecuteSyncHistoryCommand(string commandObject)
             "\",\"side\":\"" + connectorMt4OrderSide(orderType) +
             "\",\"status\":\"filled\",\"order_type\":\"" + connectorMt4OrderTypeName(orderType) +
             "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
-            ",\"close_price\":" + DoubleToString(OrderClosePrice(), 5) +
+            ",\"close_price\":" + connectorPriceText(orderSymbol, OrderClosePrice()) +
             ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
             connectorMt4TradeCostFieldsJson() +
             // comment MUST close its quote before the next key or /events 422s
@@ -753,7 +764,7 @@ void connectorExecuteSyncHistoryCommand(string commandObject)
             "\",\"side\":\"" + connectorMt4OrderSide(orderType) +
             "\",\"status\":\"filled\",\"order_type\":\"" + connectorMt4OrderTypeName(orderType) +
             "\",\"volume\":" + DoubleToString(OrderLots(), 4) +
-            ",\"close_price\":" + DoubleToString(OrderClosePrice(), 5) +
+            ",\"close_price\":" + connectorPriceText(orderSymbol, OrderClosePrice()) +
             ",\"profit\":" + DoubleToString(OrderProfit(), 2) +
             connectorMt4TradeCostFieldsJson() +
             ",\"comment\":\"" + connectorJsonEscape(OrderComment()) + "\"" +
