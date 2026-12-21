@@ -12,6 +12,11 @@ on:
         required: false
         default: false
         type: boolean
+      source_ref:
+        description: "Dry run only: branch or commit to compile when the tag does not exist yet (ignored unless dry_run is true)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -57,6 +62,8 @@ jobs:
         shell: bash
         env:
           RELEASE_TAG_INPUT: ${{ github.event.inputs.release_tag }}
+          SOURCE_REF_INPUT: ${{ github.event.inputs.source_ref }}
+          DRY_RUN_INPUT: ${{ github.event.inputs.dry_run }}
         run: |
           release_tag="$RELEASE_TAG_INPUT"
           if [[ -z "$release_tag" ]]; then
@@ -68,8 +75,23 @@ jobs:
             exit 1
           fi
           echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
-          git checkout --detach "$release_tag"
-          test "$(git rev-parse "$release_tag^{commit}")" = "$(git rev-parse HEAD)"
+          if [[ -n "$SOURCE_REF_INPUT" ]]; then
+            # A pre-tag compile check: never allowed to build a release.
+            if [[ "$DRY_RUN_INPUT" != "true" ]]; then
+              echo "source_ref is only allowed with dry_run=true; releases build the reviewed tag."
+              exit 1
+            fi
+            git fetch --no-tags origin "+refs/heads/*:refs/remotes/origin/*"
+            if git rev-parse --verify --quiet "origin/$SOURCE_REF_INPUT^{commit}" >/dev/null; then
+              git checkout --detach "origin/$SOURCE_REF_INPUT"
+            else
+              git checkout --detach "$SOURCE_REF_INPUT"
+            fi
+            echo "Dry run compiling $(git rev-parse HEAD) (source_ref=$SOURCE_REF_INPUT), no tag."
+          else
+            git checkout --detach "$release_tag"
+            test "$(git rev-parse "$release_tag^{commit}")" = "$(git rev-parse HEAD)"
+          fi
 
       - name: Validate tag and source versions
         shell: pwsh
