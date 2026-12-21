@@ -22,6 +22,7 @@ dev = [
   "pre-commit>=4.6.1",
   "pytest>=9.1.1",
   "pytest-asyncio>=1.4.0",
+  "pytest-cov>=7.0.0",
   "ruff>=0.16.2",
 ]
 
@@ -85,7 +86,7 @@ sequence = [
   { cmd = "python -m mypy src" },
   { cmd = "python -m compileall -q src" },
   { cmd = "python -m ruff format src tests --check" },
-  { cmd = "python -m pytest tests -m \"not integration\"" },
+  { cmd = "python -m pytest tests -m \"not integration\" --cov=src/finatic_mt_connector --cov-branch --cov-report=term:skip-covered --cov-fail-under=87" },
 ]
 
 [tool.poe.tasks.release-local]
