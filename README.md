@@ -45,6 +45,7 @@ uv run poe ci-fast
 ## Documentation
 
 - Index: [docs/index.md](docs/index.md)
+- Architecture overview: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - EA charter: [docs/ea-charter.md](docs/ea-charter.md)
 
 ## One-step setup

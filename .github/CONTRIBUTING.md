@@ -43,3 +43,10 @@ Use your Finatic support or partner channel for integration help. GitHub Issues 
 The EA version has one owner: `version` in `pyproject.toml`. CI checks that the `.mq4` / `.mq5` markers and the Python reference match it (`tests/release/test_ea_release_contract.py`) and that a release tag matches it. Bump the version there and nowhere else.
 
 The signing and envelope rules in this repository are the contract that Finatic's ingest endpoint verifies; change them here first.
+
+## How we work here
+
+- **Where docs live:** `README.md` (customers and engineers), `docs/ARCHITECTURE.md` (overview, data flow, hosted vs customer EA, release), `docs/index.md` (index of charter, runtime specs and runbooks). Cross-repo truths (service ownership, credentials, flags) are in the cross-repo sources-of-truth map (workspace file `knowledgebase/arch-review/SOURCES_OF_TRUTH.md`, not in this repo).
+- **Who owns what:** protocol and EA behavior are specified in `docs/ea-charter.md` and `docs/specs/`; the receiving side is FinaticBackground (`src/webhooks/connectors/mt/`) and FinaticAPI (`mt_connector_service`). Change both sides together.
+- **Reuse before writing new:** signing and the signable body live in `src/finatic_mt_connector/security/signing.py` and `contracts/envelope.py`; the EA customer, no-DLL and hosted builds share one source (`*Hosted.*` only wraps `MT*ConnectorEA.*`). Do not fork signing logic or add a fourth build.
+- **Docs rule:** a PR that changes behavior, config or inputs, endpoints, schemas or service-to-service auth updates the matching doc in the same PR (PR template line: "Docs updated, or not needed because").

@@ -70,6 +70,7 @@ Details: [hosted EA build runbook](runbooks/hosted-ea-build.md).
 - Enterprise companies may switch on a **custom MT ingest hostname** (Infra `mt-custom-hosts.tf`, Background
   `maintenance/mt_custom_hosts`); a connector may only use the active hostname of its own company (raw Host header checked).
 - Signature enforcement flag on the server: `FINATIC_PUSH_REQUIRE_INGEST_SIGNATURE`.
+- This list is only this connector's own names. The consolidated service-to-service credential table lives in the Infra repo.
 
 ## Build and release
 
@@ -88,8 +89,3 @@ Details: [hosted EA build runbook](runbooks/hosted-ea-build.md).
 - Runbooks: [one-step setup](runbooks/one-step-setup.md), [secret rotation](runbooks/secret-rotation.md),
   [signature failures](runbooks/signature-failures.md), [stale connector](runbooks/stale-connector.md)
 - Server side: FinaticBackground `src/webhooks/connectors/mt/`, FinaticAPI `core/services/mt_connector_service.py`
-
-## Superseded
-
-- `docs/specs/mt4-ea-runtime.md` and `mt5-ea-runtime.md` (last section) line about enabling signature enforcement "once EA v0.3.x ships HMAC headers" is out of date:
-  current EAs always sign envelopes (`SignEnvelopes = true`).
