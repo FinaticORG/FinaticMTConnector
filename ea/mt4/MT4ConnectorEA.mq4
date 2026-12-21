@@ -1470,6 +1470,25 @@ void connectorExecutePlaceOrderCommand(string commandObject)
    connectorPostCommandResultDetailed(commandIdentifier, true, ticket, 0, "ok", appliedTifJson);
   }
 
+// True while the order is still a live pending order (cancel ack, EA 1.0.23+).
+// A deleted pending order is closed (history) or gone from the pool.
+bool connectorMt4OrderStillPending(int ticket)
+  {
+   return(OrderSelect(ticket, SELECT_BY_TICKET) && OrderCloseTime() == 0);
+  }
+
+// Waits up to ~1 s for a deleted pending order to leave the trade pool.
+bool connectorMt4CancelConfirmed(int ticket)
+  {
+   for(int attempt = 0; attempt < 10; attempt++)
+     {
+      if(!connectorMt4OrderStillPending(ticket))
+         return(true);
+      Sleep(100);
+     }
+   return(false);
+  }
+
 void connectorExecuteCancelOrderCommand(string commandObject)
   {
    string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
@@ -1494,7 +1513,17 @@ void connectorExecuteCancelOrderCommand(string commandObject)
       connectorPostCommandResultDetailed(commandIdentifier, false, orderTicket, GetLastError(), "OrderDelete failed");
       return;
      }
-   connectorPostCommandResultDetailed(commandIdentifier, true, orderTicket, 0, "ok");
+   // The cancel ack says whether the order is really gone (EA 1.0.23+); see MT5.
+   if(!connectorMt4CancelConfirmed(orderTicket))
+     {
+      connectorPostCommandResultDetailed(
+         commandIdentifier, false, orderTicket, 0,
+         "cancel sent but the order is still listed: outcome unknown",
+         ",\"indeterminate\":true,\"cancel_confirmed\":false"
+      );
+      return;
+     }
+   connectorPostCommandResultDetailed(commandIdentifier, true, orderTicket, 0, "ok", ",\"cancel_confirmed\":true");
   }
 
 void connectorExecuteModifyOrderCommand(string commandObject)
