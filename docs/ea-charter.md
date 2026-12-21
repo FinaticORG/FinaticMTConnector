@@ -121,6 +121,21 @@ seconds. If it finds the order it reports it as accepted with its ticket. If not
 `"indeterminate": true` in `ea_result`; the order may still execute, so the caller must not blindly retry. MT4 also signs
 and posts text as UTF-8 (as MT5 does), so non-ASCII symbols and comments match what the server verifies.
 
+## Cancel acknowledgement (the EA release after 1.0.22)
+
+`cancel_order` reports whether the order is really gone, so a caller can place a replacement (a size change is a cancel
+and a new order) only after a confirmed cancel. After the trade server accepts the removal (MT5 `TRADE_ACTION_REMOVE`,
+MT4 `OrderDelete`) the EA checks the terminal's order list for up to about one second and puts in `ea_result`:
+
+- `"cancel_confirmed": true` with `accepted=true`: the order is no longer pending. MT5 also adds `"filled_quantity"`
+  (initial volume minus remaining volume, read just before the removal), so a partly filled order's replacement is sized
+  from what really executed.
+- `"cancel_confirmed": false` with `accepted=false` and `"indeterminate": true`: the removal was accepted but the order
+  is still listed. The outcome is unknown; the caller must not place a replacement.
+
+An EA without the field (1.0.22 and older) sends the plain ack it always did. Core keeps handling that ack as before and
+flags the size change `ea_update_required` (the safe path needs the newer EA). No EA is cut off for its version.
+
 ## MT5 stop-limit orders (EA 1.0.22+)
 
 `place_order` accepts `order_type: "stop_limit"` on MT5: `stop_price` is the trigger (`MqlTradeRequest.price`) and

@@ -1767,6 +1767,24 @@ void connectorExecuteClosePositionCommand(string commandObject)
    connectorPostCommandResultDetailed(commandIdentifier, true, ticket, tradeResult.retcode, tradeResult.comment, fillEvidence);
   }
 
+// True while the terminal still lists the pending order (cancel ack, EA 1.0.23+).
+bool connectorMt5OrderStillPending(long ticket)
+  {
+   return(OrderSelect((ulong)ticket));
+  }
+
+// Waits up to ~1 s for a removed pending order to leave the terminal's order list.
+bool connectorMt5CancelConfirmed(long ticket)
+  {
+   for(int attempt = 0; attempt < 10; attempt++)
+     {
+      if(!connectorMt5OrderStillPending(ticket))
+         return(true);
+      Sleep(100);
+     }
+   return(false);
+  }
+
 void connectorExecuteCancelOrderCommand(string commandObject)
   {
    string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
@@ -1779,6 +1797,17 @@ void connectorExecuteCancelOrderCommand(string commandObject)
      {
       connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "order_id required");
       return;
+     }
+
+   // Volume already executed when the cancel is sent (a partly filled pending
+   // order keeps working with the rest), so a replacement is sized from it.
+   string filledJson = "";
+   if(OrderSelect((ulong)orderTicket))
+     {
+      double filledVolume = OrderGetDouble(ORDER_VOLUME_INITIAL) - OrderGetDouble(ORDER_VOLUME_CURRENT);
+      if(filledVolume < 0.0)
+         filledVolume = 0.0;
+      filledJson = ",\"filled_quantity\":" + DoubleToString(filledVolume, 8);
      }
 
    MqlTradeRequest tradeRequest;
@@ -1804,7 +1833,25 @@ void connectorExecuteCancelOrderCommand(string commandObject)
       );
       return;
      }
-   connectorPostCommandResultDetailed(commandIdentifier, true, orderTicket, tradeResult.retcode, tradeResult.comment);
+   // The cancel ack says whether the order is really gone (EA 1.0.23+). A
+   // removal the server accepted but the terminal still lists is unknown, never
+   // a confirmed cancel: the caller must not place a replacement.
+   if(!connectorMt5CancelConfirmed(orderTicket))
+     {
+      connectorPostCommandResultDetailed(
+         commandIdentifier,
+         false,
+         orderTicket,
+         tradeResult.retcode,
+         "cancel sent but the order is still listed: outcome unknown",
+         ",\"indeterminate\":true,\"cancel_confirmed\":false" + filledJson
+      );
+      return;
+     }
+   connectorPostCommandResultDetailed(
+      commandIdentifier, true, orderTicket, tradeResult.retcode, tradeResult.comment,
+      ",\"cancel_confirmed\":true" + filledJson
+   );
   }
 
 void connectorExecuteModifyOrderCommand(string commandObject)
