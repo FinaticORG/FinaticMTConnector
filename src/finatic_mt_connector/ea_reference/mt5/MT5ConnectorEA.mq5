@@ -1,15 +1,15 @@
-#property version   "1.21"
+#property version   "1.22"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT5 Connector v1.0.21 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.22 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT5 Connector v1.0.21 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.22 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT5 Connector v1.0.21 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.22 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.21"
+#define CONNECTOR_VERSION "1.0.22"
 
 input string Platform = "mt5";
 input string ConnectorId = "";
@@ -238,9 +238,9 @@ int OnInit()
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
 #ifdef CONNECTOR_HOSTED_BUILD
-   Print("MT5 Connector v1.0.21 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.22 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #else
-   Print("MT5 Connector v1.0.21: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
+   Print("MT5 Connector v1.0.22: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
          " transport=", (g_directHttp ? "direct" : "webrequest"));
 #endif
    return(INIT_SUCCEEDED);
@@ -1417,6 +1417,8 @@ ENUM_ORDER_TYPE connectorResolveMt5PendingOrderType(string actionValue, string o
    bool isBuy = (actionValue == "buy");
    if(orderTypeValue == "limit")
       return(isBuy ? ORDER_TYPE_BUY_LIMIT : ORDER_TYPE_SELL_LIMIT);
+   if(orderTypeValue == "stop_limit")
+      return(isBuy ? ORDER_TYPE_BUY_STOP_LIMIT : ORDER_TYPE_SELL_STOP_LIMIT);
    return(isBuy ? ORDER_TYPE_BUY_STOP : ORDER_TYPE_SELL_STOP);
   }
 
@@ -1607,7 +1609,7 @@ void connectorExecutePlaceOrderCommand(string commandObject)
          : SymbolInfoDouble(symbolValue, SYMBOL_BID);
       tradeRequest.price = connectorNormalizeMt5Price(symbolValue, tradeRequest.price);
      }
-   else if(orderTypeValue == "limit" || orderTypeValue == "stop")
+   else if(orderTypeValue == "limit" || orderTypeValue == "stop" || orderTypeValue == "stop_limit")
      {
       tradeRequest.action = TRADE_ACTION_PENDING;
       tradeRequest.type = connectorResolveMt5PendingOrderType(actionValue, orderTypeValue);
@@ -1618,6 +1620,16 @@ void connectorExecutePlaceOrderCommand(string commandObject)
          symbolValue,
          (orderTypeValue == "limit") ? limitPrice : stopEntryPrice
       );
+      if(orderTypeValue == "stop_limit")
+        {
+         // MqlTradeRequest: price is the stop trigger, stoplimit is the limit price placed once triggered.
+         tradeRequest.stoplimit = connectorNormalizeMt5Price(symbolValue, limitPrice);
+         if(tradeRequest.stoplimit <= 0.0)
+           {
+            connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "stop_limit needs price (limit) and stop_price (trigger)");
+            return;
+           }
+        }
       if(tradeRequest.price <= 0.0)
         {
          connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "pending price required");
@@ -1871,7 +1883,15 @@ void connectorExecuteModifyOrderCommand(string commandObject)
       return;
      }
 
-   double nextPrice = connectorExtractJsonDoubleField(payloadObject, "price", OrderGetDouble(ORDER_PRICE_OPEN));
+   long pendingType = OrderGetInteger(ORDER_TYPE);
+   bool isStopLimitOrder = (pendingType == ORDER_TYPE_BUY_STOP_LIMIT || pendingType == ORDER_TYPE_SELL_STOP_LIMIT);
+   double nextPrice = isStopLimitOrder ? OrderGetDouble(ORDER_PRICE_OPEN)
+                      : connectorExtractJsonDoubleField(payloadObject, "price", OrderGetDouble(ORDER_PRICE_OPEN));
+   // A stop-limit order keeps its trigger in ORDER_PRICE_OPEN and its limit in ORDER_PRICE_STOPLIMIT:
+   // payload price edits the limit, stop_price edits the trigger.
+   double nextStopLimit = isStopLimitOrder
+      ? connectorExtractJsonDoubleField(payloadObject, "price", OrderGetDouble(ORDER_PRICE_STOPLIMIT))
+      : OrderGetDouble(ORDER_PRICE_STOPLIMIT);
    double nextStopLoss = clearStopLoss ? 0.0 : (stopLossPrice >= 0.0 ? stopLossPrice : OrderGetDouble(ORDER_SL));
    double nextTakeProfit = clearTakeProfit ? 0.0 : (takeProfitPrice >= 0.0 ? takeProfitPrice : OrderGetDouble(ORDER_TP));
    double nextVolume = connectorExtractJsonDoubleField(payloadObject, "order_qty", OrderGetDouble(ORDER_VOLUME_CURRENT));
@@ -1895,7 +1915,7 @@ void connectorExecuteModifyOrderCommand(string commandObject)
    // A modify that omits these resets a day/expiry order to good-till-cancelled.
    tradeRequest.type_time = (ENUM_ORDER_TYPE_TIME)OrderGetInteger(ORDER_TYPE_TIME);
    tradeRequest.expiration = (datetime)OrderGetInteger(ORDER_TIME_EXPIRATION);
-   tradeRequest.stoplimit = OrderGetDouble(ORDER_PRICE_STOPLIMIT);
+   tradeRequest.stoplimit = nextStopLimit;
    ResetLastError();
    bool sent = OrderSend(tradeRequest, tradeResult);
    if(!sent || tradeResult.retcode != TRADE_RETCODE_DONE)
