@@ -7,7 +7,7 @@
   changed value changes the HMAC input. Missing version telemetry is expected
   from legacy envelopes and is not itself a signature or authorization
   failure.
-- Confirm the release used the expected `FinaticSignEnvelopes=true` default and that the terminal WebRequest allowlist contains the exact ingest scheme and host.
+- Confirm the release used the expected `SignEnvelopes=true` (`FinaticSignEnvelopes` before v1.0.5) default and that the terminal WebRequest allowlist contains the exact ingest scheme and host.
 - Mitigation: restore the prior immutable release if the new artifact is suspect. Rotate a secret only after proving a credential mismatch; do not disable signature enforcement or print the secret.
 - Sequence note: a sequence 409 retry is rebuilt and signed with a fresh
   timestamp. Never treat `MT_CONNECTOR_SIGNATURE_INVALID` as a sequence error,

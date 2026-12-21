@@ -26,13 +26,20 @@ from urllib.error import HTTPError
 from uuid import UUID, uuid4
 
 from finatic_mt_connector.contracts.envelope import EnvelopeKind
+from finatic_mt_connector.ea_reference.payload_contract import (
+    RUNNER_STANDBY,
+    RUNNER_TOKEN_HEADER,
+    STANDBY_HEARTBEAT_INTERVAL_SECONDS,
+    STANDBY_SKIPPED_ROUTES,
+    runner_role_from_response,
+)
 from finatic_mt_connector.security.signing import (
     build_signing_headers,
     extract_signable_body_dictionary,
 )
 
 logger = logging.getLogger(__name__)
-CONNECTOR_VERSION = "1.0.2"
+CONNECTOR_VERSION = "1.0.22"
 MAX_PERSISTED_SEQUENCE = (1 << 53) - 1
 MAX_RECOVERABLE_SEQUENCE = MAX_PERSISTED_SEQUENCE - 1
 SEQUENCE_ERROR_CODE = "MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER"
@@ -76,6 +83,8 @@ class ReferenceConnectorConfiguration:
     signing_scheme_version: int = 1
     timestamp_skew_seconds: int = 300
     sequence_state_path: Path | None = None
+    # Set by the provisioner on Finatic-hosted terminals only; empty otherwise.
+    runner_token: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +105,56 @@ class BaseReferenceConnector:
         self._next_sequence = 1
         self._minimal_webhook_sequence = self._load_minimal_sequence()
         self._sequence_recovery_count = 0
+        self.runner_standby = False
+
+    def _runner_headers(self) -> dict[str, str]:
+        runner_token = self.connector_configuration.runner_token.strip()
+        return {RUNNER_TOKEN_HEADER: runner_token} if runner_token else {}
+
+    def _update_runner_role(self, response: ReferenceTransportResponse) -> None:
+        """Follow the server's additive ``runner`` field on a 2xx response."""
+        try:
+            response_body = json.loads(response.body_text)
+        except (json.JSONDecodeError, TypeError):
+            return
+        standby = runner_role_from_response(response_body) == RUNNER_STANDBY
+        if standby == self.runner_standby:
+            return
+        self.runner_standby = standby
+        if standby:
+            logger.warning(
+                "Finatic is running this account in the cloud; "
+                "this EA is on standby (no orders, no data sent)."
+            )
+        else:
+            logger.info("mt_runner_active action=resume")
+
+    def heartbeat_interval_seconds(self, active_interval_seconds: int) -> int:
+        """Heartbeat cadence: slow while on standby, the configured one otherwise."""
+        if self.runner_standby:
+            return max(
+                active_interval_seconds, STANDBY_HEARTBEAT_INTERVAL_SECONDS
+            )
+        return active_interval_seconds
+
+    def executable_commands(
+        self, response: ReferenceTransportResponse
+    ) -> list[dict[str, Any]]:
+        """Commands to execute from a response; never any while on standby."""
+        if self.runner_standby:
+            return []
+        try:
+            response_body = json.loads(response.body_text)
+        except (json.JSONDecodeError, TypeError):
+            return []
+        if not isinstance(response_body, dict):
+            return []
+        commands = response_body.get(
+            "pending_commands", response_body.get("commands", [])
+        )
+        if not isinstance(commands, list):
+            return []
+        return [command for command in commands if isinstance(command, dict)]
 
     def _load_minimal_sequence(self) -> int:
         state_path = self.connector_configuration.sequence_state_path
@@ -251,6 +310,13 @@ class BaseReferenceConnector:
         sign_request: bool = False,
     ) -> ReferenceTransportResponse:
         """POST minimal ``MTIngressRequestBody`` JSON to a deployed Background route."""
+        if self.runner_standby and route_suffix in STANDBY_SKIPPED_ROUTES:
+            # Standby: the hosted terminal reports this account. Nothing is sent
+            # and the sequence does not advance.
+            return ReferenceTransportResponse(
+                status_code=204,
+                body_text=json.dumps({"runner": RUNNER_STANDBY, "sent": False}),
+            )
         sequence_index = self._minimal_webhook_sequence
         if sequence_index > MAX_RECOVERABLE_SEQUENCE:
             logger.error("mt_sequence_exhausted action=stop_before_send")
@@ -267,6 +333,7 @@ class BaseReferenceConnector:
         if 200 <= response.status_code <= 299:
             self._minimal_webhook_sequence = sequence_index + 1
             self._persist_minimal_sequence()
+            self._update_runner_role(response)
             return response
 
         recovery_sequence = self._recovery_sequence(response)
@@ -291,6 +358,7 @@ class BaseReferenceConnector:
         if 200 <= retry_response.status_code <= 299:
             self._minimal_webhook_sequence = recovery_sequence + 1
             self._persist_minimal_sequence()
+            self._update_runner_role(retry_response)
         return retry_response
 
     def _push_minimal_webhook_once(
@@ -309,7 +377,10 @@ class BaseReferenceConnector:
         request_body = json.dumps(minimal_body, separators=(",", ":")).encode(
             "utf-8"
         )
-        request_headers = {"Content-Type": "application/json"}
+        request_headers = {
+            "Content-Type": "application/json",
+            **self._runner_headers(),
+        }
         if sign_request:
             signing_headers = build_signing_headers(
                 secret_value=connector_configuration.connector_secret,
@@ -401,6 +472,7 @@ class BaseReferenceConnector:
             "X-Finatic-Signature": signing_headers.x_finatic_signature,
             "X-Finatic-Sequence": signing_headers.x_finatic_sequence,
             "X-Finatic-Timestamp": signing_headers.x_finatic_timestamp,
+            **self._runner_headers(),
         }
         request_body = json.dumps(envelope, separators=(",", ":")).encode(
             "utf-8"

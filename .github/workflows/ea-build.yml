@@ -7,6 +7,11 @@ on:
         description: "Reviewed immutable tag to build (for example: v1.0.1)"
         required: true
         type: string
+      dry_run:
+        description: "Compile and upload workflow artifacts only; never create or touch a release"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -18,13 +23,30 @@ concurrency:
 jobs:
   build-and-release:
     name: Compile EAs and create draft release
-    runs-on: [self-hosted, windows, mt-builder]
+    # Ephemeral GitHub-hosted runner. This repository is public, so a persistent
+    # self-hosted runner would let workflow changes from forks execute on Finatic hardware.
+    runs-on: windows-latest
     timeout-minutes: 45
     env:
-      MT4_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt4/FinaticMT4ConnectorEA.mq4
-      MT5_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt5/FinaticMT5ConnectorEA.mq5
+      MT4_SOURCE_PATH: ea/mt4/MT4ConnectorEA.mq4
+      MT5_SOURCE_PATH: ea/mt5/MT5ConnectorEA.mq5
+      # Hosted cloud-terminal builds: wrappers that define CONNECTOR_HOSTED_BUILD and include the
+      # customer source above (one codebase, two builds).
+      MT4_HOSTED_SOURCE_PATH: ea/mt4/MT4ConnectorEAHosted.mq4
+      MT5_HOSTED_SOURCE_PATH: ea/mt5/MT5ConnectorEAHosted.mq5
+      MT4_NO_DLL_SOURCE_PATH: ea/mt4/MT4ConnectorEANoDLL.mq4
+      MT5_NO_DLL_SOURCE_PATH: ea/mt5/MT5ConnectorEANoDLL.mq5
       DIST_DIRECTORY: dist/ea
+      # Hosted build output stays OUT of the customer release: the installer accepts only the exact
+      # customer asset set. It is published as its own workflow artifact.
+      HOSTED_DIST_DIRECTORY: dist/ea-hosted
     steps:
+      # Hosted Windows images default to core.autocrlf=true; published sources must be
+      # byte-identical to the tag.
+      - name: Keep tagged line endings
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
@@ -63,7 +85,7 @@ jobs:
           }
 
           $versionParts = $projectVersion.Split(".")
-          $propertyVersion = "$($versionParts[0]).$($versionParts[1])$($versionParts[2])"
+          $propertyVersion = ("{0}.{1:D2}" -f $versionParts[0], ([int]$versionParts[1] * 100 + [int]$versionParts[2]))
           $sources = @(
             @{ Platform = "MT4"; Path = $env:MT4_SOURCE_PATH },
             @{ Platform = "MT5"; Path = $env:MT5_SOURCE_PATH }
@@ -80,6 +102,7 @@ jobs:
           }
 
       - name: Refuse an existing immutable release
+        if: github.event.inputs.dry_run != 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -90,6 +113,45 @@ jobs:
           Assert-GitHubReleaseAbsent `
             -Repository $env:RELEASE_REPOSITORY `
             -ReleaseTag $env:RELEASE_TAG
+
+      - name: Install official MetaTrader compilers
+        id: install-metatrader
+        shell: pwsh
+        run: |
+          $ProgressPreference = "SilentlyContinue"
+          $installerDirectory = "$env:RUNNER_TEMP\metatrader-installers"
+          New-Item -ItemType Directory -Path $installerDirectory -Force | Out-Null
+          $installers = @(
+            @{ Platform = "mt4"; Url = "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt4/mt4setup.exe" },
+            @{ Platform = "mt5"; Url = "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" }
+          )
+          foreach ($installer in $installers) {
+            $installerPath = "$installerDirectory\$($installer.Platform)setup.exe"
+            Invoke-WebRequest -Uri $installer.Url -OutFile $installerPath
+            $signature = Get-AuthenticodeSignature -FilePath $installerPath
+            if ($signature.Status -ne "Valid" -or $signature.SignerCertificate.Subject -notmatch "O=MetaQuotes Ltd") {
+              throw "$($installer.Platform) installer is not validly signed by MetaQuotes Ltd."
+            }
+            "$($installer.Platform)_installer_sha256=$((Get-FileHash $installerPath -Algorithm SHA256).Hash.ToLower())" >> $env:GITHUB_OUTPUT
+            Start-Process -FilePath $installerPath -ArgumentList "/auto"
+          }
+
+          $requiredEditors = @(
+            "C:\Program Files (x86)\MetaTrader 4\metaeditor.exe",
+            "C:\Program Files\MetaTrader 5\metaeditor64.exe"
+          )
+          $deadline = [datetime]::UtcNow.AddMinutes(20)
+          while ([datetime]::UtcNow -lt $deadline -and ($requiredEditors | Where-Object { -not (Test-Path $_) })) {
+            Start-Sleep -Seconds 10
+          }
+          # Installers launch the terminals after setup; give them time to finish, then stop them.
+          Start-Sleep -Seconds 30
+          Get-Process -Name terminal, terminal64, mt4setup, mt5setup, metaeditor, metaeditor64 -ErrorAction SilentlyContinue |
+            Stop-Process -Force
+          $missingEditors = $requiredEditors | Where-Object { -not (Test-Path $_) }
+          if ($missingEditors) {
+            throw "MetaTrader install did not produce: $($missingEditors -join ', ')"
+          }
 
       - name: Discover MetaEditor executables
         id: discover-metaeditors
@@ -123,27 +185,29 @@ jobs:
           $distDirectory = "$env:GITHUB_WORKSPACE\$env:DIST_DIRECTORY"
           New-Item -ItemType Directory -Path $distDirectory -Force | Out-Null
 
-          $mt4SourcePath = "$env:GITHUB_WORKSPACE\$env:MT4_SOURCE_PATH"
+          # Compile outside the branded checkout so distributed logs stay neutral.
+          $compileDirectory = Join-Path $env:RUNNER_TEMP 'connector-ea-build'
+          New-Item -ItemType Directory -Path $compileDirectory -Force | Out-Null
+          $mt4SourcePath = Join-Path $compileDirectory 'MT4ConnectorEA.mq4'
+          Copy-Item "$env:GITHUB_WORKSPACE\$env:MT4_SOURCE_PATH" $mt4SourcePath -Force
           $mt4BuildLogPath = "$env:RUNNER_TEMP\mt4-build.log"
           $mt4CompiledPath = [System.IO.Path]::ChangeExtension($mt4SourcePath, ".ex4")
           Remove-Item -LiteralPath $mt4CompiledPath -Force -ErrorAction SilentlyContinue
           Remove-Item -LiteralPath $mt4BuildLogPath -Force -ErrorAction SilentlyContinue
           $compileStartedAtUtc = [datetime]::UtcNow
 
-          & "${{ steps.discover-metaeditors.outputs.mt4_metaeditor_path }}" /compile:"$mt4SourcePath" /log:"$mt4BuildLogPath"
-          $metaEditorExitCode = $LASTEXITCODE
-          if ($metaEditorExitCode -ne 0) {
-            if (Test-Path $mt4BuildLogPath) {
-              Get-Content $mt4BuildLogPath
-            }
-            throw "MT4 compilation command failed. Exit code: $metaEditorExitCode"
-          }
+          # MetaEditor is a GUI binary: piping forces PowerShell to wait for it. Its exit code is
+          # not an error signal (a clean compile exits 1), so the fresh artifact and the log decide.
+          & "${{ steps.discover-metaeditors.outputs.mt4_metaeditor_path }}" /compile:"$mt4SourcePath" /log:"$mt4BuildLogPath" | Out-Null
+          Write-Host "MT4 MetaEditor exit code: $LASTEXITCODE"
+          # The Actions pwsh wrapper exits with $LASTEXITCODE; clear it so the gates below decide.
+          $global:LASTEXITCODE = 0
 
           if (-not (Test-Path $mt4CompiledPath)) {
             if (Test-Path $mt4BuildLogPath) {
               Get-Content $mt4BuildLogPath
             }
-            throw "MT4 compilation did not produce FinaticMT4ConnectorEA.ex4."
+            throw "MT4 compilation did not produce MT4ConnectorEA.ex4."
           }
           if ((Get-Item $mt4CompiledPath).Length -le 0 -or (Get-Item $mt4CompiledPath).LastWriteTimeUtc -lt $compileStartedAtUtc) {
             throw "MT4 compilation did not produce a fresh non-empty artifact."
@@ -152,10 +216,10 @@ jobs:
             if (Test-Path $mt4BuildLogPath) { Get-Content $mt4BuildLogPath }
             throw "MT4 build log does not report 0 errors and 0 warnings."
           }
-          Copy-Item $mt4CompiledPath "$distDirectory\FinaticMT4ConnectorEA.ex4" -Force
+          Copy-Item $mt4CompiledPath "$distDirectory\MT4ConnectorEA.ex4" -Force
 
           if (Test-Path $mt4BuildLogPath) {
-            Copy-Item $mt4BuildLogPath "$distDirectory\FinaticMT4ConnectorEA.build.log" -Force
+            Copy-Item $mt4BuildLogPath "$distDirectory\MT4ConnectorEA.build.log" -Force
           }
 
       - name: Compile MT5 EA
@@ -164,27 +228,26 @@ jobs:
           $distDirectory = "$env:GITHUB_WORKSPACE\$env:DIST_DIRECTORY"
           New-Item -ItemType Directory -Path $distDirectory -Force | Out-Null
 
-          $mt5SourcePath = "$env:GITHUB_WORKSPACE\$env:MT5_SOURCE_PATH"
+          # Compile outside the branded checkout so distributed logs stay neutral.
+          $compileDirectory = Join-Path $env:RUNNER_TEMP 'connector-ea-build'
+          New-Item -ItemType Directory -Path $compileDirectory -Force | Out-Null
+          $mt5SourcePath = Join-Path $compileDirectory 'MT5ConnectorEA.mq5'
+          Copy-Item "$env:GITHUB_WORKSPACE\$env:MT5_SOURCE_PATH" $mt5SourcePath -Force
           $mt5BuildLogPath = "$env:RUNNER_TEMP\mt5-build.log"
           $mt5CompiledPath = [System.IO.Path]::ChangeExtension($mt5SourcePath, ".ex5")
           Remove-Item -LiteralPath $mt5CompiledPath -Force -ErrorAction SilentlyContinue
           Remove-Item -LiteralPath $mt5BuildLogPath -Force -ErrorAction SilentlyContinue
           $compileStartedAtUtc = [datetime]::UtcNow
 
-          & "${{ steps.discover-metaeditors.outputs.mt5_metaeditor_path }}" /compile:"$mt5SourcePath" /log:"$mt5BuildLogPath"
-          $metaEditorExitCode = $LASTEXITCODE
-          if ($metaEditorExitCode -ne 0) {
-            if (Test-Path $mt5BuildLogPath) {
-              Get-Content $mt5BuildLogPath
-            }
-            throw "MT5 compilation command failed. Exit code: $metaEditorExitCode"
-          }
+          & "${{ steps.discover-metaeditors.outputs.mt5_metaeditor_path }}" /compile:"$mt5SourcePath" /log:"$mt5BuildLogPath" | Out-Null
+          Write-Host "MT5 MetaEditor exit code: $LASTEXITCODE"
+          $global:LASTEXITCODE = 0
 
           if (-not (Test-Path $mt5CompiledPath)) {
             if (Test-Path $mt5BuildLogPath) {
               Get-Content $mt5BuildLogPath
             }
-            throw "MT5 compilation did not produce FinaticMT5ConnectorEA.ex5."
+            throw "MT5 compilation did not produce MT5ConnectorEA.ex5."
           }
           if ((Get-Item $mt5CompiledPath).Length -le 0 -or (Get-Item $mt5CompiledPath).LastWriteTimeUtc -lt $compileStartedAtUtc) {
             throw "MT5 compilation did not produce a fresh non-empty artifact."
@@ -193,18 +256,133 @@ jobs:
             if (Test-Path $mt5BuildLogPath) { Get-Content $mt5BuildLogPath }
             throw "MT5 build log does not report 0 errors and 0 warnings."
           }
-          Copy-Item $mt5CompiledPath "$distDirectory\FinaticMT5ConnectorEA.ex5" -Force
+          Copy-Item $mt5CompiledPath "$distDirectory\MT5ConnectorEA.ex5" -Force
 
           if (Test-Path $mt5BuildLogPath) {
-            Copy-Item $mt5BuildLogPath "$distDirectory\FinaticMT5ConnectorEA.build.log" -Force
+            Copy-Item $mt5BuildLogPath "$distDirectory\MT5ConnectorEA.build.log" -Force
           }
+
+      - name: Compile no-DLL EAs
+        shell: pwsh
+        run: |
+          # Same sources compiled with CONNECTOR_NO_DLL_BUILD: WebRequest only and no DLL import, for
+          # terminals that forbid DLLs (manual download). The standard build is what the setup installs.
+          $distDirectory = "$env:GITHUB_WORKSPACE\$env:DIST_DIRECTORY"
+          New-Item -ItemType Directory -Path $distDirectory -Force | Out-Null
+          $compileDirectory = Join-Path $env:RUNNER_TEMP 'connector-ea-nodll-build'
+          New-Item -ItemType Directory -Path $compileDirectory -Force | Out-Null
+          $builds = @(
+            @{ Platform = "MT4"; Editor = "${{ steps.discover-metaeditors.outputs.mt4_metaeditor_path }}"; Wrapper = $env:MT4_NO_DLL_SOURCE_PATH; Source = $env:MT4_SOURCE_PATH; Binary = "MT4ConnectorEANoDLL.ex4" },
+            @{ Platform = "MT5"; Editor = "${{ steps.discover-metaeditors.outputs.mt5_metaeditor_path }}"; Wrapper = $env:MT5_NO_DLL_SOURCE_PATH; Source = $env:MT5_SOURCE_PATH; Binary = "MT5ConnectorEANoDLL.ex5" }
+          )
+          foreach ($build in $builds) {
+            # The wrapper includes the standard source by name, so both sit side by side.
+            $wrapperPath = Join-Path $compileDirectory (Split-Path $build.Wrapper -Leaf)
+            Copy-Item "$env:GITHUB_WORKSPACE\$($build.Wrapper)" $wrapperPath -Force
+            Copy-Item "$env:GITHUB_WORKSPACE\$($build.Source)" (Join-Path $compileDirectory (Split-Path $build.Source -Leaf)) -Force
+            $logPath = "$env:RUNNER_TEMP\$($build.Platform.ToLower())-nodll-build.log"
+            $compiledPath = Join-Path $compileDirectory $build.Binary
+            Remove-Item -LiteralPath $compiledPath, $logPath -Force -ErrorAction SilentlyContinue
+            $compileStartedAtUtc = [datetime]::UtcNow
+
+            $editorPath = $build.Editor
+            & $editorPath /compile:"$wrapperPath" /log:"$logPath" | Out-Null
+            Write-Host "$($build.Platform) no-DLL MetaEditor exit code: $LASTEXITCODE"
+            $global:LASTEXITCODE = 0
+
+            if (-not (Test-Path $compiledPath) -or (Get-Item $compiledPath).Length -le 0 -or
+                (Get-Item $compiledPath).LastWriteTimeUtc -lt $compileStartedAtUtc) {
+              if (Test-Path $logPath) { Get-Content $logPath }
+              throw "$($build.Platform) no-DLL compilation did not produce a fresh non-empty $($build.Binary)."
+            }
+            if (-not (Test-Path $logPath) -or (Get-Content $logPath -Raw) -notmatch '(?i)0\s+error(?:s|\(s\))?,\s*0\s+warning(?:s|\(s\))?') {
+              if (Test-Path $logPath) { Get-Content $logPath }
+              throw "$($build.Platform) no-DLL build log does not report 0 errors and 0 warnings."
+            }
+            # Compiled binaries are encoded, so the no-DLL guarantee is checked on the source
+            # (tests/unit/test_hosted_build.py: no #import once CONNECTOR_NO_DLL_BUILD is defined).
+            Copy-Item $compiledPath "$distDirectory\$($build.Binary)" -Force
+            Copy-Item $logPath "$distDirectory\$([System.IO.Path]::ChangeExtension($build.Binary, '.build.log'))" -Force
+            Copy-Item "$env:GITHUB_WORKSPACE\$($build.Wrapper)" "$distDirectory\$(Split-Path $build.Wrapper -Leaf)" -Force
+          }
+
+      - name: Compile hosted EAs
+        shell: pwsh
+        run: |
+          # Same sources compiled with CONNECTOR_HOSTED_BUILD: WinINet transport (no WebRequest
+          # allow-list), RunnerToken required, empty Market Watch. Hosted terminals only.
+          $distDirectory = "$env:GITHUB_WORKSPACE\$env:HOSTED_DIST_DIRECTORY"
+          New-Item -ItemType Directory -Path $distDirectory -Force | Out-Null
+          $compileDirectory = Join-Path $env:RUNNER_TEMP 'connector-ea-hosted-build'
+          New-Item -ItemType Directory -Path $compileDirectory -Force | Out-Null
+          $builds = @(
+            @{ Platform = "MT4"; Editor = "${{ steps.discover-metaeditors.outputs.mt4_metaeditor_path }}"; Wrapper = $env:MT4_HOSTED_SOURCE_PATH; Source = $env:MT4_SOURCE_PATH; Binary = "MT4ConnectorEAHosted.ex4" },
+            @{ Platform = "MT5"; Editor = "${{ steps.discover-metaeditors.outputs.mt5_metaeditor_path }}"; Wrapper = $env:MT5_HOSTED_SOURCE_PATH; Source = $env:MT5_SOURCE_PATH; Binary = "MT5ConnectorEAHosted.ex5" }
+          )
+          foreach ($build in $builds) {
+            # The wrapper includes the customer source by name, so both sit side by side.
+            $wrapperPath = Join-Path $compileDirectory (Split-Path $build.Wrapper -Leaf)
+            Copy-Item "$env:GITHUB_WORKSPACE\$($build.Wrapper)" $wrapperPath -Force
+            Copy-Item "$env:GITHUB_WORKSPACE\$($build.Source)" (Join-Path $compileDirectory (Split-Path $build.Source -Leaf)) -Force
+            $hostedLogPath = "$env:RUNNER_TEMP\$($build.Platform.ToLower())-hosted-build.log"
+            $hostedCompiledPath = Join-Path $compileDirectory $build.Binary
+            Remove-Item -LiteralPath $hostedCompiledPath, $hostedLogPath -Force -ErrorAction SilentlyContinue
+            $compileStartedAtUtc = [datetime]::UtcNow
+
+            $hostedEditorPath = $build.Editor
+            & $hostedEditorPath /compile:"$wrapperPath" /log:"$hostedLogPath" | Out-Null
+            Write-Host "$($build.Platform) hosted MetaEditor exit code: $LASTEXITCODE"
+            $global:LASTEXITCODE = 0
+
+            if (-not (Test-Path $hostedCompiledPath) -or (Get-Item $hostedCompiledPath).Length -le 0 -or
+                (Get-Item $hostedCompiledPath).LastWriteTimeUtc -lt $compileStartedAtUtc) {
+              if (Test-Path $hostedLogPath) { Get-Content $hostedLogPath }
+              throw "$($build.Platform) hosted compilation did not produce a fresh non-empty $($build.Binary)."
+            }
+            if (-not (Test-Path $hostedLogPath) -or (Get-Content $hostedLogPath -Raw) -notmatch '(?i)0\s+error(?:s|\(s\))?,\s*0\s+warning(?:s|\(s\))?') {
+              if (Test-Path $hostedLogPath) { Get-Content $hostedLogPath }
+              throw "$($build.Platform) hosted build log does not report 0 errors and 0 warnings."
+            }
+            Copy-Item $hostedCompiledPath "$distDirectory\$($build.Binary)" -Force
+            Copy-Item $hostedLogPath "$distDirectory\$([System.IO.Path]::ChangeExtension($build.Binary, '.build.log'))" -Force
+            Copy-Item "$env:GITHUB_WORKSPACE\$($build.Wrapper)" "$distDirectory\$(Split-Path $build.Wrapper -Leaf)" -Force
+          }
+
+      - name: Package hosted build
+        shell: pwsh
+        run: |
+          $distDirectory = "$env:GITHUB_WORKSPACE\$env:HOSTED_DIST_DIRECTORY"
+          $hostedAssets = @(
+            "MT4ConnectorEAHosted.ex4",
+            "MT5ConnectorEAHosted.ex5",
+            "MT4ConnectorEAHosted.mq4",
+            "MT5ConnectorEAHosted.mq5",
+            "MT4ConnectorEAHosted.build.log",
+            "MT5ConnectorEAHosted.build.log"
+          )
+          . "scripts/release/white_label_guards.ps1"
+          Assert-NeutralFiles -Directory $distDirectory -Names $hostedAssets
+          $lines = @(
+            "release_tag=${{ steps.release-tag.outputs.release_tag }}"
+            "commit_sha=$(git rev-parse HEAD)"
+            "build_time_utc=$([datetime]::UtcNow.ToString('o'))"
+            "build_variant=hosted (CONNECTOR_HOSTED_BUILD)"
+            "mt4_source_sha256=$((Get-FileHash "$env:GITHUB_WORKSPACE\$env:MT4_SOURCE_PATH" -Algorithm SHA256).Hash.ToLower())"
+            "mt5_source_sha256=$((Get-FileHash "$env:GITHUB_WORKSPACE\$env:MT5_SOURCE_PATH" -Algorithm SHA256).Hash.ToLower())"
+          )
+          [System.IO.File]::WriteAllLines("$distDirectory\build-provenance.txt", $lines, [System.Text.UTF8Encoding]::new($false))
+          $checksumLines = ($hostedAssets + @("build-provenance.txt")) | ForEach-Object {
+            $fileHash = Get-FileHash (Join-Path $distDirectory $_) -Algorithm SHA256
+            "$($fileHash.Hash.ToLower())  $_"
+          }
+          [System.IO.File]::WriteAllLines("$distDirectory\checksums.sha256", $checksumLines, [System.Text.UTF8Encoding]::new($false))
 
       - name: Copy tagged source assets
         shell: pwsh
         run: |
           $distDirectory = "$env:GITHUB_WORKSPACE\$env:DIST_DIRECTORY"
-          Copy-Item "$env:GITHUB_WORKSPACE\$env:MT4_SOURCE_PATH" "$distDirectory\FinaticMT4ConnectorEA.mq4" -Force
-          Copy-Item "$env:GITHUB_WORKSPACE\$env:MT5_SOURCE_PATH" "$distDirectory\FinaticMT5ConnectorEA.mq5" -Force
+          Copy-Item "$env:GITHUB_WORKSPACE\$env:MT4_SOURCE_PATH" "$distDirectory\MT4ConnectorEA.mq4" -Force
+          Copy-Item "$env:GITHUB_WORKSPACE\$env:MT5_SOURCE_PATH" "$distDirectory\MT5ConnectorEA.mq5" -Force
 
       - name: Record non-secret build provenance
         shell: pwsh
@@ -218,14 +396,22 @@ jobs:
             "build_time_utc=$([datetime]::UtcNow.ToString('o'))"
             "runner_os=$env:RUNNER_OS"
             "runner_arch=$env:RUNNER_ARCH"
+            "build_environment=GitHub-hosted ephemeral runner with official MetaQuotes installers"
+            "runner_image=$env:ImageOS $env:ImageVersion"
+            "mt4_installer_sha256=${{ steps.install-metatrader.outputs.mt4_installer_sha256 }}"
+            "mt5_installer_sha256=${{ steps.install-metatrader.outputs.mt5_installer_sha256 }}"
             "mt4_compiler_path=$mt4EditorPath"
             "mt4_compiler_version=$((Get-Item $mt4EditorPath).VersionInfo.FileVersion)"
+            "mt4_compiler_sha256=$((Get-FileHash $mt4EditorPath -Algorithm SHA256).Hash.ToLower())"
             "mt5_compiler_path=$mt5EditorPath"
             "mt5_compiler_version=$((Get-Item $mt5EditorPath).VersionInfo.FileVersion)"
-            "mt4_source_sha256=$((Get-FileHash "$distDirectory\FinaticMT4ConnectorEA.mq4" -Algorithm SHA256).Hash.ToLower())"
-            "mt5_source_sha256=$((Get-FileHash "$distDirectory\FinaticMT5ConnectorEA.mq5" -Algorithm SHA256).Hash.ToLower())"
-            "mt4_binary_sha256=$((Get-FileHash "$distDirectory\FinaticMT4ConnectorEA.ex4" -Algorithm SHA256).Hash.ToLower())"
-            "mt5_binary_sha256=$((Get-FileHash "$distDirectory\FinaticMT5ConnectorEA.ex5" -Algorithm SHA256).Hash.ToLower())"
+            "mt5_compiler_sha256=$((Get-FileHash $mt5EditorPath -Algorithm SHA256).Hash.ToLower())"
+            "mt4_source_sha256=$((Get-FileHash "$distDirectory\MT4ConnectorEA.mq4" -Algorithm SHA256).Hash.ToLower())"
+            "mt5_source_sha256=$((Get-FileHash "$distDirectory\MT5ConnectorEA.mq5" -Algorithm SHA256).Hash.ToLower())"
+            "mt4_binary_sha256=$((Get-FileHash "$distDirectory\MT4ConnectorEA.ex4" -Algorithm SHA256).Hash.ToLower())"
+            "mt5_binary_sha256=$((Get-FileHash "$distDirectory\MT5ConnectorEA.ex5" -Algorithm SHA256).Hash.ToLower())"
+            "mt4_no_dll_binary_sha256=$((Get-FileHash "$distDirectory\MT4ConnectorEANoDLL.ex4" -Algorithm SHA256).Hash.ToLower())"
+            "mt5_no_dll_binary_sha256=$((Get-FileHash "$distDirectory\MT5ConnectorEANoDLL.ex5" -Algorithm SHA256).Hash.ToLower())"
           )
           [System.IO.File]::WriteAllLines(
             "$distDirectory\build-provenance.txt",
@@ -238,17 +424,29 @@ jobs:
         run: |
           $releaseNotesPath = "$env:GITHUB_WORKSPACE\$env:DIST_DIRECTORY\release-notes.md"
           $tagName = "${{ steps.release-tag.outputs.release_tag }}"
-          $changelogItems = git log --oneline -n 15
+          $changelogItems = "One-step setup for Windows, macOS and Linux that installs the standard EA (no WebRequest allow-list; it offers to install MetaTrader when none is found). New no-DLL build for terminals that forbid DLL imports. One-click update file (update-connector.cmd for Windows, update-connector.sh for macOS and Linux): it needs no connector secret, keeps each terminal's build and settings, verifies the release checksums, replaces only the EA file and restarts MetaTrader; open positions and orders are never touched."
           @"
-          ## Finatic MT Connector $tagName
+          ## MT Connector $tagName
+
+          ### Which EA to use
+          - **Standard build** (`MT5ConnectorEA.ex5`, `MT4ConnectorEA.ex4`): what the one-step setup installs. It talks to the ingest URL directly, so no WebRequest allow-list is needed, but MetaTrader only starts it with "Allow DLL imports" ticked for this EA.
+          - **No-DLL build** (`MT5ConnectorEANoDLL.ex5`, `MT4ConnectorEANoDLL.ex4`): for terminals or prop firms that forbid DLL imports. It uses WebRequest, so add the ingest URL under Tools > Options > Expert Advisors > Allow WebRequest for listed URL.
 
           ### Included artifacts
-          - FinaticMT4ConnectorEA.ex4
-          - FinaticMT5ConnectorEA.ex5
-          - FinaticMT4ConnectorEA.mq4
-          - FinaticMT5ConnectorEA.mq5
-          - FinaticMT4ConnectorEA.build.log
-          - FinaticMT5ConnectorEA.build.log
+          - MT4ConnectorEA.ex4
+          - MT5ConnectorEA.ex5
+          - MT4ConnectorEA.mq4
+          - MT5ConnectorEA.mq5
+          - MT4ConnectorEA.build.log
+          - MT5ConnectorEA.build.log
+          - MT4ConnectorEANoDLL.ex4
+          - MT5ConnectorEANoDLL.ex5
+          - MT4ConnectorEANoDLL.mq4
+          - MT5ConnectorEANoDLL.mq5
+          - MT4ConnectorEANoDLL.build.log
+          - MT5ConnectorEANoDLL.build.log
+          - install-ea.ps1, installer-core.ps1, setup-connector.ps1, setup-connector.sh
+          - update-connector.cmd (Windows), update-connector.sh (macOS and Linux): the update file, no secret
           - build-provenance.txt
           - checksums.sha256
 
@@ -259,12 +457,27 @@ jobs:
           sha256sum -c checksums.sha256
           ```
 
-          ### Migration from v0.1.4
-          Replace both the executable and source with this release, verify checksums, and allowlist the exact Finatic Connect ingest scheme and host. Keep v0.1.4 available for rollback. Do not disable signature enforcement.
+          ### One-time migration from v1.0.4
+          Stop all terminals. Record current input values, remove the old EA from every chart, and move the old-named executable and source outside the terminal data directory. Install the neutral-named EA, re-enter the same credentials and settings using input names without the old vendor prefix, then attach once per account. Do not run old and new EAs together. Keep the prior immutable release and settings outside the terminal for rollback. Verify checksums and allowlist only the HTTPS scheme and host supplied by your administrator. Never disable signature enforcement.
 
           ### Recent changes
           $changelogItems
           "@ | Out-File -FilePath $releaseNotesPath -Encoding utf8
+
+      - name: Package neutral installer and verify white-label artifacts
+        shell: pwsh
+        run: |
+          $distDirectory = "$env:GITHUB_WORKSPACE\$env:DIST_DIRECTORY"
+          Copy-Item "scripts/install/install-ea.ps1" "$distDirectory\install-ea.ps1"
+          Copy-Item "scripts/install/installer-core.ps1" "$distDirectory\installer-core.ps1"
+          Copy-Item "scripts/install/setup-connector.ps1" "$distDirectory\setup-connector.ps1"
+          Copy-Item "scripts/install/setup-connector.sh" "$distDirectory\setup-connector.sh"
+          Copy-Item "scripts/install/update-connector.cmd" "$distDirectory\update-connector.cmd"
+          Copy-Item "scripts/install/update-connector.sh" "$distDirectory\update-connector.sh"
+          . "scripts/release/update_file_stamp.ps1"
+          Set-UpdateFileTag -Directory $distDirectory -Tag "${{ steps.release-tag.outputs.release_tag }}"
+          . "scripts/release/white_label_guards.ps1"
+          Assert-WhiteLabelBundle -Directory $distDirectory
 
       - name: Generate SHA-256 checksums
         shell: pwsh
@@ -272,14 +485,26 @@ jobs:
           $distDirectory = "$env:GITHUB_WORKSPACE\$env:DIST_DIRECTORY"
           $checksumOutputPath = "$distDirectory\checksums.sha256"
           $assetNames = @(
-            "FinaticMT4ConnectorEA.ex4",
-            "FinaticMT5ConnectorEA.ex5",
-            "FinaticMT4ConnectorEA.mq4",
-            "FinaticMT5ConnectorEA.mq5",
-            "FinaticMT4ConnectorEA.build.log",
-            "FinaticMT5ConnectorEA.build.log",
+            "MT4ConnectorEA.ex4",
+            "MT5ConnectorEA.ex5",
+            "MT4ConnectorEA.mq4",
+            "MT5ConnectorEA.mq5",
+            "MT4ConnectorEA.build.log",
+            "MT5ConnectorEA.build.log",
+            "MT4ConnectorEANoDLL.ex4",
+            "MT5ConnectorEANoDLL.ex5",
+            "MT4ConnectorEANoDLL.mq4",
+            "MT5ConnectorEANoDLL.mq5",
+            "MT4ConnectorEANoDLL.build.log",
+            "MT5ConnectorEANoDLL.build.log",
             "build-provenance.txt",
-            "release-notes.md"
+            "release-notes.md",
+            "install-ea.ps1",
+            "installer-core.ps1",
+            "setup-connector.ps1",
+            "setup-connector.sh",
+            "update-connector.cmd",
+            "update-connector.sh"
           )
           $checksumLines = $assetNames | ForEach-Object {
             $publishedPath = Join-Path $distDirectory $_
@@ -298,25 +523,45 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: finatic-ea-artifacts-${{ steps.release-tag.outputs.release_tag }}
+          name: connector-ea-artifacts-${{ steps.release-tag.outputs.release_tag }}
           path: ${{ env.DIST_DIRECTORY }}
 
+      - name: Upload hosted build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: connector-ea-hosted-${{ steps.release-tag.outputs.release_tag }}
+          path: ${{ env.HOSTED_DIST_DIRECTORY }}
+          retention-days: 90
+
       - name: Create immutable draft release
-        if: steps.release-tag.outputs.release_tag != ''
+        if: steps.release-tag.outputs.release_tag != '' && github.event.inputs.dry_run != 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.release-tag.outputs.release_tag }}
           draft: true
           overwrite_files: false
-          generate_release_notes: true
+          generate_release_notes: false
           body_path: ${{ env.DIST_DIRECTORY }}/release-notes.md
           files: |
-            ${{ env.DIST_DIRECTORY }}/FinaticMT4ConnectorEA.ex4
-            ${{ env.DIST_DIRECTORY }}/FinaticMT5ConnectorEA.ex5
-            ${{ env.DIST_DIRECTORY }}/FinaticMT4ConnectorEA.mq4
-            ${{ env.DIST_DIRECTORY }}/FinaticMT5ConnectorEA.mq5
+            ${{ env.DIST_DIRECTORY }}/MT4ConnectorEA.ex4
+            ${{ env.DIST_DIRECTORY }}/MT5ConnectorEA.ex5
+            ${{ env.DIST_DIRECTORY }}/MT4ConnectorEA.mq4
+            ${{ env.DIST_DIRECTORY }}/MT5ConnectorEA.mq5
             ${{ env.DIST_DIRECTORY }}/checksums.sha256
-            ${{ env.DIST_DIRECTORY }}/FinaticMT4ConnectorEA.build.log
-            ${{ env.DIST_DIRECTORY }}/FinaticMT5ConnectorEA.build.log
+            ${{ env.DIST_DIRECTORY }}/MT4ConnectorEA.build.log
+            ${{ env.DIST_DIRECTORY }}/MT5ConnectorEA.build.log
+            ${{ env.DIST_DIRECTORY }}/MT4ConnectorEANoDLL.ex4
+            ${{ env.DIST_DIRECTORY }}/MT5ConnectorEANoDLL.ex5
+            ${{ env.DIST_DIRECTORY }}/MT4ConnectorEANoDLL.mq4
+            ${{ env.DIST_DIRECTORY }}/MT5ConnectorEANoDLL.mq5
+            ${{ env.DIST_DIRECTORY }}/MT4ConnectorEANoDLL.build.log
+            ${{ env.DIST_DIRECTORY }}/MT5ConnectorEANoDLL.build.log
             ${{ env.DIST_DIRECTORY }}/build-provenance.txt
             ${{ env.DIST_DIRECTORY }}/release-notes.md
+
+            ${{ env.DIST_DIRECTORY }}/install-ea.ps1
+            ${{ env.DIST_DIRECTORY }}/installer-core.ps1
+            ${{ env.DIST_DIRECTORY }}/setup-connector.ps1
+            ${{ env.DIST_DIRECTORY }}/setup-connector.sh
+            ${{ env.DIST_DIRECTORY }}/update-connector.cmd
+            ${{ env.DIST_DIRECTORY }}/update-connector.sh

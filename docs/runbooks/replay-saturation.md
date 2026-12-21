@@ -15,3 +15,9 @@
   in-call retry loop.
 - Record only bounded version/sequence diagnostics. Never log secrets,
   signatures, or the full customer payload during replay triage.
+
+## Repeated order commands (EA 1.0.15+)
+
+If Background redelivers an order command whose result was lost, the EA answers it from its
+in-memory outcome list (last 200 command ids) and does not trade again. After an EA restart the list
+is empty; the deadline check (`expires_at_ms`) still bounds how late a repeat can run.

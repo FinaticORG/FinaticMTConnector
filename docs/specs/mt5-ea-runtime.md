@@ -1,12 +1,16 @@
 # MT5 EA runtime contract
 
-Source: `FinaticMT5ConnectorEA.mq5`.
+Source: `MT5ConnectorEA.mq5`.
+
+v1.0.5 uses neutral file and input names. For the one-time v1.0.4 swap, follow
+`docs/runbooks/windows-ea-installer.md`; old saved input presets need manual mapping.
 
 ## Inputs
 
-- `FinaticConnectorId` — UUID from portal `agent_configuration.connector_id`
-- `FinaticConnectorSecret` — one-time secret from connect response
-- `FinaticIngestUrl` — Background base + path prefix from `agent_configuration.ingest_url`
+- `ConnectorId` — UUID from portal `agent_configuration.connector_id`
+- `ConnectorSecret` — one-time secret from connect response
+- `IngestUrl` — Background base + path prefix from `agent_configuration.ingest_url`
+- `RunnerToken` — empty on a customer terminal; set by the provisioner on a Finatic-hosted terminal and sent as `X-Finatic-Runner-Token`
 
 ## Loop
 
@@ -28,8 +32,20 @@ and reload `9007199254740991` as the next exactly represented terminal-global
 value. That terminal value is an exhausted sentinel and is never sent or
 incremented.
 
+## Standby (single runner)
+
+Every ingest response may carry `runner: "active" | "standby"` (missing = active). On standby the EA executes no
+commands, posts no `events` or `snapshot`, heartbeats every 60 s and shows "This account is running on a hosted
+cloud terminal; this EA is on standby." on the chart. It resumes by itself (fresh snapshot first) when the server
+answers `runner: "active"`. The server enforces the same rules for EAs that predate the field. The hosted terminal sends `X-Finatic-Runner-Token` (EA input `RunnerToken`, empty on a customer terminal, then no header). While standby the server answers `pending_commands: []`, `should_send_snapshot: false`, records no heartbeat, and still processes `command-result`.
+
 ## Security
 
-Production stacks should enable signed envelopes (`FINATIC_PUSH_REQUIRE_INGEST_SIGNATURE`) once EA v0.3.x ships HMAC headers.
+Production stacks should enable signed envelopes (`FINATIC_PUSH_REQUIRE_INGEST_SIGNATURE`).
 
 Sequence recovery never bypasses HMAC, timestamp, replay, or rate-limit checks.
+
+## Hosted build
+
+`MT5ConnectorEAHosted` compiles this source with `CONNECTOR_HOSTED_BUILD`: WinINet instead of WebRequest, a required
+`RunnerToken`, and an empty Market Watch. See `docs/runbooks/hosted-ea-build.md`.

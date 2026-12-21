@@ -12,24 +12,20 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).parents[2]
-MT4_SOURCE = REPO_ROOT / (
-    "src/finatic_mt_connector/ea_reference/mt4/FinaticMT4ConnectorEA.mq4"
-)
-MT5_SOURCE = REPO_ROOT / (
-    "src/finatic_mt_connector/ea_reference/mt5/FinaticMT5ConnectorEA.mq5"
-)
+MT4_SOURCE = REPO_ROOT / ("ea/mt4/MT4ConnectorEA.mq4")
+MT5_SOURCE = REPO_ROOT / ("ea/mt5/MT5ConnectorEA.mq5")
 PYTHON_REFERENCE = REPO_ROOT / (
     "src/finatic_mt_connector/ea_reference/reference_connector_base.py"
 )
 CUSTOMER_ASSETS = {
-    "FinaticMT4ConnectorEA.ex4",
-    "FinaticMT5ConnectorEA.ex5",
-    "FinaticMT4ConnectorEA.mq4",
-    "FinaticMT5ConnectorEA.mq5",
+    "MT4ConnectorEA.ex4",
+    "MT5ConnectorEA.ex5",
+    "MT4ConnectorEA.mq4",
+    "MT5ConnectorEA.mq5",
 }
 RELEASE_EVIDENCE = {
-    "FinaticMT4ConnectorEA.build.log",
-    "FinaticMT5ConnectorEA.build.log",
+    "MT4ConnectorEA.build.log",
+    "MT5ConnectorEA.build.log",
     "build-provenance.txt",
     "release-notes.md",
 }
@@ -43,14 +39,15 @@ def _project_version() -> str:
 
 
 def _property_version(version: str) -> str:
+    # major.(minor*100+patch, at least two digits): numerically increasing (1.0.9 -> 1.09, 1.0.10 -> 1.10, 1.1.0 -> 1.100).
     major, minor, patch = version.split(".")
-    return f"{major}.{minor}{patch}"
+    return f"{major}.{int(minor) * 100 + int(patch):02d}"
 
 
 def test_ea_version_markers_match_package_version() -> None:
     version = _project_version()
     property_marker = f'#property version   "{_property_version(version)}"'
-    signed_body_marker = f'#define FINATIC_CONNECTOR_VERSION "{version}"'
+    signed_body_marker = f'#define CONNECTOR_VERSION "{version}"'
 
     for platform, source_path in (("MT4", MT4_SOURCE), ("MT5", MT5_SOURCE)):
         source = source_path.read_text(encoding="utf-8")
@@ -73,9 +70,11 @@ def test_ea_signed_body_uses_python_canonical_key_order() -> None:
 
     for source_path in (MT4_SOURCE, MT5_SOURCE):
         source = source_path.read_text(encoding="utf-8")
-        function_start = source.index("string finaticBuildCanonicalPayloadJson")
+        function_start = source.index(
+            "string connectorBuildCanonicalPayloadJson"
+        )
         function_end = source.index(
-            "string finaticHmacSha256Hex", function_start
+            "string connectorHmacSha256Hex", function_start
         )
         body_builder = source[function_start:function_end]
         key_positions = [
@@ -96,14 +95,15 @@ def test_both_eas_default_to_the_shared_signed_transport() -> None:
 
     for source_path in (MT4_SOURCE, MT5_SOURCE):
         source = source_path.read_text(encoding="utf-8")
-        assert re.search(
-            r"input bool\s+FinaticSignEnvelopes\s*=\s*true;", source
-        )
+        assert re.search(r"input bool\s+SignEnvelopes\s*=\s*true;", source)
         assert required_headers <= {
-            header for header in required_headers if header in source
+            header
+            for header in required_headers
+            if ('wireHeaderPrefix() + "' + header.removeprefix("X-Finatic-"))
+            in source
         }
         for route in required_routes:
-            assert f'finaticPostMinimalRoute("{route}"' in source
+            assert f'connectorPostMinimalRoute("{route}"' in source
 
 
 def test_release_paths_publish_complete_checksummed_assets() -> None:
@@ -305,7 +305,7 @@ def test_release_absence_probe_classifies_native_exit_behavior(
         fake_native=fake_gh,
         command=(
             "Assert-GitHubReleaseAbsent "
-            "-Repository 'FinaticORG/FinaticMTConnector' "
+            "-Repository 'ORG/MTConnector' "
             "-ReleaseTag 'v1.0.1'"
         ),
     )
@@ -363,3 +363,134 @@ def test_local_release_checks_ci_and_publish_native_commands() -> None:
         r"\s*\n\s*-Arguments \$releaseArguments",
         local_release,
     )
+
+
+def test_release_build_runs_on_ephemeral_hosted_windows_runner() -> None:
+    workflow = (REPO_ROOT / ".github/workflows/ea-build.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "runs-on: windows-latest" in workflow
+    assert "runs-on: [self-hosted" not in workflow
+    assert "mt-builder" not in workflow
+    for installer in ("mt4/mt4setup.exe", "mt5/mt5setup.exe"):
+        assert (
+            "https://download.mql5.com/cdn/web/metaquotes.software.corp/"
+            + installer
+        ) in workflow
+    assert "Get-AuthenticodeSignature" in workflow
+    assert '-notmatch "O=MetaQuotes Ltd"' in workflow
+    assert workflow.index("Install official MetaTrader compilers") < (
+        workflow.index("Discover MetaEditor executables")
+    )
+    for field in ("mt4_installer_sha256=", "mt5_compiler_sha256="):
+        assert field in workflow
+    assert workflow.index("git config --global core.autocrlf false") < (
+        workflow.index("uses: actions/checkout")
+    )
+
+
+def test_metaeditor_is_awaited_and_judged_by_log_not_exit_code() -> None:
+    workflow = (REPO_ROOT / ".github/workflows/ea-build.yml").read_text(
+        encoding="utf-8"
+    )
+
+    for platform in ("mt4", "mt5"):
+        assert (
+            f'/compile:"${platform}SourcePath" /log:"${platform}BuildLogPath"'
+            " | Out-Null"
+        ) in workflow
+    assert "compilation command failed. Exit code" not in workflow
+    # Customer MT4, customer MT5, the no-DLL loop and the hosted loop (one reset per MetaEditor call).
+    assert workflow.count("$global:LASTEXITCODE = 0") == 4
+    assert (
+        '& $hostedEditorPath /compile:"$wrapperPath" /log:"$hostedLogPath"'
+        " | Out-Null"
+    ) in workflow
+
+
+def test_local_metaeditor_is_awaited_and_judged_by_outputs_not_exit_code() -> (
+    None
+):
+    local_release = (REPO_ROOT / "scripts/release/local_release.ps1").read_text(
+        encoding="utf-8"
+    )
+
+    for platform in ("mt4", "mt5"):
+        label = platform.upper()
+        compile_command = (
+            f'& ${platform}EditorPath /compile:"${platform}CompilePath" '
+            f'/log:"${platform}BuildLogPath" | Out-Null'
+        )
+        exit_code_log = (
+            f'Write-Host "{label} MetaEditor exit code: $LASTEXITCODE"'
+        )
+        log_gate = (
+            f"Assert-MetaEditorCompileLog -LogPath ${platform}BuildLogPath "
+            f'-Platform "{label}"'
+        )
+        binary_gate = (
+            f"Assert-FreshCompiledBinary -ExpectedPath ${platform}BinaryPath "
+            f'-Platform "{label}" '
+            f"-CompileStartedAtUtc ${platform}CompileStartedAtUtc"
+        )
+
+        compile_position = local_release.index(compile_command)
+        exit_code_position = local_release.index(
+            exit_code_log, compile_position
+        )
+        reset_position = local_release.index(
+            "$global:LASTEXITCODE = 0", exit_code_position
+        )
+        log_gate_position = local_release.index(log_gate, reset_position)
+        binary_gate_position = local_release.index(binary_gate, reset_position)
+        assert compile_position < exit_code_position < reset_position
+        assert reset_position < min(log_gate_position, binary_gate_position)
+
+    # Customer MT4, customer MT5, and the no-DLL loop.
+    assert local_release.count("$global:LASTEXITCODE = 0") == 3
+    assert "$LASTEXITCODE -ne 0" not in local_release
+    assert "compilation failed." not in local_release
+    assert "$compiledFile.Length -le 0" in local_release
+    assert (
+        "$compiledFile.LastWriteTimeUtc -lt $CompileStartedAtUtc"
+        in local_release
+    )
+    assert (
+        "'(?i)0\\s+error(?:s|\\(s\\))?,\\s*0\\s+warning(?:s|\\(s\\))?'"
+        in local_release
+    )
+
+
+def test_dry_run_never_touches_a_release() -> None:
+    workflow = (REPO_ROOT / ".github/workflows/ea-build.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "dry_run:" in workflow
+    refuse_step = workflow.index("- name: Refuse an existing immutable release")
+    release_step = workflow.index("- name: Create immutable draft release")
+    dry_run_guard = "github.event.inputs.dry_run != 'true'"
+    assert dry_run_guard in workflow[refuse_step : refuse_step + 200]
+    assert dry_run_guard in workflow[release_step : release_step + 200]
+
+
+def test_position_rows_carry_current_price_and_profit() -> None:
+    for platform, path in (("mt4", MT4_SOURCE), ("mt5", MT5_SOURCE)):
+        source = path.read_text(encoding="utf-8")
+        assert '\\"price_current\\":' in source, path
+        assert '\\"profit\\":' in source, path
+        if platform == "mt5":
+            assert "PositionGetDouble(POSITION_PRICE_CURRENT)" in source
+            assert "PositionGetDouble(POSITION_PROFIT)" in source
+
+
+def test_no_compiled_ea_binaries_are_tracked() -> None:
+    tracked = subprocess.run(
+        ["git", "ls-files", "*.ex4", "*.ex5"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    assert tracked == []

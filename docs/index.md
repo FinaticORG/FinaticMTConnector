@@ -2,6 +2,7 @@
 
 ## Protocol and EA design
 
+- [Architecture overview](ARCHITECTURE.md)
 - [EA minimal responsibility charter](ea-charter.md)
 - [MT4 EA runtime notes](specs/mt4-ea-runtime.md)
 - [MT5 EA runtime notes](specs/mt5-ea-runtime.md)

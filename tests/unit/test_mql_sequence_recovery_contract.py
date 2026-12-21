@@ -7,15 +7,13 @@ import pytest
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 MQL_SOURCES = (
-    REPOSITORY_ROOT
-    / "src/finatic_mt_connector/ea_reference/mt4/FinaticMT4ConnectorEA.mq4",
-    REPOSITORY_ROOT
-    / "src/finatic_mt_connector/ea_reference/mt5/FinaticMT5ConnectorEA.mq5",
+    REPOSITORY_ROOT / "ea/mt4/MT4ConnectorEA.mq4",
+    REPOSITORY_ROOT / "ea/mt5/MT5ConnectorEA.mq5",
 )
 
 MQL_LIMITS = {
-    "FinaticMT4ConnectorEA.mq4": (2147483647, 2147483646),
-    "FinaticMT5ConnectorEA.mq5": (9007199254740991, 9007199254740990),
+    "MT4ConnectorEA.mq4": (2147483647, 2147483646),
+    "MT5ConnectorEA.mq5": (9007199254740991, 9007199254740990),
 }
 
 
@@ -66,15 +64,15 @@ def test_mql_sequence_recovery_uses_strict_json_tokens(
     source_path: Path,
 ) -> None:
     source = source_path.read_text(encoding="utf-8")
-    recovery_start = source.index("bool finaticTryExtractSequenceRecovery")
+    recovery_start = source.index("bool connectorTryExtractSequenceRecovery")
     recovery_end = source.index(
-        "string finaticPostMinimalRoute", recovery_start
+        "string connectorPostMinimalRoute", recovery_start
     )
     recovery_source = source[recovery_start:recovery_end]
 
-    assert "finaticExtractJsonNonnegativeIntegerField" in recovery_source
+    assert "connectorExtractJsonNonnegativeIntegerField" in recovery_source
     assert "StringToInteger" not in recovery_source
-    assert "finaticExtractJsonIntField" not in recovery_source
+    assert "connectorExtractJsonIntField" not in recovery_source
 
 
 @pytest.mark.parametrize("source_path", MQL_SOURCES)
@@ -83,13 +81,13 @@ def test_mql_json_helpers_reject_later_objects_and_non_integer_suffixes(
 ) -> None:
     source = source_path.read_text(encoding="utf-8")
 
-    assert "finaticFindDirectJsonFieldValue" in source
+    assert "connectorFindDirectJsonFieldValue" in source
     assert 'StringFind(key, "\\\\")' in source
-    assert "finaticIsExactJsonObject(responseText)" in source
-    assert "finaticSkipJsonStringToken" in source
-    assert "finaticSkipJsonNumberToken" in source
-    assert "objectValueEnd = finaticSkipJsonValueAtDepth" in source
-    assert "arrayValueEnd = finaticSkipJsonValueAtDepth" in source
+    assert "connectorIsExactJsonObject(responseText)" in source
+    assert "connectorSkipJsonStringToken" in source
+    assert "connectorSkipJsonNumberToken" in source
+    assert "objectValueEnd = connectorSkipJsonValueAtDepth" in source
+    assert "arrayValueEnd = connectorSkipJsonValueAtDepth" in source
     assert "if(depth > 32)" in source
     assert 'StringSubstr(text, position, 4) == "true"' in source
     assert 'StringSubstr(text, position, 4) == "null"' in source
@@ -107,19 +105,25 @@ def test_actual_mql_parser_self_test_is_a_startup_gate(
     source = source_path.read_text(encoding="utf-8")
     on_init_start = source.index("int OnInit()")
     validation_start = source.index(
-        "g_ingestConfigurationValid = finaticValidateIngestConfiguration()",
+        "g_ingestConfigurationValid = connectorValidateIngestConfiguration()",
         on_init_start,
     )
     startup_prefix = source[on_init_start:validation_start]
-    self_test_start = source.index("bool finaticSequenceRecoveryParserSelfTest")
-    post_start = source.index("string finaticPostMinimalRoute", self_test_start)
+    self_test_start = source.index(
+        "bool connectorSequenceRecoveryParserSelfTest"
+    )
+    post_start = source.index(
+        "string connectorPostMinimalRoute", self_test_start
+    )
     self_test_source = source[self_test_start:post_start]
 
-    assert "finaticSequenceRecoveryParserSelfTest()" in startup_prefix
+    assert "connectorSequenceRecoveryParserSelfTest()" in startup_prefix
     assert "return(INIT_FAILED);" in startup_prefix
-    assert "finaticTryExtractSequenceRecovery(validResponse" in self_test_source
     assert (
-        "finaticTryExtractSequenceRecovery(malformedResponses"
+        "connectorTryExtractSequenceRecovery(validResponse" in self_test_source
+    )
+    assert (
+        "connectorTryExtractSequenceRecovery(malformedResponses"
         in self_test_source
     )
     assert '"junk\\":bogus' in self_test_source
@@ -143,10 +147,10 @@ def test_mql_sequence_limits_keep_persisted_successor_reloadable(
     source = source_path.read_text(encoding="utf-8")
     persisted_limit, recoverable_limit = MQL_LIMITS[source_path.name]
     persisted_match = re.search(
-        r"#define FINATIC_MAX_PERSISTED_SEQUENCE (\d+)", source
+        r"#define CONNECTOR_MAX_PERSISTED_SEQUENCE (\d+)", source
     )
     recoverable_match = re.search(
-        r"#define FINATIC_MAX_RECOVERABLE_SEQUENCE (\d+)", source
+        r"#define CONNECTOR_MAX_RECOVERABLE_SEQUENCE (\d+)", source
     )
 
     assert persisted_match is not None
@@ -154,9 +158,9 @@ def test_mql_sequence_limits_keep_persisted_successor_reloadable(
     assert int(persisted_match.group(1)) == persisted_limit
     assert int(recoverable_match.group(1)) == recoverable_limit
     assert recoverable_limit + 1 == persisted_limit
-    assert "storedValue > FINATIC_MAX_PERSISTED_SEQUENCE" in source
-    assert "g_ingestSequence > FINATIC_MAX_RECOVERABLE_SEQUENCE" in source
-    assert "FINATIC_MAX_RECOVERABLE_SEQUENCE," in source
+    assert "storedValue > CONNECTOR_MAX_PERSISTED_SEQUENCE" in source
+    assert "g_ingestSequence > CONNECTOR_MAX_RECOVERABLE_SEQUENCE" in source
+    assert "CONNECTOR_MAX_RECOVERABLE_SEQUENCE," in source
 
 
 @pytest.mark.parametrize(
