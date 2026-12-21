@@ -296,8 +296,8 @@ $mt5EditorPath = Resolve-MetaEditorPath -Candidates @(
 
 New-Item -ItemType Directory -Path $distDirectory -Force | Out-Null
 
-$mt4SourcePath = Join-Path $repoRoot "src\finatic_mt_connector\ea_reference\mt4\MT4ConnectorEA.mq4"
-$mt5SourcePath = Join-Path $repoRoot "src\finatic_mt_connector\ea_reference\mt5\MT5ConnectorEA.mq5"
+$mt4SourcePath = Join-Path $repoRoot "ea\mt4\MT4ConnectorEA.mq4"
+$mt5SourcePath = Join-Path $repoRoot "ea\mt5\MT5ConnectorEA.mq5"
 Assert-EaVersionMarkers -SourcePath $mt4SourcePath -VersionValue $projectVersion -Platform "MT4"
 Assert-EaVersionMarkers -SourcePath $mt5SourcePath -VersionValue $projectVersion -Platform "MT5"
 $pythonReferencePath = Join-Path $repoRoot "src\finatic_mt_connector\ea_reference\reference_connector_base.py"
@@ -352,8 +352,8 @@ Copy-Item $mt5BuildLogPath (Join-Path $distDirectory "MT5ConnectorEA.build.log")
 
 # No-DLL build: the same source compiled through its wrapper (CONNECTOR_NO_DLL_BUILD), WebRequest only.
 $noDllBuilds = @(
-  @{ Platform = "MT4"; Editor = $mt4EditorPath; Experts = $mt4ExpertsPath; Source = $mt4SourcePath; Wrapper = (Join-Path $repoRoot "src\finatic_mt_connector\ea_reference\mt4\MT4ConnectorEANoDLL.mq4"); Binary = "MT4ConnectorEANoDLL.ex4" },
-  @{ Platform = "MT5"; Editor = $mt5EditorPath; Experts = $mt5ExpertsPath; Source = $mt5SourcePath; Wrapper = (Join-Path $repoRoot "src\finatic_mt_connector\ea_reference\mt5\MT5ConnectorEANoDLL.mq5"); Binary = "MT5ConnectorEANoDLL.ex5" }
+  @{ Platform = "MT4"; Editor = $mt4EditorPath; Experts = $mt4ExpertsPath; Source = $mt4SourcePath; Wrapper = (Join-Path $repoRoot "ea\mt4\MT4ConnectorEANoDLL.mq4"); Binary = "MT4ConnectorEANoDLL.ex4" },
+  @{ Platform = "MT5"; Editor = $mt5EditorPath; Experts = $mt5ExpertsPath; Source = $mt5SourcePath; Wrapper = (Join-Path $repoRoot "ea\mt5\MT5ConnectorEANoDLL.mq5"); Binary = "MT5ConnectorEANoDLL.ex5" }
 )
 foreach ($build in $noDllBuilds) {
   $wrapperCompilePath = Join-Path $build.Experts (Split-Path $build.Wrapper -Leaf)

@@ -22,7 +22,8 @@ Finatic operates the receiving side (FinaticBackground ingest, FinaticCore proje
 
 | Path | Contents |
 |---|---|
-| `src/finatic_mt_connector/ea_reference/mt4/`, `mt5/` | EA source: `MT4ConnectorEA.mq4`, `MT5ConnectorEA.mq5` (standard), `*NoDLL.*` (WebRequest build), `*Hosted.*` (cloud-terminal wrapper). Each folder also has a Python reference `connector.py` |
+| `ea/mt4/`, `ea/mt5/` | EA source (MQL, top level; not part of the Python package): `MT4ConnectorEA.mq4`, `MT5ConnectorEA.mq5` (standard), `*NoDLL.*` (WebRequest build), `*Hosted.*` (cloud-terminal wrapper). |
+| `src/finatic_mt_connector/ea_reference/` | Python reference connector (`mt4/connector.py`, `mt5/connector.py`, `reference_connector_base.py`) that mirrors the EA behavior for parity tests |
 | `src/finatic_mt_connector/security/signing.py` | HMAC signing helpers and the four `X-Finatic-*` signing headers (scheme version, signature, sequence, timestamp) |
 | `src/finatic_mt_connector/contracts/envelope.py` | Envelope shape (`connector_version`, `payload`, `platform`, `secret_version`, `sequence`) |
 | `src/finatic_mt_connector/ea_reference/payload_contract.py` | Payload contract used by tests |
