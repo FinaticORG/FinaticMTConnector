@@ -30,7 +30,7 @@ Finatic operates the receiving side (FinaticBackground ingest, FinaticCore proje
 | `scripts/install/`, `scripts/release/` | One-step setup, one-click update, local Windows release scripts |
 | `docs/` | Charter, runtime specs, runbooks (see Links) |
 
-The `adapters/` and `streaming/` packages are placeholders; the EA is the product.
+There is one EA generation (`MT?ConnectorEA` with its `NoDLL` and `Hosted` variants); the earlier `Finatic*SyncEA` line and its duplicated `FinaticSyncCore.mqh` are gone, and no compiled `.ex4/.ex5` is tracked (releases are built by `ea-build.yml`). MQL logic is tested through C++ harnesses in `tests/`. The empty `adapters/` and `streaming/` placeholder packages were removed; the EA is the product.
 
 ## How data flows
 
