@@ -120,3 +120,12 @@ order in the order pool (our magic, symbol, type, volume, the comment it sent, o
 seconds. If it finds the order it reports it as accepted with its ticket. If not, it reports `accepted=false` with
 `"indeterminate": true` in `ea_result`; the order may still execute, so the caller must not blindly retry. MT4 also signs
 and posts text as UTF-8 (as MT5 does), so non-ASCII symbols and comments match what the server verifies.
+
+## MT5 stop-limit orders (EA 1.0.22+)
+
+`place_order` accepts `order_type: "stop_limit"` on MT5: `stop_price` is the trigger (`MqlTradeRequest.price`) and
+`price` is the limit placed once triggered (`MqlTradeRequest.stoplimit`); both are required, buy and sell map to
+`ORDER_TYPE_BUY_STOP_LIMIT` / `ORDER_TYPE_SELL_STOP_LIMIT`. Expiry (`time_in_force`, `expire_time_ts`) works as for other
+pending orders. `modify_order` on a stop-limit order edits the limit with `price` and the trigger with `stop_price`.
+MT4 has no stop-limit order and still refuses it (`unsupported order_type`). Older EAs refuse it the same way, so Core
+refuses a stop-limit before queueing unless the plugin reports 1.0.22 or newer.
