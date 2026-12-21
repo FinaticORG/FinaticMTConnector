@@ -1,4 +1,4 @@
-#property version   "1.21"
+#property version   "1.22"
 #ifdef CONNECTOR_HOSTED_BUILD
 #property description "MT5 Connector v1.0.22 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
