@@ -41,7 +41,7 @@ answers `runner: "active"`. The server enforces the same rules for EAs that pred
 
 ## Security
 
-Production stacks should enable signed envelopes (`FINATIC_PUSH_REQUIRE_INGEST_SIGNATURE`) once EA v0.3.x ships HMAC headers.
+Production stacks should enable signed envelopes (`FINATIC_PUSH_REQUIRE_INGEST_SIGNATURE`).
 
 Sequence recovery never bypasses HMAC, timestamp, replay, or rate-limit checks.
 
