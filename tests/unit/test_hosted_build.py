@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).parents[2]
-EA = ROOT / "src/finatic_mt_connector/ea_reference"
+EA = ROOT / "ea"
 PLATFORMS = {
     "mt4": (EA / "mt4/MT4ConnectorEA.mq4", EA / "mt4/MT4ConnectorEAHosted.mq4"),
     "mt5": (EA / "mt5/MT5ConnectorEA.mq5", EA / "mt5/MT5ConnectorEAHosted.mq5"),

@@ -2,10 +2,7 @@
 
 from pathlib import Path
 
-EA = (
-    Path(__file__).resolve().parents[2]
-    / "src/finatic_mt_connector/ea_reference"
-)
+EA = Path(__file__).resolve().parents[2] / "ea"
 MT5 = (EA / "mt5/MT5ConnectorEA.mq5").read_text()
 MT4 = (EA / "mt4/MT4ConnectorEA.mq4").read_text()
 

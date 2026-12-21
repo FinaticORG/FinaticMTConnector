@@ -9,10 +9,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).parents[2]
-SOURCES = [
-    ROOT / f"src/finatic_mt_connector/ea_reference/mt{n}/MT{n}ConnectorEA.mq{n}"
-    for n in (4, 5)
-]
+SOURCES = [ROOT / f"ea/mt{n}/MT{n}ConnectorEA.mq{n}" for n in (4, 5)]
 ASSETS = (
     "MT4ConnectorEA.ex4",
     "MT5ConnectorEA.ex5",
@@ -58,10 +55,7 @@ def test_released_source_is_neutral_with_compatible_wire_and_state(
 
 @pytest.mark.parametrize("n", [4, 5])
 def test_no_dll_wrapper_is_neutral(n: int) -> None:
-    wrapper = (
-        ROOT
-        / f"src/finatic_mt_connector/ea_reference/mt{n}/MT{n}ConnectorEANoDLL.mq{n}"
-    )
+    wrapper = ROOT / f"ea/mt{n}/MT{n}ConnectorEANoDLL.mq{n}"
     assert "finatic" not in wrapper.read_text().lower()
 
 

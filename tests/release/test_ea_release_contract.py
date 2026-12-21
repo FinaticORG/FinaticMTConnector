@@ -12,12 +12,8 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).parents[2]
-MT4_SOURCE = REPO_ROOT / (
-    "src/finatic_mt_connector/ea_reference/mt4/MT4ConnectorEA.mq4"
-)
-MT5_SOURCE = REPO_ROOT / (
-    "src/finatic_mt_connector/ea_reference/mt5/MT5ConnectorEA.mq5"
-)
+MT4_SOURCE = REPO_ROOT / ("ea/mt4/MT4ConnectorEA.mq4")
+MT5_SOURCE = REPO_ROOT / ("ea/mt5/MT5ConnectorEA.mq5")
 PYTHON_REFERENCE = REPO_ROOT / (
     "src/finatic_mt_connector/ea_reference/reference_connector_base.py"
 )

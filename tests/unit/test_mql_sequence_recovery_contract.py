@@ -7,10 +7,8 @@ import pytest
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 MQL_SOURCES = (
-    REPOSITORY_ROOT
-    / "src/finatic_mt_connector/ea_reference/mt4/MT4ConnectorEA.mq4",
-    REPOSITORY_ROOT
-    / "src/finatic_mt_connector/ea_reference/mt5/MT5ConnectorEA.mq5",
+    REPOSITORY_ROOT / "ea/mt4/MT4ConnectorEA.mq4",
+    REPOSITORY_ROOT / "ea/mt5/MT5ConnectorEA.mq5",
 )
 
 MQL_LIMITS = {

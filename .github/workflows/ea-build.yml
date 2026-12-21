@@ -28,14 +28,14 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     env:
-      MT4_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt4/MT4ConnectorEA.mq4
-      MT5_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt5/MT5ConnectorEA.mq5
+      MT4_SOURCE_PATH: ea/mt4/MT4ConnectorEA.mq4
+      MT5_SOURCE_PATH: ea/mt5/MT5ConnectorEA.mq5
       # Hosted cloud-terminal builds: wrappers that define CONNECTOR_HOSTED_BUILD and include the
       # customer source above (one codebase, two builds).
-      MT4_HOSTED_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt4/MT4ConnectorEAHosted.mq4
-      MT5_HOSTED_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt5/MT5ConnectorEAHosted.mq5
-      MT4_NO_DLL_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt4/MT4ConnectorEANoDLL.mq4
-      MT5_NO_DLL_SOURCE_PATH: src/finatic_mt_connector/ea_reference/mt5/MT5ConnectorEANoDLL.mq5
+      MT4_HOSTED_SOURCE_PATH: ea/mt4/MT4ConnectorEAHosted.mq4
+      MT5_HOSTED_SOURCE_PATH: ea/mt5/MT5ConnectorEAHosted.mq5
+      MT4_NO_DLL_SOURCE_PATH: ea/mt4/MT4ConnectorEANoDLL.mq4
+      MT5_NO_DLL_SOURCE_PATH: ea/mt5/MT5ConnectorEANoDLL.mq5
       DIST_DIRECTORY: dist/ea
       # Hosted build output stays OUT of the customer release: the installer accepts only the exact
       # customer asset set. It is published as its own workflow artifact.

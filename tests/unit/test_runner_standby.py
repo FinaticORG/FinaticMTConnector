@@ -24,10 +24,7 @@ from finatic_mt_connector.ea_reference.payload_contract import (
 URLOPEN = (
     "finatic_mt_connector.ea_reference.reference_connector_base.request.urlopen"
 )
-REF = (
-    Path(__file__).resolve().parents[2]
-    / "src/finatic_mt_connector/ea_reference"
-)
+REF = Path(__file__).resolve().parents[2] / "ea"
 
 
 def _connector(runner_token: str = "") -> MT5ReferenceConnector:

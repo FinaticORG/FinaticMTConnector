@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-REF = ROOT / "src/finatic_mt_connector/ea_reference"
+REF = ROOT / "ea"
 SHIM = ROOT / "tests/mql/command_gate_shim.hpp"
 
 _START = re.compile(r"^[A-Za-z_][\w<>:&]*\s+(\w+)\s*\(")
