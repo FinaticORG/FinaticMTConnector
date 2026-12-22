@@ -36,6 +36,7 @@ while [ $# -gt 0 ]; do
 done
 
 say() { printf '%s\n' "$*"; }
+TAB="$(printf '\t')"
 BOM="$(printf '\357\273\277')"           # UTF-8 byte order mark
 crlf() { awk '{printf "%s\r\n", $0}'; }   # portable (BSD sed has no \r)
 # Setup ping: a signed progress report (step, ok/fail, a short reason code, installer version, OS: never the
@@ -213,15 +214,59 @@ running() {
 }
 scan_data_dirs() {
   local best=-1 root d t
-  PREFIX=""; DATA=""; count=0
-  while IFS="$(printf '\t')" read -r root d; do
+  PREFIX=""; DATA=""; count=0; CANDIDATES=""
+  while IFS="$TAB" read -r root d; do
     [ -n "$d" ] || continue
     count=$((count + 1))
     t="$(activity "$d")"
+    CANDIDATES="$CANDIDATES$t$TAB$root$TAB$d
+"
     if [ "$t" -gt "$best" ]; then best="$t"; PREFIX="$root"; DATA="$d"; fi
   done <<EOF
 $(list_data_dirs)
 EOF
+}
+
+# Several terminals on one computer (the broker's own, MetaQuotes', a prop firm's) is normal: never guess
+# silently. List them with the account server each last used; the trader picks (Enter = the one used most
+# recently). Without a keyboard (--yes, no terminal) the most recent is used and the list says how to pick another.
+describe_data_dir() { # data folder, last-activity epoch -> "server, last used ..."
+  local server="" when=""
+  if [ -f "$1/config/common.ini" ]; then server="$(ini_get "$1/config/common.ini" Common Server 2>/dev/null || true)"; fi
+  [ -n "$server" ] || server="not logged in yet"
+  when="$(date -d "@$2" '+%Y-%m-%d %H:%M' 2>/dev/null || date -r "$2" '+%Y-%m-%d %H:%M' 2>/dev/null || true)"
+  printf '%s' "$server"
+  if [ -n "$when" ]; then printf ', last used %s' "$when"; fi
+  return 0
+}
+choose_data_dir() {
+  [ "$count" -gt 1 ] || return 0
+  local sorted i=0 line t root d answer="" pick
+  sorted="$(printf '%s' "$CANDIDATES" | sort -t "$TAB" -k1,1nr)"
+  say "Found $count $APP_NAME terminals on this computer:"
+  while IFS="$TAB" read -r t root d; do
+    [ -n "$d" ] || continue
+    i=$((i + 1))
+    say "  $i) $d"
+    say "     $(describe_data_dir "$d" "$t")"
+  done <<EOF
+$sorted
+EOF
+  if [ "$ASSUME_YES" = 0 ] && [ -t 0 ]; then
+    printf 'Which one do you trade in? Enter its number [1]: '
+    read -r answer || true
+    case "$answer" in
+      "") pick=1 ;;
+      *[!0-9]*) fail "that is not one of the numbers above. Run this setup file again." ;;
+      *) pick="$answer" ;;
+    esac
+    if [ "$pick" -lt 1 ] || [ "$pick" -gt "$count" ]; then fail "that is not one of the numbers above. Run this setup file again."; fi
+  else
+    pick=1
+    say "Using number 1, the most recently used. To pick another, run the setup with --data-dir <folder>."
+  fi
+  line="$(printf '%s' "$sorted" | sed -n "${pick}p")"
+  PREFIX="$(printf '%s' "$line" | cut -f2)"; DATA="$(printf '%s' "$line" | cut -f3)"
 }
 
 # ---- Text helpers (profiles and ini files keep their own encoding) ---------------------------------
@@ -255,6 +300,25 @@ ini_set() { # file section key value (keeps the file's encoding; creates the sec
     printf '%s\n' "$body" | sed '/^$/d' | crlf > "$f.tmp"
   fi
   mv -f "$f.tmp" "$f"
+}
+
+# A chart is only opened when its symbol exists at the broker (a chart for a missing symbol is dropped and the
+# EA never runs). With no chart to copy, use a symbol this terminal already holds history for (prefer EURUSD*).
+pick_chart_symbol() { # data folder -> symbol name
+  local server="" dir list="" sym=""
+  if [ -f "$1/config/common.ini" ]; then server="$(ini_get "$1/config/common.ini" Common Server 2>/dev/null || true)"; fi
+  if [ -n "$server" ]; then
+    if [ "$PLATFORM" = mt5 ]; then
+      dir="$(pick_dir "$1/bases/$server/history" "$1/Bases/$server/history")"
+      [ -d "$dir" ] && list="$(ls "$dir" 2>/dev/null)"
+    else
+      dir="$(pick_dir "$1/history/$server" "$1/History/$server")"
+      [ -d "$dir" ] && list="$(ls "$dir" 2>/dev/null | sed -n 's/^\(.*[^0-9]\)\(1\|5\|15\|30\|60\|240\|1440\|10080\|43200\)\.hst$/\1/p' | sort -u)"
+    fi
+  fi
+  sym="$(printf '%s\n' "$list" | grep -E '^EURUSD' | head -n1 || true)"
+  [ -n "$sym" ] || sym="$(printf '%s\n' "$list" | grep -E '^[A-Za-z0-9._#-]+$' | head -n1 || true)"
+  printf '%s' "${sym:-EURUSD}"
 }
 
 # Wine keeps the case the terminal created (config or Config, Logs or logs).
@@ -412,6 +476,20 @@ dll_refusals() { # DATA
 }
 
 # Waits up to 2 minutes for the EA's start line in this terminal's MQL log. Prints running, dll-blocked or unknown.
+# The EA only runs once the terminal is logged in. MetaTrader writes Login and Server to common.ini after a
+# login; without them it starts at a login window and the connector never starts. Say which it will be.
+login_hint() { # DATA -> one line for the trader
+  local f="$1/config/common.ini" login="" server=""
+  if [ -f "$f" ]; then
+    login="$(ini_get "$f" Common Login 2>/dev/null || true)"
+    server="$(ini_get "$f" Common Server 2>/dev/null || true)"
+  fi
+  if [ -n "$login" ] && [ "$login" != 0 ] && [ -n "$server" ]; then
+    printf '%s' "$APP_NAME last logged in to server $server and should sign in by itself. If it shows a login window, log in to your account."
+  else
+    printf '%s' "ACTION NEEDED: log in to your account in $APP_NAME now (File, Login to Trade Account). The connector only starts after you are logged in."
+  fi
+}
 wait_connector_start() { # DATA DLL_REFUSALS_BEFORE STARTED_AT
   local log_dir line log i=0
   log_dir="$(pick_dir "$1/$MQL/Logs" "$1/$MQL/logs")"
@@ -638,7 +716,7 @@ else
     scan_data_dirs
     [ -n "$DATA" ] || fail_code data_folder_not_found "$APP_NAME is installed, but its data folder was not found. Start $APP_NAME once and log in to your account, then run this again."
   fi
-  [ "$count" -gt 1 ] && say "Found $count $APP_NAME data folders; using the one used most recently."
+  choose_data_dir
 fi
 say "$APP_NAME data folder: $DATA"
 ping_setup found_terminal ok
@@ -752,10 +830,11 @@ if [ -n "$TEMPLATE" ]; then
     mt=="mt4" && /^<\/chart>$/ && !placed {print block; placed=1}
     {print}' | to_mt "$CHART"
 else
+  CHART_SYMBOL="$(pick_chart_symbol "$DATA")"
   if [ "$PLATFORM" = mt5 ]; then
-    printf '<chart>\nid=%s\nsymbol=EURUSD\nperiod_type=0\nperiod_size=1\n%s\n\n<window>\nheight=100.000000\nobjects=0\n\n<indicator>\nname=Main\npath=\napply=1\nshow_data=1\nscale_inherit=0\nscale_line=0\nscale_line_percent=50\nscale_line_value=0.000000\nscale_fix_min=0\nscale_fix_min_val=0.000000\nscale_fix_max=0\nscale_fix_max_val=0.000000\nexpertmode=0\nfixed_height=-1\n</indicator>\n</window>\n</chart>\n' "$CHART_ID" "$EXPERT_BLOCK" | to_mt "$CHART"
+    printf '<chart>\nid=%s\nsymbol=%s\nperiod_type=0\nperiod_size=1\n%s\n\n<window>\nheight=100.000000\nobjects=0\n\n<indicator>\nname=Main\npath=\napply=1\nshow_data=1\nscale_inherit=0\nscale_line=0\nscale_line_percent=50\nscale_line_value=0.000000\nscale_fix_min=0\nscale_fix_min_val=0.000000\nscale_fix_max=0\nscale_fix_max_val=0.000000\nexpertmode=0\nfixed_height=-1\n</indicator>\n</window>\n</chart>\n' "$CHART_ID" "$CHART_SYMBOL" "$EXPERT_BLOCK" | to_mt "$CHART"
   else
-    printf '<chart>\nid=%s\nsymbol=EURUSD\nperiod=60\n<window>\nheight=100\n</window>\n%s\n</chart>\n' "$CHART_ID" "$EXPERT_BLOCK" | to_mt "$CHART"
+    printf '<chart>\nid=%s\nsymbol=%s\nperiod=60\n<window>\nheight=100\n</window>\n%s\n</chart>\n' "$CHART_ID" "$CHART_SYMBOL" "$EXPERT_BLOCK" | to_mt "$CHART"
   fi
 fi
 chmod 600 "$CHART"
@@ -783,6 +862,7 @@ fi
 if [ "$started" = 0 ]; then
   if [ "$RESTART" = 1 ]; then ping_setup restarted fail terminal_start_failed; else ping_setup restarted ok not_requested; fi
   say "Done. Start $APP_NAME: the connector starts by itself and the connect page shows Connected."
+  say "$(login_hint "$DATA")"
   exit 0
 fi
 ping_setup restarted ok
@@ -792,5 +872,5 @@ NO_DLL_HINT="DLL imports are blocked for the connector, so $APP_NAME did not sta
 case "$(wait_connector_start "$DATA" "$DLL_REFUSALS_BEFORE" "$STARTED_AT")" in
   dll-blocked) ping_setup waiting_login fail dll_blocked; say "$NO_DLL_HINT" ;;
   running) ping_setup waiting_login ok ea_started; say "The connector is running in $APP_NAME. Return to the connect page: it shows Connected within a minute." ;;
-  *) ping_setup waiting_login ok ea_start_unconfirmed; say "$APP_NAME is starting. If you are asked to log in, log in to your account; the connector then starts by itself and the connect page shows Connected." ;;
+  *) ping_setup waiting_login ok ea_start_unconfirmed; say "$APP_NAME is starting. $(login_hint "$DATA") The connector then starts by itself and the connect page shows Connected." ;;
 esac

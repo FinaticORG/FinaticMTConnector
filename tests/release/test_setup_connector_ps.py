@@ -673,3 +673,67 @@ def test_release_scripts_checksum_the_update_files_and_hide_local_paths() -> (
     for name in ("update-connector.cmd", "update-connector.sh"):
         assert f'"{name}"' in names
     assert "compiler_path=" not in text
+
+
+def test_chart_symbol_comes_from_the_brokers_history_when_no_chart_exists(
+    tmp_path: Path,
+) -> None:
+    data = mt5_data(tmp_path)
+    for chart in (data / "MQL5" / "Profiles" / "Charts" / "Default").iterdir():
+        chart.unlink()
+    (data / "config" / "common.ini").write_bytes(
+        utf16("[Common]\nServer=Prop-Live\n[Charts]\nProfileLast=Default\n")
+    )
+    (data / "bases" / "Prop-Live" / "history" / "XAUUSD.r").mkdir(parents=True)
+    (data / "bases" / "Prop-Live" / "history" / "EURUSD.r").mkdir(parents=True)
+    result = ps(
+        f"$s = Read-ConnectorSetup '{setup_b64()}'\n"
+        f"$null = Write-ConnectorChart '{data}' $s"
+    )
+    assert result.returncode == 0, result.stderr
+    charts = data / "MQL5" / "Profiles" / "Charts" / "Default"
+    (chart,) = list(charts.iterdir())
+    assert "symbol=EURUSD.r" in read_utf16(chart)
+
+
+def test_several_terminals_are_listed_and_the_latest_used_without_a_keyboard(
+    tmp_path: Path,
+) -> None:
+    first = mt5_data(tmp_path)
+    other = tmp_path / "Terminal" / ("B" * 32)
+    (other / "MQL5" / "Experts").mkdir(parents=True)
+    os.utime(first / "config", (1_000_000, 1_000_000))
+    (other / "logs").mkdir()
+    result = ps(
+        f"$d = Select-ConnectorDataDirectory 'mt5' @('{tmp_path / 'Terminal'}') @() $true\n"
+        "Write-Output $d"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Found 2 MetaTrader 5 terminals" in result.stdout
+    assert "-DataDirectory" in result.stdout
+    assert result.stdout.strip().splitlines()[-1] == str(other)
+
+
+@pytest.mark.parametrize(
+    ("common_ini", "expected"),
+    [
+        ("[Common]\n", "ACTION NEEDED: log in"),
+        ("[Common]\nLogin=0\nServer=Prop-Live\n", "ACTION NEEDED: log in"),
+        (
+            "[Common]\nLogin=5550321\nServer=Prop-Live\n",
+            "last logged in to server Prop-Live and should sign in by itself",
+        ),
+    ],
+)
+def test_login_hint_says_whether_the_terminal_will_log_in_by_itself(
+    tmp_path: Path, common_ini: str, expected: str
+) -> None:
+    data = mt5_data(tmp_path)
+    (data / "config" / "common.ini").write_bytes(utf16(common_ini))
+    result = ps(
+        "$n = Get-ConnectorNames 'mt5'\n"
+        f"Write-Output (Get-ConnectorLoginHint '{data}' $n)"
+    )
+    assert result.returncode == 0, result.stderr
+    assert expected in result.stdout
+    assert "5550321" not in result.stdout
