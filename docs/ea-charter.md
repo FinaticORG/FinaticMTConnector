@@ -145,6 +145,41 @@ The snapshot's `accounts[]` rows carry `trade_allowed`: the terminal's own answe
 A disconnected terminal answers `false` for everything, so the EA leaves the field out then; a missing field (a
 disconnected terminal, or an EA 1.0.22 and older) is unknown, never read-only.
 
+## Live ticks (the EA release after 1.0.22)
+
+The EA can push live quotes for the market-data price table. It is **server-driven and off by default**: the heartbeat
+answer carries a `market_data` block only while something reads quotes from this account,
+
+```json
+{"runner": "active", "market_data": {"ticks": true, "interval_ms": 1000, "watch": ["EURUSD", "XAUUSD"]}}
+```
+
+and the EA sends ticks only while the block is present. A server that never sends it, an EA that predates the field,
+and an EA with the input `SendTicks=false` all send nothing, so either side can be updated first and no EA is cut off.
+
+- **Symbols.** The symbols of the account's open positions and pending orders, plus the `watch` list the server asked for,
+  at most 24 in all (the account's own come first). A watch symbol is added to Market Watch if the broker has it; on a
+  hosted terminal the periodic Market Watch trim keeps watched symbols.
+- **Rate.** One `POST .../ticks` batch per timer tick, `interval_ms` apart (default 1000, never below 250, so at most four
+  updates a second per symbol). A batch carries only symbols whose bid, ask, last or time changed since the previous
+  batch, one row each (the latest quote; ticks in between are coalesced away). Nothing changed: nothing is sent. The
+  heartbeat keeps its own 15 s cadence on the same timer.
+- **Row.** `{"symbol", "bid", "ask", "last", "time_msc"}`; prices are strings in the symbol's digits. A price the terminal
+  does not know (no quote, MT4's missing last price) is **left out**, never sent as `0`. `time_msc` is trade-server wall
+  clock in milliseconds (MT4: whole seconds times 1000); the batch carries `server_offset_s` (server minus UTC) so the
+  server can derive UTC. MT4 has no server clock, so it sends the offset only when the last quote is fresh (within a
+  minute of a whole quarter hour); otherwise the tick time is unknown and the server uses its receive time. Core marks the
+  broker feed's delay as unknown.
+- **Failure.** A failed send drops that batch (ticks are a latest-value feed) and backs the ticks off 2 s, doubling to
+  60 s. The answer's `market_data` block can switch ticks off at once; a standby EA sends none.
+- **Cost.** Per timer tick: at most 24 quote reads (MT4: three `MarketInfo` calls each), one string build, one HMAC over the
+  batch and one HTTPS POST. A batch row is about 85 bytes, so the worst case (24 symbols all changing every second) is
+  about 2 KB of body a second per terminal plus the envelope and HTTP headers; a typical account with a few open symbols
+  is a few hundred bytes a second. This is computed from the test fixtures (`tests/unit/test_mql_live_ticks.py` caps the
+  payload per symbol); CPU on a real terminal has not been measured, and is part of proving the feature live.
+
+The server side (route, store and gate) is described in FinaticBackground and FinaticCore `market-data-streaming.md`.
+
 ## MT5 stop-limit orders (EA 1.0.22+)
 
 `place_order` accepts `order_type: "stop_limit"` on MT5: `stop_price` is the trigger (`MqlTradeRequest.price`) and
