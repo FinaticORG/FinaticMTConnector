@@ -14,6 +14,10 @@ The snapshot ``accounts[]`` array may contain **multiple trading accounts** (eac
 **Paper vs live:** each account row carries ``trade_mode`` (``demo``, ``contest``
 or ``real``, from ``ACCOUNT_TRADE_MODE``) and ``server`` (``ACCOUNT_SERVER``).
 Core stores ``demo`` and ``contest`` accounts as paper (EA v1.0.4+).
+
+**Read-only logins:** each account row may carry ``trade_allowed`` (``true`` or ``false``), the terminal's own answer
+(``ACCOUNT_TRADE_ALLOWED``; false for an investor password). Core stores it as ``integration.accounts.trading_allowed``
+and refuses orders on ``false``. A missing field means unknown (a disconnected terminal, or an older EA), never read-only.
 """
 
 from __future__ import annotations
@@ -51,8 +55,9 @@ def _default_account_row(
     balance: float,
     server: str = "Finatic-Demo",
     trade_mode: str = "demo",
+    trade_allowed: bool | None = None,
 ) -> dict[str, Any]:
-    return {
+    row: dict[str, Any] = {
         "login": login,
         "server": server,
         "trade_mode": trade_mode,
@@ -62,6 +67,10 @@ def _default_account_row(
         "free_margin": balance,
         "margin": 0.0,
     }
+    if trade_allowed is not None:
+        # Unknown is left out, never sent as false.
+        row["trade_allowed"] = trade_allowed
+    return row
 
 
 def default_snapshot_payload() -> dict[str, Any]:

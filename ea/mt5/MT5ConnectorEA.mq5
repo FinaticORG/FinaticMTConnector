@@ -498,6 +498,16 @@ string connectorSnapshotCompleteJson(bool listsComplete)
    return(",\"snapshot_complete\":true");
   }
 
+// Snapshot accounts[].trade_allowed: the terminal's own answer to "can this login trade?" (ACCOUNT_TRADE_ALLOWED
+// is false for an investor, read-only password; MT4 reads it with AccountInfoInteger too). A disconnected terminal
+// answers false for everything, so it is left out then: the server reads a missing field as unknown, never as read-only.
+string connectorAccountTradeAllowedJson()
+  {
+   if(TerminalInfoInteger(TERMINAL_CONNECTED) == 0)
+      return("");
+   return(AccountInfoInteger(ACCOUNT_TRADE_ALLOWED) != 0 ? ",\"trade_allowed\":true" : ",\"trade_allowed\":false");
+  }
+
 string connectorBuildSnapshotInnerPayload()
   {
    string login = IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN));
@@ -516,7 +526,8 @@ string connectorBuildSnapshotInnerPayload()
       "[{\"login\":\"" + login +
       "\",\"server\":\"" + server +
       "\",\"trade_mode\":\"" + tradeMode +
-      "\",\"currency\":\"" + currency +
+      "\"" + connectorAccountTradeAllowedJson() +
+      ",\"currency\":\"" + currency +
       "\",\"balance\":" + DoubleToString(balance, 2) +
       ",\"equity\":" + DoubleToString(equity, 2) +
       ",\"margin\":" + DoubleToString(margin, 2) +
