@@ -153,3 +153,14 @@ disconnected terminal, or an EA 1.0.22 and older) is unknown, never read-only.
 pending orders. `modify_order` on a stop-limit order edits the limit with `price` and the trigger with `stop_price`.
 MT4 has no stop-limit order and still refuses it (`unsupported order_type`). Older EAs refuse it the same way, so Core
 refuses a stop-limit before queueing unless the plugin reports 1.0.22 or newer.
+
+## Setup diagnostic (the EA release after 1.0.22)
+
+Before the first full heartbeat the EA posts one small diagnostic to `setup-ping` (a sibling of `heartbeat`,
+sequence 0, so the heartbeat sequence is untouched), through the same `connectorPostMinimalRouteAttempt` HTTP and
+signing code as every other request. Payload: `build` (terminal build), `connected`, `logged_in`,
+`dll_allowed`, `trade_allowed`, `ea_version`, `last_error` (the last WebRequest error, for example 4014/4060 when
+the URL is not allowed) and, in the no-DLL build only, `webrequest_allowed`. It exists for the state where the EA
+has loaded but the account is not logged in yet, so it repeats once a minute until the account is logged in
+(at most 30 tries), and stops at once on a server without the route (404). No account number, balance or
+secret is sent.

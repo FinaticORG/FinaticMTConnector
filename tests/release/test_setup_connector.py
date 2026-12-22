@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
+from conftest import PingServer
 
 ROOT = Path(__file__).parents[2]
 SCRIPT = ROOT / "scripts/install/setup-connector.sh"
@@ -126,6 +127,7 @@ def run(
     setup: str | None = None,
     setup_file: Path | None = None,
     extra: tuple[str, ...] = (),
+    ping_base: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     config = {
         "platform": platform,
@@ -147,6 +149,11 @@ def run(
         "CONNECTOR_RELEASE_TAG": TAG,
         "CONNECTOR_ASSET_BASE": base,
         "CONNECTOR_SETUP_FILE": str(setup_file or ""),
+        **(
+            {"CONNECTOR_SETUP_PING": "off"}
+            if ping_base is None
+            else {"CONNECTOR_PING_BASE": ping_base}
+        ),
     }
     result = subprocess.run(
         [
@@ -383,6 +390,7 @@ def interactive(
         ).decode(),
         "CONNECTOR_RELEASE_TAG": TAG,
         "CONNECTOR_ASSET_BASE": base,
+        "CONNECTOR_SETUP_PING": "off",
         "REAL_CURL": shutil.which("curl") or "curl",
         "FIXTURES": str(home.parent / "mq"),
         **(extra_env or {}),
@@ -629,6 +637,7 @@ def test_start_reports_running_or_blocked_dll_imports(
         ).decode(),
         "CONNECTOR_RELEASE_TAG": TAG,
         "CONNECTOR_ASSET_BASE": base,
+        "CONNECTOR_SETUP_PING": "off",
         "FAKE_START": start,
     }
     result = subprocess.run(
@@ -718,6 +727,7 @@ def test_asset_base_from_the_environment_is_not_trusted(
             ).decode(),
             "CONNECTOR_RELEASE_TAG": TAG,
             "CONNECTOR_ASSET_BASE": "https://evil.example/assets",
+            "CONNECTOR_SETUP_PING": "off",
         },
         capture_output=True,
         text=True,
@@ -762,3 +772,295 @@ def test_mt5linux_script_runs_only_when_its_hash_is_pinned(
     assert (home / "mt5linux-ran").exists() is matches
     if not matches:
         assert "not the version this setup file was checked against" in out
+
+
+# ---- Setup pings (signed progress reports) -----------------------------------------------------------
+
+
+def test_setup_posts_a_signed_ping_at_the_start_and_after_each_step(
+    tmp_path: Path,
+    assets: tuple[str, Path],
+    pings: PingServer,
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    mt5_data(home)
+    result = run(home, base, ping_base=pings.base)
+    assert result.returncode == 0, result.stderr
+    payloads = pings.payloads()
+    assert [(p["step"], p["status"]) for p in payloads] == [
+        ("started", "ok"),
+        ("found_terminal", "ok"),
+        ("closed_terminal", "ok"),
+        ("installed_ea", "ok"),
+        ("attached_chart", "ok"),
+        ("enabled_algo", "ok"),
+        ("restarted", "ok"),
+    ]
+    assert all(p["source"] == "installer" for p in payloads)
+    assert all(p["installer_version"] == TAG[1:] for p in payloads)
+    assert {p["os"] for p in payloads} == {
+        "macos" if sys.platform == "darwin" else "linux"
+    }
+    assert payloads[-1]["reason"] == "not_requested"
+
+
+def test_a_long_secret_is_signed_too(
+    tmp_path: Path,
+    assets: tuple[str, Path],
+    pings: PingServer,
+) -> None:
+    """Secrets over 64 bytes are hashed first (HMAC key rule)."""
+    base, _ = assets
+    home = tmp_path / "home"
+    mt5_data(home)
+    long_secret = "Ab1_" * 40
+    setup = base64.b64encode(
+        json.dumps(
+            {
+                "platform": "mt5",
+                "ingest_url": "https://ingest.example.test/v1/mt/connectors/abc",
+                "connector_id": "11111111-2222-3333-4444-555555555555",
+                "connector_secret": long_secret,
+                "secret_version": 4,
+            }
+        ).encode()
+    ).decode()
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--no-restart", "--yes"],
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(home),
+            "TMPDIR": str(home),
+            "CONNECTOR_SETUP": setup,
+            "CONNECTOR_RELEASE_TAG": TAG,
+            "CONNECTOR_ASSET_BASE": base,
+            "CONNECTOR_PING_BASE": pings.base,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert long_secret not in result.stdout + result.stderr
+    assert len(pings.payloads(long_secret)) == 7
+
+
+def test_a_failed_step_is_reported_with_its_reason(
+    tmp_path: Path,
+    assets: tuple[str, Path],
+    pings: PingServer,
+) -> None:
+    base, directory = assets
+    home = tmp_path / "home"
+    mt5_data(home)
+    (directory / "MT5ConnectorEA.ex5").write_bytes(b"tampered")
+    result = run(home, base, ping_base=pings.base)
+    assert result.returncode == 1
+    last = pings.payloads()[-1]
+    assert (last["step"], last["status"], last["reason"]) == (
+        "installed_ea",
+        "fail",
+        "checksum_mismatch",
+    )
+
+
+def test_no_terminal_is_reported_as_the_found_terminal_step(
+    tmp_path: Path,
+    assets: tuple[str, Path],
+    pings: PingServer,
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    home.mkdir()
+    assert run(home, base, ping_base=pings.base).returncode == 1
+    last = pings.payloads()[-1]
+    assert (last["step"], last["status"], last["reason"]) == (
+        "found_terminal",
+        "fail",
+        "terminal_not_found",
+    )
+
+
+def test_unreachable_ping_server_never_breaks_setup(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    base, directory = assets
+    home = tmp_path / "home"
+    data = mt5_data(home)
+    started = time.monotonic()
+    result = run(home, base, ping_base="http://127.0.0.1:1")
+    assert result.returncode == 0, result.stderr
+    assert time.monotonic() - started < 30
+    ea = data / "MQL5/Experts/MT5ConnectorEA.ex5"
+    assert ea.read_bytes() == (directory / "MT5ConnectorEA.ex5").read_bytes()
+
+
+def test_rejecting_ping_server_never_breaks_setup(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    base, _ = assets
+
+    class Reject(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.send_response(401)
+            self.end_headers()
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Reject)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        home = tmp_path / "home"
+        mt5_data(home)
+        result = run(
+            home, base, ping_base=f"http://127.0.0.1:{server.server_address[1]}"
+        )
+    finally:
+        server.shutdown()
+    assert result.returncode == 0, result.stderr
+
+
+def test_ping_address_from_the_environment_is_not_trusted(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    """Only a loopback http address may replace the connector's own ingest URL."""
+    base, _ = assets
+    home = tmp_path / "home"
+    mt5_data(home)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "curl").write_text(
+        '#!/bin/bash\necho "$*" >> "$HOME/curl.log"\n'
+        'for a in "$@"; do case "$a" in */setup-ping) exit 0;; esac; done\n'
+        'exec "$REAL_CURL" "$@"\n'
+    )
+    (tools / "curl").chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--no-restart", "--yes"],
+        env={
+            "PATH": f"{tools}:{os.environ['PATH']}",
+            "REAL_CURL": shutil.which("curl") or "curl",
+            "HOME": str(home),
+            "TMPDIR": str(home),
+            "CONNECTOR_SETUP": base64.b64encode(
+                json.dumps(
+                    {
+                        "platform": "mt5",
+                        "ingest_url": "https://ingest.example.test/v1/mt/connectors/abc",
+                        "connector_id": "11111111-2222-3333-4444-555555555555",
+                        "connector_secret": SECRET,
+                        "secret_version": 4,
+                    }
+                ).encode()
+            ).decode(),
+            "CONNECTOR_RELEASE_TAG": TAG,
+            "CONNECTOR_ASSET_BASE": base,
+            "CONNECTOR_PING_BASE": "https://evil.example/x",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    log = (home / "curl.log").read_text()
+    assert "evil.example" not in log
+    assert "https://ingest.example.test/v1/mt/connectors/abc/setup-ping" in log
+    assert "--proto =https " in log + " "
+    assert SECRET not in log
+
+
+def test_several_terminals_are_listed_not_guessed_silently(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    old = mt5_data(home, "1" * 32)
+    new = mt5_data(home, "2" * 32)
+    (new / "logs").mkdir()
+    (old / "config/common.ini").write_bytes(
+        utf16("[Common]\nServer=PropFirm-Live\n[Charts]\nProfileLast=Default\n")
+    )
+    os.utime(old / "config", (1_000_000, 1_000_000))
+    result = run(home, base)
+    assert result.returncode == 0, result.stderr
+    assert "Found 2 MetaTrader 5 terminals" in result.stdout
+    assert str(old) in result.stdout
+    assert str(new) in result.stdout
+    assert "PropFirm-Live" in result.stdout
+    assert "--data-dir" in result.stdout
+    # --data-dir is the explicit choice and skips the list.
+    picked = run(home, base, extra=("--data-dir", str(old)))
+    assert picked.returncode == 0, picked.stderr
+    assert "terminals on this computer" not in picked.stdout
+    assert (old / "MQL5/Experts/MT5ConnectorEA.ex5").exists()
+
+
+def test_chart_symbol_comes_from_the_brokers_history_when_no_chart_exists(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt5_data(home)
+    for chart in (data / "MQL5/Profiles/Charts/Default").iterdir():
+        chart.unlink()
+    (data / "config/common.ini").write_bytes(
+        utf16(
+            "[Common]\nServer=Prop-Live\n[Charts]\nProfileLast=Default\n"
+            "[Experts]\nEnabled=0\n"
+        )
+    )
+    (data / "bases/Prop-Live/history/XAUUSD.r").mkdir(parents=True)
+    (data / "bases/Prop-Live/history/EURUSD.r").mkdir(parents=True)
+    result = run(home, base)
+    assert result.returncode == 0, result.stderr
+    (chart,) = charts_with_connector(data / "MQL5/Profiles/Charts/Default")
+    assert "symbol=EURUSD.r" in read_utf16(chart)
+
+
+def test_chart_symbol_falls_back_to_the_only_symbol_the_broker_has(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt5_data(home)
+    for chart in (data / "MQL5/Profiles/Charts/Default").iterdir():
+        chart.unlink()
+    (data / "config/common.ini").write_bytes(
+        utf16("[Common]\nServer=Futures-Live\n[Charts]\nProfileLast=Default\n")
+    )
+    (data / "bases/Futures-Live/history/NQ.H6").mkdir(parents=True)
+    result = run(home, base)
+    assert result.returncode == 0, result.stderr
+    (chart,) = charts_with_connector(data / "MQL5/Profiles/Charts/Default")
+    assert "symbol=NQ.H6" in read_utf16(chart)
+
+
+@pytest.mark.parametrize(
+    ("common_ini", "expected"),
+    [
+        ("[Common]\n[Charts]\nProfileLast=Default\n", "ACTION NEEDED: log in"),
+        (
+            "[Common]\nLogin=0\nServer=Prop-Live\n[Charts]\nProfileLast=Default\n",
+            "ACTION NEEDED: log in",
+        ),
+        (
+            "[Common]\nLogin=5550321\nServer=Prop-Live\n[Charts]\nProfileLast=Default\n",
+            "last logged in to server Prop-Live and should sign in by itself",
+        ),
+    ],
+)
+def test_setup_says_whether_the_terminal_will_log_in_by_itself(
+    tmp_path: Path, assets: tuple[str, Path], common_ini: str, expected: str
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt5_data(home)
+    (data / "config/common.ini").write_bytes(utf16(common_ini))
+    result = run(home, base, extra=("--no-restart",))
+    assert result.returncode == 0, result.stderr
+    assert expected in result.stdout, result.stdout
+    assert "5550321" not in result.stdout

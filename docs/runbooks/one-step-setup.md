@@ -39,8 +39,10 @@ with `installer-core.ps1` on Windows, `setup-connector.sh` elsewhere), checks th
    and portable installs under Program Files. macOS: the MetaTrader app's Wine prefix
    (`~/Library/Application Support/net.metaquotes.wine.metatrader5` or `...metatrader4`) and CrossOver
    bottles. Linux: `$WINEPREFIX`, `~/.mt5`, `~/.mt4`, `~/.wine`, `~/.local/share/wineprefixes/*`,
-   PlayOnLinux and Bottles prefixes. With several, the one whose logs changed last wins
-   (`--data-dir` / `-DataDirectory` overrides).
+   PlayOnLinux and Bottles prefixes. With several, the setup lists them (path, the account server each
+   last used, when it was last used) and asks which one the trader trades in (Enter = the most recently
+   used). Without a keyboard (`--yes` / `-Yes`, or redirected input) it uses the most recent and says how
+   to pick another. `--data-dir` / `-DataDirectory` picks one explicitly.
 2. Closes that terminal gracefully (Windows: CloseMainWindow; macOS: AppleScript quit; Linux:
    `wine taskkill` without /F, only processes of that Wine prefix). It asks the trader to close it if it
    does not exit within 45 seconds. The terminal rewrites its chart profile on exit, so the chart must
@@ -49,7 +51,10 @@ with `installer-core.ps1` on Windows, `setup-connector.sh` elsewhere), checks th
    full `installer-core.ps1` release verification), and puts it in `MQL5/Experts` or `MQL4/Experts`.
    A different existing EA file is kept as a `.connector-backup-*` file.
 4. Attaches the EA to a chart of the terminal's last profile, copied from one of the trader's own
-   charts (so the symbol exists at that broker) without that chart's EA. Inputs are filled in.
+   charts (so the symbol exists at that broker) without that chart's EA. A profile with no chart gets
+   a new chart on a symbol the terminal already holds history for (EURUSD* when present), never a
+   hard-coded symbol: a chart for a symbol the broker lacks is dropped by the terminal and the EA never
+   runs. Inputs are filled in.
    DLL imports and algo trading are allowed **for this EA only** (MT5 `expertmode=5`, MT4 `flags=279`).
    A rerun replaces the earlier connector chart instead of adding a second one.
 5. Switches the Algo Trading button on (`[Experts] Enabled=1`). The terminal-wide
@@ -58,6 +63,37 @@ with `installer-core.ps1` on Windows, `setup-connector.sh` elsewhere), checks th
    ingest URL through WinINet, no WebRequest allow-list needed). If MetaTrader logs "DLL loading is not
    allowed" for the EA instead, the script tells the trader to tick "Allow DLL imports" in the EA's
    Common tab, or to use the no-DLL build when the prop firm forbids DLLs.
+
+## Setup ping: seeing where a setup stopped
+
+Nothing server-side used to record whether the setup file ran. The setup script (`setup-connector.ps1`,
+`setup-connector.sh`; not update mode) now posts a small signed report to `<ingest URL>/setup-ping` at its start,
+after each step and at its end, so the connect page and support can read it:
+
+| Step | Meaning (the ping says ok or fail) |
+| --- | --- |
+| `started` | the setup file ran and its settings were valid |
+| `found_terminal` | the terminal data folder was found (or MetaTrader was installed) |
+| `closed_terminal` | the terminal is closed (or was not running) |
+| `installed_ea` | the verified EA release is in the Experts folder |
+| `attached_chart` | the chart with the connector and its inputs is written |
+| `enabled_algo` | the Algo Trading switch is on |
+| `restarted` | the terminal was started again (`not_requested` with `--no-restart`) |
+| `waiting_login` | the EA started or MetaTrader is up; the trader still has to log in (`dll_blocked` is a fail) |
+
+Payload: `step`, `status` (`ok`/`fail`), a short `reason` code (for example `terminal_not_found`,
+`download_failed`, `checksum_mismatch`, `provenance_failed`, `terminal_still_running`, `chart_write_failed`,
+`dll_blocked`), `installer_version`, `os`. Never the secret, the login or any account data.
+
+Signing is the EA's: the same canonical envelope (`payload`, `platform`, `secret_version`, `sequence` 0; keys
+sorted, no spaces), HMAC-SHA256 hex of the exact bytes with the connector secret, sent as the `Signature` and
+`Timestamp` headers. The shell script builds the HMAC from `openssl dgst -sha256` so the secret never appears
+on a command line; PowerShell uses .NET `HMACSHA256`. A ping has a 5 second timeout, two failures in a row end
+the pings, and nothing about a ping can fail the setup. `CONNECTOR_SETUP_PING=off` turns them off (and tests
+use it); only a loopback http address in `CONNECTOR_PING_BASE` may replace the ingest URL, for tests.
+
+The EA adds one more report of its own, a diagnostic before its first full heartbeat (see
+`docs/ea-charter.md`, "Setup diagnostic").
 
 ## Update
 
@@ -117,7 +153,10 @@ RunnerToken; neither customer build does.
   installer, logs in to the broker account and presses Enter. With a broker-branded MetaTrader the
   trader installs that build first.
 - Logging in to the trading account (once; the terminal remembers it when "Save password" is ticked).
-- If the terminal does not save the password, the trader logs in again after the restart.
+- If the terminal does not save the password, the trader logs in again after the restart. The setup reads
+  `config/common.ini` (`Login` and `Server`, which MetaTrader writes after a login) and says so: either "last
+  logged in to server X and should sign in by itself", or "ACTION NEEDED: log in to your account now". It is a
+  hint, not proof (the saved password is encrypted); the Connect page tells the trader to log in first as well.
 - macOS/Linux: one Terminal command (browsers do not mark downloaded scripts executable).
 - Windows may show a SmartScreen or browser "keep file" prompt for the downloaded `.cmd`.
 
@@ -127,6 +166,9 @@ RunnerToken; neither customer build does.
   and the matching PowerShell tests; the macOS CI job also downloads the real MetaQuotes package and
   checks its signature.
 
+- Setup pings: `test_setup_posts_a_signed_ping_*`, `test_a_failed_step_is_reported_*`,
+  `test_unreachable_ping_server_never_breaks_setup` (shell) and the PowerShell equivalents run against a loopback
+  server (`tests/release/conftest.py`) that checks each request's HMAC; no test uses the network.
 - `tests/release/test_setup_connector.py`: the shell script against synthetic Wine prefixes; CI runs it
   on Ubuntu and on macOS with the stock bash 3.2 and BSD tools.
 - `tests/release/test_setup_connector_ps.py`: profile, ini and selection logic of the PowerShell script
