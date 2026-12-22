@@ -46,7 +46,9 @@ There is one EA generation (`MT?ConnectorEA` with its `NoDLL` and `Hosted` varia
    `MT_CONNECTOR_SEQUENCE_OUT_OF_ORDER` with an `expected_sequence`; the EA re-signs and retries once.
 5. The ingest response carries queued **commands** (place/modify/cancel order, close position, history sync, bars).
    Order commands carry `expires_at_ms`; the EA refuses an expired one so "caller was told it failed" means "it did not run".
-6. The ingest response also carries `runner: active | standby`; standby means no commands, no events, 60 s heartbeat.
+6. Setup visibility: the one-click installer and the EA's first diagnostic post signed reports to `setup-ping`
+   (see `docs/runbooks/one-step-setup.md`), so a connector that never heartbeats still shows how far setup got.
+7. The ingest response also carries `runner: active | standby`; standby means no commands, no events, 60 s heartbeat.
 
 The EA is deliberately thin: it signs, sends and executes. Normalization, dedupe and policy live server-side
 (see [EA charter](ea-charter.md)). `connector_version` is signed provenance only, never authorization.

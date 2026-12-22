@@ -44,6 +44,74 @@ function Read-ConnectorSetup([string]$Encoded) {
   return $setup
 }
 
+# ---- Setup ping: a signed progress report (step, ok/fail, a short reason code, installer version, OS; never the
+# secret or account data), so a stalled setup shows where it stopped. A failed ping never affects setup. -------
+$script:SetupPing = $null
+$script:SetupStep = 'started'
+
+function Initialize-ConnectorSetupPing([hashtable]$Setup, [string]$Tag) {
+  $script:SetupStep = 'started'
+  $script:SetupPing = $null
+  if ($env:CONNECTOR_SETUP_PING -eq 'off') { return }
+  # Pings go to the connector's own ingest URL; only a loopback http address may replace it (tests).
+  $url = "$($Setup.ingest_url)/setup-ping"
+  if ($env:CONNECTOR_PING_BASE -cmatch '^http://(127\.0\.0\.1|localhost)(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$') { $url = "$($env:CONNECTOR_PING_BASE)/setup-ping" }
+  $script:SetupPing = @{
+    Url = $url; Platform = $Setup.platform; SecretVersion = $Setup.secret_version; Secret = $Setup.connector_secret
+    Version = $Tag.Substring(1); Failures = 0
+  }
+}
+
+# HMAC-SHA256 (lowercase hex) of the body bytes, the same signature the EA puts on every ingress request.
+function Get-ConnectorBodySignature([string]$Secret, [byte[]]$Body) {
+  $hmac = New-Object Security.Cryptography.HMACSHA256 (,[Text.Encoding]::UTF8.GetBytes($Secret))
+  try { return (($hmac.ComputeHash($Body) | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $hmac.Dispose() }
+}
+
+function Send-ConnectorSetupPing([string]$Step, [string]$Status, [string]$Reason = '') {
+  $ping = $script:SetupPing
+  if (-not $ping) { return }
+  try {
+    $reasonJson = if ($Reason) { '"reason":"' + $Reason + '",' } else { '' }
+    $json = '{"payload":{"installer_version":"' + $ping.Version + '","os":"windows",' + $reasonJson + '"source":"installer","status":"' + $Status + '","step":"' + $Step + '"},"platform":"' + $ping.Platform + '","secret_version":' + $ping.SecretVersion + ',"sequence":0}'
+    $body = [Text.Encoding]::UTF8.GetBytes($json)
+    $wire = -join [char[]](88,45,70,105,110,97,116,105,99,45)   # request header prefix (installer files carry no brand name)
+    $headers = @{
+      ($wire + 'Timestamp') = [string][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+      ($wire + 'Signature') = (Get-ConnectorBodySignature $ping.Secret $body)
+    }
+    $null = Invoke-WebRequest -UseBasicParsing -Method Post -Uri $ping.Url -Body $body -ContentType 'application/json' -Headers $headers -TimeoutSec 5 -ErrorAction Stop
+    $ping.Failures = 0
+  } catch {
+    # Two failures in a row (offline) end the pings.
+    $ping.Failures++
+    if ($ping.Failures -ge 2) { $script:SetupPing = $null }
+  }
+}
+
+# Short reason code for a setup that stopped in $Step with this message (messages are ours; the code never holds text of the error).
+function Get-ConnectorFailReason([string]$Step, [string]$Message) {
+  switch ($Step) {
+    'found_terminal' {
+      if ($Message -match 'data folder was not found') { return 'data_folder_not_found' }
+      if ($Message -match '^Not a .* data folder') { return 'data_dir_invalid' }
+      if ($Message -match 'MetaQuotes|installer|was not installed|unexpected size') { return 'metatrader_install_failed' }
+      return 'terminal_not_found'
+    }
+    'closed_terminal' { return 'terminal_still_running' }
+    'installed_ea' {
+      if ($Message -match 'provenance') { return 'provenance_failed' }
+      if ($Message -match 'Checksum|checksum|manifest|mismatch') { return 'checksum_mismatch' }
+      if ($Message -match 'remote server|Unable to connect|could not be resolved|timed out|rate limit|\(40[0-9]\)|\(50[0-9]\)|Incomplete download') { return 'download_failed' }
+      return 'ea_install_failed'
+    }
+    'attached_chart' { return 'chart_write_failed' }
+    'enabled_algo' { return 'algo_flag_failed' }
+    'restarted' { return 'terminal_start_failed' }
+    default { return 'setup_failed' }
+  }
+}
+
 function Get-ConnectorNames([string]$Platform) {
   if ($Platform -eq 'mt5') {
     return @{ Ea = 'MT5ConnectorEA'; File = 'MT5ConnectorEA.ex5'; NoDllFile = 'MT5ConnectorEANoDLL.ex5'; Mql = 'MQL5'; Exe = 'terminal64.exe'; App = 'MetaTrader 5' }
@@ -694,6 +762,9 @@ function Invoke-ConnectorSetup {
   $tag = [string]$env:CONNECTOR_RELEASE_TAG
   $null = Assert-ConnectorTag $tag
   $names = Get-ConnectorNames $setup.platform
+  Initialize-ConnectorSetupPing $setup $tag
+  Send-ConnectorSetupPing 'started' 'ok'
+  $script:SetupStep = 'found_terminal'
   $data = $DataDirectory
   if (-not $data) {
     $portableRoots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
@@ -712,17 +783,28 @@ function Invoke-ConnectorSetup {
   }
   if (-not (Test-Path -LiteralPath ([IO.Path]::Combine($data, $names.Mql, 'Experts')))) { throw "Not a $($names.App) data folder." }
   Write-Host "$($names.App) data folder: $data"
+  Send-ConnectorSetupPing 'found_terminal' 'ok'
+  $script:SetupStep = 'closed_terminal'
   $install = Get-ConnectorInstallDirectory $data $names.Exe
   $installPath = if ($install) { $install.Path } else { '' }
   $null = Stop-ConnectorTerminal $installPath $names
+  Send-ConnectorSetupPing 'closed_terminal' 'ok'
+  $script:SetupStep = 'installed_ea'
   $result = Install-ConnectorEa $tag $data $names
   if ($result -eq 'current') { Write-Host "EA already up to date ($tag)." } else { Write-Host "Installed the EA ($tag)." }
+  Send-ConnectorSetupPing 'installed_ea' 'ok'
+  $script:SetupStep = 'attached_chart'
   $chart = Write-ConnectorChart $data $setup
   Write-Host "Attached the connector to a chart in profile `"$($chart.Profile)`" with your settings."
+  Send-ConnectorSetupPing 'attached_chart' 'ok'
+  $script:SetupStep = 'enabled_algo'
   Enable-ConnectorAlgoTrading $data $setup.platform
+  Send-ConnectorSetupPing 'enabled_algo' 'ok'
+  $script:SetupStep = 'restarted'
   $setupFile = [string]$env:CONNECTOR_SETUP_FILE
   if ($setupFile -and (Test-Path -LiteralPath $setupFile)) { Remove-Item -LiteralPath $setupFile -Force -ErrorAction SilentlyContinue }
   if ($NoRestart -or -not $install) {
+    if ($NoRestart) { Send-ConnectorSetupPing 'restarted' 'ok' 'not_requested' } else { Send-ConnectorSetupPing 'restarted' 'fail' 'terminal_start_failed' }
     Write-Host "Done. Start $($names.App): the connector starts by itself and the connect page shows Connected."
     Write-Host (Get-ConnectorLoginHint $data $names)
     return
@@ -736,20 +818,30 @@ function Invoke-ConnectorSetup {
   } else {
     Start-Process -FilePath (Join-Path $install.Path $names.Exe) -WorkingDirectory $install.Path
   }
+  Send-ConnectorSetupPing 'restarted' 'ok'
+  $script:SetupStep = 'waiting_login'
   switch (Wait-ConnectorStarted $data $names $since $dllRefusals) {
-    'running' { Write-Host "The connector is running in $($names.App). Return to the connect page: it shows Connected within a minute." }
-    'dll-blocked' { Write-Host "DLL imports are blocked for the connector, so $($names.App) did not start it. Run this setup file again, or open the EA's settings (Common tab), tick `"Allow DLL imports`", and click OK. If your prop firm does not allow DLLs, use the no-DLL build from the setup guide instead." }
-    default { Write-Host "$($names.App) is starting. $(Get-ConnectorLoginHint $data $names) The connector then starts by itself and the connect page shows Connected." }
+    'running' { Send-ConnectorSetupPing 'waiting_login' 'ok' 'ea_started'; Write-Host "The connector is running in $($names.App). Return to the connect page: it shows Connected within a minute." }
+    'dll-blocked' { Send-ConnectorSetupPing 'waiting_login' 'fail' 'dll_blocked'; Write-Host "DLL imports are blocked for the connector, so $($names.App) did not start it. Run this setup file again, or open the EA's settings (Common tab), tick `"Allow DLL imports`", and click OK. If your prop firm does not allow DLLs, use the no-DLL build from the setup guide instead." }
+    default { Send-ConnectorSetupPing 'waiting_login' 'ok' 'ea_start_unconfirmed'; Write-Host "$($names.App) is starting. $(Get-ConnectorLoginHint $data $names) The connector then starts by itself and the connect page shows Connected." }
+  }
+}
+
+# Runs setup or update and reports a failure on stderr (and as a setup ping). Sets $script:ExitCode.
+function Invoke-ConnectorMain {
+  $script:ExitCode = 0
+  try {
+    if ($Update) { Invoke-ConnectorUpdate } else { Invoke-ConnectorSetup }
+  } catch {
+    # Messages are ours and never contain the secret.
+    if (-not $Update) { Send-ConnectorSetupPing $script:SetupStep 'fail' (Get-ConnectorFailReason $script:SetupStep $_.Exception.Message) }
+    [Console]::Error.WriteLine($(if ($Update) { "Update stopped: $($_.Exception.Message)" } else { "Setup stopped: $($_.Exception.Message)" }))
+    $script:ExitCode = 1
   }
 }
 
 # Dot-sourcing (tests) loads the functions only.
 if ($MyInvocation.InvocationName -ne '.') {
-  try {
-    if ($Update) { Invoke-ConnectorUpdate } else { Invoke-ConnectorSetup }
-  } catch {
-    # Messages are ours and never contain the secret.
-    [Console]::Error.WriteLine($(if ($Update) { "Update stopped: $($_.Exception.Message)" } else { "Setup stopped: $($_.Exception.Message)" }))
-    exit 1
-  }
+  Invoke-ConnectorMain
+  exit $script:ExitCode
 }

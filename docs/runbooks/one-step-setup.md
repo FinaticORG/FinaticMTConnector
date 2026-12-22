@@ -64,6 +64,37 @@ with `installer-core.ps1` on Windows, `setup-connector.sh` elsewhere), checks th
    allowed" for the EA instead, the script tells the trader to tick "Allow DLL imports" in the EA's
    Common tab, or to use the no-DLL build when the prop firm forbids DLLs.
 
+## Setup ping: seeing where a setup stopped
+
+Nothing server-side used to record whether the setup file ran. The setup script (`setup-connector.ps1`,
+`setup-connector.sh`; not update mode) now posts a small signed report to `<ingest URL>/setup-ping` at its start,
+after each step and at its end, so the connect page and support can read it:
+
+| Step | Meaning (the ping says ok or fail) |
+| --- | --- |
+| `started` | the setup file ran and its settings were valid |
+| `found_terminal` | the terminal data folder was found (or MetaTrader was installed) |
+| `closed_terminal` | the terminal is closed (or was not running) |
+| `installed_ea` | the verified EA release is in the Experts folder |
+| `attached_chart` | the chart with the connector and its inputs is written |
+| `enabled_algo` | the Algo Trading switch is on |
+| `restarted` | the terminal was started again (`not_requested` with `--no-restart`) |
+| `waiting_login` | the EA started or MetaTrader is up; the trader still has to log in (`dll_blocked` is a fail) |
+
+Payload: `step`, `status` (`ok`/`fail`), a short `reason` code (for example `terminal_not_found`,
+`download_failed`, `checksum_mismatch`, `provenance_failed`, `terminal_still_running`, `chart_write_failed`,
+`dll_blocked`), `installer_version`, `os`. Never the secret, the login or any account data.
+
+Signing is the EA's: the same canonical envelope (`payload`, `platform`, `secret_version`, `sequence` 0; keys
+sorted, no spaces), HMAC-SHA256 hex of the exact bytes with the connector secret, sent as the `Signature` and
+`Timestamp` headers. The shell script builds the HMAC from `openssl dgst -sha256` so the secret never appears
+on a command line; PowerShell uses .NET `HMACSHA256`. A ping has a 5 second timeout, two failures in a row end
+the pings, and nothing about a ping can fail the setup. `CONNECTOR_SETUP_PING=off` turns them off (and tests
+use it); only a loopback http address in `CONNECTOR_PING_BASE` may replace the ingest URL, for tests.
+
+The EA adds one more report of its own, a diagnostic before its first full heartbeat (see
+`docs/ea-charter.md`, "Setup diagnostic").
+
 ## Update
 
 The update file (`update-connector.cmd` for Windows, `update-connector.sh` for macOS and Linux, release
@@ -135,6 +166,9 @@ RunnerToken; neither customer build does.
   and the matching PowerShell tests; the macOS CI job also downloads the real MetaQuotes package and
   checks its signature.
 
+- Setup pings: `test_setup_posts_a_signed_ping_*`, `test_a_failed_step_is_reported_*`,
+  `test_unreachable_ping_server_never_breaks_setup` (shell) and the PowerShell equivalents run against a loopback
+  server (`tests/release/conftest.py`) that checks each request's HMAC; no test uses the network.
 - `tests/release/test_setup_connector.py`: the shell script against synthetic Wine prefixes; CI runs it
   on Ubuntu and on macOS with the stock bash 3.2 and BSD tools.
 - `tests/release/test_setup_connector_ps.py`: profile, ini and selection logic of the PowerShell script

@@ -39,7 +39,28 @@ say() { printf '%s\n' "$*"; }
 TAB="$(printf '\t')"
 BOM="$(printf '\357\273\277')"           # UTF-8 byte order mark
 crlf() { awk '{printf "%s\r\n", $0}'; }   # portable (BSD sed has no \r)
-fail() { printf 'Setup stopped: %s\n' "$*" >&2; exit 1; }
+# Setup ping: a signed progress report (step, ok/fail, a short reason code, installer version, OS: never the
+# secret or account data), so a stalled setup shows where it stopped. A failed ping never affects setup.
+PING_READY=0; PING_FAILURES=0; STEP=started; FAIL_REASON=""
+WIRE="$(printf '\130\055\106\151\156\141\164\151\143\055')"   # request header prefix, spelled out like REPO below (installer files carry no brand name)
+step_fail_reason() {
+  case "$STEP" in
+    found_terminal) printf terminal_not_found ;;
+    closed_terminal) printf terminal_still_running ;;
+    installed_ea) printf ea_install_failed ;;
+    attached_chart) printf chart_write_failed ;;
+    enabled_algo) printf algo_flag_failed ;;
+    restarted) printf terminal_start_failed ;;
+    *) printf setup_failed ;;
+  esac
+}
+fail_code() { # REASON MESSAGE...
+  local code="$1"; shift
+  printf 'Setup stopped: %s\n' "$*" >&2
+  ping_setup "$STEP" fail "$code"
+  exit 1
+}
+fail() { fail_code "${FAIL_REASON:-$(step_fail_reason)}" "$@"; }
 
 # ---- 1. Settings -----------------------------------------------------------------------------
 TAG="${CONNECTOR_RELEASE_TAG:-}"
@@ -55,6 +76,42 @@ fi
 # Never follow a redirect to plain http; a loopback test server needs http for the first request only.
 if [ "$LOOPBACK" = 1 ]; then CURL_PROTO='=https,http'; else CURL_PROTO='=https'; fi
 download() { curl -fsSL --proto "$CURL_PROTO" --proto-redir '=https' --retry 2 --max-time 120 -o "$2" "$ASSET_BASE/$1"; }
+
+# HMAC-SHA256 (hex) of $1 with CONNECTOR_SECRET, built from openssl's plain SHA-256 so the secret never appears on a command line.
+hmac_sha256_hex() {
+  local keyhex i=0 b byte ipad="" opad="" inner
+  if [ ${#CONNECTOR_SECRET} -gt 64 ]; then
+    keyhex="$(printf '%s' "$CONNECTOR_SECRET" | openssl dgst -sha256 -r | cut -c1-64)"
+  else
+    keyhex="$(printf '%s' "$CONNECTOR_SECRET" | od -An -v -tx1 | tr -d ' \n')"
+  fi
+  while [ ${#keyhex} -lt 128 ]; do keyhex="${keyhex}00"; done
+  while [ $i -lt 128 ]; do
+    b=$((16#${keyhex:$i:2}))
+    printf -v byte '%02x' $((b ^ 54)); ipad="$ipad\\x$byte"
+    printf -v byte '%02x' $((b ^ 92)); opad="$opad\\x$byte"
+    i=$((i + 2))
+  done
+  inner="$( { printf "$ipad"; printf '%s' "$1"; } | openssl dgst -sha256 -binary | od -An -v -tx1 | tr -d ' \n')"
+  { printf "$opad"; printf "$(printf '%s' "$inner" | sed 's/../\\x&/g')"; } | openssl dgst -sha256 -r | cut -c1-64
+}
+
+ping_setup() { # STEP STATUS [REASON]
+  [ "$PING_READY" = 1 ] || return 0
+  local reason="" body sig
+  [ -n "${3:-}" ] && reason="\"reason\":\"$3\","
+  body="{\"payload\":{\"installer_version\":\"${TAG#v}\",\"os\":\"$PING_OS\",${reason}\"source\":\"installer\",\"status\":\"$2\",\"step\":\"$1\"},\"platform\":\"$PLATFORM\",\"secret_version\":$SECRET_VERSION,\"sequence\":0}"
+  sig="$(hmac_sha256_hex "$body" 2>/dev/null)" && [ ${#sig} = 64 ] || { PING_READY=0; return 0; }
+  # Short timeouts; two failures in a row (offline) end the pings.
+  if printf '%s' "$body" | curl -fsS --max-time 5 --connect-timeout 3 --proto "$PING_PROTO" --proto-redir '=https' -o /dev/null \
+      -H 'Content-Type: application/json' -H "${WIRE}Timestamp: $(date +%s)" -H "${WIRE}Signature: $sig" \
+      --data-binary @- "$PING_URL" >/dev/null 2>&1; then
+    PING_FAILURES=0
+  else
+    PING_FAILURES=$((PING_FAILURES + 1)); [ $PING_FAILURES -lt 2 ] || PING_READY=0
+  fi
+  return 0
+}
 
 set_platform() { # PLATFORM -> EA_NAME EA_FILE NODLL_FILE MQL EXE APP_NAME
   if [ "$PLATFORM" = mt5 ]; then
@@ -82,6 +139,15 @@ printf '%s' "$CONNECTOR_ID" | grep -Eq '^[A-Za-z0-9-]{8,64}$' || fail "invalid c
 { [ ${#CONNECTOR_SECRET} -le 256 ] && printf '%s' "$CONNECTOR_SECRET" | grep -Eq '^[A-Za-z0-9_=+/.-]{16,}$'; } || fail "invalid connector secret in the settings."
 printf '%s' "$SECRET_VERSION" | grep -Eq '^[0-9]{1,6}$' || fail "invalid secret version in the settings."
 set_platform
+# Pings go to the connector's own ingest URL; only a loopback http address may replace it (tests), and
+# CONNECTOR_SETUP_PING=off (or no openssl / curl) turns them off.
+PING_URL="$INGEST_URL/setup-ping"; PING_PROTO='=https'
+if printf '%s' "${CONNECTOR_PING_BASE:-}" | grep -Eq '^http://(127\.0\.0\.1|localhost)(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$'; then
+  PING_URL="$CONNECTOR_PING_BASE/setup-ping"; PING_PROTO='=https,http'
+fi
+if [ "${CONNECTOR_SETUP_PING:-on}" != off ] && command -v openssl >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then PING_READY=1; fi
+if [ "$(uname -s)" = Darwin ]; then PING_OS=macos; else PING_OS=linux; fi
+ping_setup started ok
 else
   PLATFORM=mt5; set_platform   # run_update goes through both platforms
 fi
@@ -351,11 +417,11 @@ install_macos() {
 }
 
 offer_install() {
-  if [ "$ASSUME_YES" = 1 ] || [ ! -t 0 ]; then fail "$NOT_FOUND"; fi
+  if [ "$ASSUME_YES" = 1 ] || [ ! -t 0 ]; then fail_code terminal_not_found "$NOT_FOUND"; fi
   say "$BROKER_NOTE"
   printf '%s isn'"'"'t installed on this computer. Download and install it now? [Y/n] ' "$APP_NAME"
   local answer=""; read -r answer || true
-  case "$answer" in ""|y|Y|yes|Yes|YES) ;; *) fail "$NOT_FOUND" ;; esac
+  case "$answer" in ""|y|Y|yes|Yes|YES) ;; *) fail_code terminal_not_found "$NOT_FOUND" ;; esac
   INSTALL_WORK="$(mktemp -d "${TMPDIR:-/tmp}/metatrader-install.XXXXXX")"
   trap cleanup_install EXIT
   if [ "$(uname -s)" = Darwin ]; then install_macos; else install_linux; fi
@@ -496,7 +562,7 @@ release_sha() { sed -n "s/^\([0-9a-f]\{64\}\)  $1\$/\1/p" "$WORK/checksums.sha25
 
 # The release must say it is this tag, built from the commit GitHub has under that tag (as the Windows installer checks).
 verify_provenance() {
-  local want got line commit resolved
+  local want got line commit resolved FAIL_REASON=provenance_failed
   fetch build-provenance.txt "$WORK/build-provenance.txt"
   tr -d '\r' < "$WORK/build-provenance.txt" > "$WORK/build-provenance.lf"
   want="$(release_sha build-provenance.txt)"
@@ -638,39 +704,43 @@ if [ "$UPDATE" = 1 ]; then
   exit 0
 fi
 
-PREFIX=""; DATA=""
+PREFIX=""; DATA=""; STEP=found_terminal
 if [ -n "$DATA_DIR_OVERRIDE" ]; then
   DATA="${DATA_DIR_OVERRIDE%/}"
-  [ -d "$DATA/$MQL/Experts" ] || fail "$DATA is not a $APP_NAME data folder (no $MQL/Experts)."
+  [ -d "$DATA/$MQL/Experts" ] || fail_code data_dir_invalid "$DATA is not a $APP_NAME data folder (no $MQL/Experts)."
   PREFIX="$(printf '%s' "$DATA" | sed -n 's#^\(.*\)/drive_c/.*#\1#p')"
 else
   scan_data_dirs
   if [ -z "$DATA" ]; then
-    offer_install
+    FAIL_REASON=metatrader_install_failed; offer_install; FAIL_REASON=""
     scan_data_dirs
-    [ -n "$DATA" ] || fail "$APP_NAME is installed, but its data folder was not found. Start $APP_NAME once and log in to your account, then run this again."
+    [ -n "$DATA" ] || fail_code data_folder_not_found "$APP_NAME is installed, but its data folder was not found. Start $APP_NAME once and log in to your account, then run this again."
   fi
   choose_data_dir
 fi
 say "$APP_NAME data folder: $DATA"
+ping_setup found_terminal ok
 
 find_install_dir "$DATA" "$PREFIX"
 
 # ---- 3. Close MetaTrader (close_terminal, defined above) ----------------------------------------
+STEP=closed_terminal
 close_terminal || true
+ping_setup closed_terminal ok
 
+STEP=installed_ea
 # ---- 4. Download and verify the EA ------------------------------------------------------------
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/connector-setup.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-fetch() { download "$1" "$2" || fail "download failed ($1). Check your internet connection and try again."; }
+fetch() { download "$1" "$2" || fail_code download_failed "download failed ($1). Check your internet connection and try again."; }
 fetch checksums.sha256 "$WORK/checksums.sha256"
 tr -d '\r' < "$WORK/checksums.sha256" > "$WORK/checksums.lf" && mv "$WORK/checksums.lf" "$WORK/checksums.sha256"  # releases are built on Windows: CRLF
 verify_provenance
 fetch "$EA_FILE" "$WORK/$EA_FILE"
 expected="$(sed -n "s/^\([0-9a-f]\{64\}\)  $EA_FILE\$/\1/p" "$WORK/checksums.sha256")"
-[ "$(printf '%s\n' "$expected" | grep -c .)" = 1 ] || fail "the release checksum list has no single entry for the EA."
+[ "$(printf '%s\n' "$expected" | grep -c .)" = 1 ] || fail_code checksum_mismatch "the release checksum list has no single entry for the EA."
 actual="$( (sha256sum "$WORK/$EA_FILE" 2>/dev/null || shasum -a 256 "$WORK/$EA_FILE") | cut -d' ' -f1)"
-[ "$actual" = "$expected" ] || fail "the downloaded EA failed its checksum. Nothing was changed."
+[ "$actual" = "$expected" ] || fail_code checksum_mismatch "the downloaded EA failed its checksum. Nothing was changed."
 
 EXPERTS="$DATA/$MQL/Experts"
 TARGET="$EXPERTS/$EA_FILE"
@@ -683,6 +753,8 @@ else
   mv -f "$EXPERTS/.connector-incoming" "$TARGET"
   say "Installed the EA ($TAG)."
 fi
+ping_setup installed_ea ok
+STEP=attached_chart
 
 # ---- 5. Attach it to a chart with the settings ------------------------------------------------
 CONFIG_DIR="$(pick_dir "$DATA/config" "$DATA/Config")"
@@ -767,6 +839,8 @@ else
 fi
 chmod 600 "$CHART"
 say "Attached the connector to a chart in profile \"$PROFILE\" with your settings."
+ping_setup attached_chart ok
+STEP=enabled_algo
 
 # Algo Trading on (the toolbar button). DLL imports stay off terminal-wide; only this EA has them.
 if [ "$PLATFORM" = mt5 ]; then
@@ -774,6 +848,8 @@ if [ "$PLATFORM" = mt5 ]; then
 else
   mkdir -p "$CONFIG_DIR"; ini_set "$CONFIG_DIR/experts.ini" Experts Enabled 1
 fi
+ping_setup enabled_algo ok
+STEP=restarted
 
 # ---- 6. Start MetaTrader and confirm the connector started -------------------------------------
 DLL_REFUSALS_BEFORE="$(dll_refusals "$DATA")"
@@ -784,14 +860,17 @@ if [ "$RESTART" = 1 ]; then
 fi
 [ -n "${CONNECTOR_SETUP_FILE:-}" ] && [ -f "$CONNECTOR_SETUP_FILE" ] && rm -f -- "$CONNECTOR_SETUP_FILE"
 if [ "$started" = 0 ]; then
+  if [ "$RESTART" = 1 ]; then ping_setup restarted fail terminal_start_failed; else ping_setup restarted ok not_requested; fi
   say "Done. Start $APP_NAME: the connector starts by itself and the connect page shows Connected."
   say "$(login_hint "$DATA")"
   exit 0
 fi
+ping_setup restarted ok
+STEP=waiting_login
 say "Starting $APP_NAME..."
 NO_DLL_HINT="DLL imports are blocked for the connector, so $APP_NAME did not start it. Run this setup file again, or open the EA's settings (Common tab), tick \"Allow DLL imports\", and click OK. If your prop firm does not allow DLLs, use the no-DLL build from the setup guide instead."
 case "$(wait_connector_start "$DATA" "$DLL_REFUSALS_BEFORE" "$STARTED_AT")" in
-  dll-blocked) say "$NO_DLL_HINT" ;;
-  running) say "The connector is running in $APP_NAME. Return to the connect page: it shows Connected within a minute." ;;
-  *) say "$APP_NAME is starting. $(login_hint "$DATA") The connector then starts by itself and the connect page shows Connected." ;;
+  dll-blocked) ping_setup waiting_login fail dll_blocked; say "$NO_DLL_HINT" ;;
+  running) ping_setup waiting_login ok ea_started; say "The connector is running in $APP_NAME. Return to the connect page: it shows Connected within a minute." ;;
+  *) ping_setup waiting_login ok ea_start_unconfirmed; say "$APP_NAME is starting. $(login_hint "$DATA") The connector then starts by itself and the connect page shows Connected." ;;
 esac
