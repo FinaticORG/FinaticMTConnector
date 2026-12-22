@@ -136,6 +136,15 @@ MT4 `OrderDelete`) the EA checks the terminal's order list for up to about one s
 An EA without the field (1.0.22 and older) sends the plain ack it always did. Core keeps handling that ack as before and
 flags the size change `ea_update_required` (the safe path needs the newer EA). No EA is cut off for its version.
 
+## Read-only (investor) logins (the EA release after 1.0.22)
+
+The snapshot's `accounts[]` rows carry `trade_allowed`: the terminal's own answer to "can this login trade?" (MT5
+`ACCOUNT_TRADE_ALLOWED`; MT4 `AccountInfoInteger(ACCOUNT_TRADE_ALLOWED)`). It is `false` when the login is an investor
+(read-only) password, whichever password the owner said they gave, so the terminal decides. Core stores it as
+`integration.accounts.trading_allowed` and refuses orders on `false`; positions, orders and history sync as usual.
+A disconnected terminal answers `false` for everything, so the EA leaves the field out then; a missing field (a
+disconnected terminal, or an EA 1.0.22 and older) is unknown, never read-only.
+
 ## MT5 stop-limit orders (EA 1.0.22+)
 
 `place_order` accepts `order_type: "stop_limit"` on MT5: `stop_price` is the trigger (`MqlTradeRequest.price`) and
