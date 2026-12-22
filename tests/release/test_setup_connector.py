@@ -20,7 +20,7 @@ import pytest
 
 ROOT = Path(__file__).parents[2]
 SCRIPT = ROOT / "scripts/install/setup-connector.sh"
-SECRET = "s3cr3t-Value_0808080889abcdefABCDEF"
+SECRET = "s3cr3t-Value_0123456789abcdefABCDEF"
 TAG = "v1.0.7"
 
 pytestmark = pytest.mark.skipif(
@@ -72,7 +72,7 @@ def assets(tmp_path: Path) -> Iterator[tuple[str, Path]]:
 
 
 def mt5_data(
-    home: Path, name: str = "ABCDEF0808080889ABCDEF0808080889"
+    home: Path, name: str = "ABCDEF0123456789ABCDEF0123456789"
 ) -> Path:
     data = (
         home
@@ -104,7 +104,7 @@ def mt4_data(home: Path) -> Path:
     data = (
         home
         / ".wine/drive_c/users/trader/AppData/Roaming/MetaQuotes/Terminal"
-        / "0808080889ABCDEF0808080889ABCDEF"
+        / "0123456789ABCDEF0123456789ABCDEF"
     )
     (data / "MQL4/Experts").mkdir(parents=True)
     profiles = data / "profiles"
@@ -839,7 +839,7 @@ def test_chart_symbol_falls_back_to_the_only_symbol_the_broker_has(
             "ACTION NEEDED: log in",
         ),
         (
-            "[Common]\nLogin=8080808\nServer=Prop-Live\n[Charts]\nProfileLast=Default\n",
+            "[Common]\nLogin=5550321\nServer=Prop-Live\n[Charts]\nProfileLast=Default\n",
             "last logged in to server Prop-Live and should sign in by itself",
         ),
     ],
@@ -854,4 +854,4 @@ def test_setup_says_whether_the_terminal_will_log_in_by_itself(
     result = run(home, base, extra=("--no-restart",))
     assert result.returncode == 0, result.stderr
     assert expected in result.stdout, result.stdout
-    assert "8080808" not in result.stdout
+    assert "5550321" not in result.stdout

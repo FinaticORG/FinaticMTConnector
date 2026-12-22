@@ -13,7 +13,7 @@ import pytest
 
 ROOT = Path(__file__).parents[2]
 SCRIPT = ROOT / "scripts/install/setup-connector.ps1"
-SECRET = "s3cr3t-Value_0808080889abcdefABCDEF"
+SECRET = "s3cr3t-Value_0123456789abcdefABCDEF"
 
 
 def shell() -> str:
@@ -571,7 +571,7 @@ def test_several_terminals_are_listed_and_the_latest_used_without_a_keyboard(
         ("[Common]\n", "ACTION NEEDED: log in"),
         ("[Common]\nLogin=0\nServer=Prop-Live\n", "ACTION NEEDED: log in"),
         (
-            "[Common]\nLogin=8080808\nServer=Prop-Live\n",
+            "[Common]\nLogin=5550321\nServer=Prop-Live\n",
             "last logged in to server Prop-Live and should sign in by itself",
         ),
     ],
@@ -587,4 +587,4 @@ def test_login_hint_says_whether_the_terminal_will_log_in_by_itself(
     )
     assert result.returncode == 0, result.stderr
     assert expected in result.stdout
-    assert "8080808" not in result.stdout
+    assert "5550321" not in result.stdout
