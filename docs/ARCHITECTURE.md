@@ -47,6 +47,7 @@ There is one EA generation (`MT?ConnectorEA` with its `NoDLL` and `Hosted` varia
 5. The ingest response carries queued **commands** (place/modify/cancel order, close position, history sync, bars).
    Order commands carry `expires_at_ms`; the EA refuses an expired one so "caller was told it failed" means "it did not run".
 6. The ingest response also carries `runner: active | standby`; standby means no commands, no events, 60 s heartbeat.
+7. While something reads quotes from the account, the heartbeat answer also carries a `market_data` block that asks the EA for live ticks; the EA then POSTs coalesced quote batches to `/ticks` (symbols with positions or orders, plus a watch list). Off unless asked; see [EA charter](ea-charter.md#live-ticks-the-ea-release-after-1022).
 
 The EA is deliberately thin: it signs, sends and executes. Normalization, dedupe and policy live server-side
 (see [EA charter](ea-charter.md)). `connector_version` is signed provenance only, never authorization.

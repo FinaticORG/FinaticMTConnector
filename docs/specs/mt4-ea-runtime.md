@@ -31,10 +31,18 @@ Recovery accepts at most `2147483646`, so a successful retry can persist and
 reload `2147483647` as the next value. That terminal value is an exhausted
 sentinel: the EA refuses to send it and never overflows or wraps the MT4 `int`.
 
+## Live ticks
+
+Opt-in, server-driven (input `SendTicks`, default true, only lets the server's request through). While the heartbeat answer
+carries `market_data.ticks: true` the timer runs every `interval_ms` (250 to 5000 ms) instead of every `HeartbeatSeconds`;
+the heartbeat keeps its cadence, and each timer tick posts one `ticks` batch of the quotes that changed for the account's
+position and order symbols plus the server's `watch` list (at most 24). Details, rate, row shape and cost:
+[EA charter](../ea-charter.md#live-ticks-the-ea-release-after-1022). A standby EA sends none.
+
 ## Standby (single runner)
 
 Every ingest response may carry `runner: "active" | "standby"` (missing = active). On standby the EA executes no
-commands, posts no `events` or `snapshot`, heartbeats every 60 s and shows "This account is running on a hosted
+commands, posts no `events`, `snapshot` or `ticks`, heartbeats every 60 s and shows "This account is running on a hosted
 cloud terminal; this EA is on standby." on the chart. It resumes by itself (fresh snapshot first) when the server
 answers `runner: "active"`. The server enforces the same rules for EAs that predate the field. The hosted terminal sends `X-Finatic-Runner-Token` (EA input `RunnerToken`, empty on a customer terminal, then no header). While standby the server answers `pending_commands: []`, `should_send_snapshot: false`, records no heartbeat, and still processes `command-result`.
 
