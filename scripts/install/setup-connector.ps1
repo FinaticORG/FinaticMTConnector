@@ -91,6 +91,65 @@ function Find-ConnectorDataDirectory([string]$Platform, [string[]]$Roots, [strin
   return $found[0]
 }
 
+# Several terminals on one computer (the broker's own, MetaQuotes', a prop firm's) is normal: never guess
+# silently. List them with the account server each last used; the trader picks (Enter = the one used most
+# recently). Without a keyboard (-Yes, redirected input) the most recent is used and the list says how to pick another.
+function Get-ConnectorDataDirectoryLabel([string]$Directory, [string]$Mql) {
+  $server = Get-ConnectorIniValue ([IO.Path]::Combine($Directory, 'config', 'common.ini')) 'Common' 'Server'
+  if (-not $server) { $server = 'not logged in yet' }
+  $when = Get-ConnectorActivity $Directory $Mql
+  if ($when -gt [datetime]::MinValue) { return "$server, last used $($when.ToLocalTime().ToString('yyyy-MM-dd HH:mm'))" }
+  return $server
+}
+
+function Select-ConnectorDataDirectory([string]$Platform, [string[]]$Roots, [string[]]$PortableRoots, [bool]$AssumeYes) {
+  $found = @(Find-ConnectorDataDirectories $Platform $Roots $PortableRoots)
+  if ($found.Count -eq 0) { return $null }
+  if ($found.Count -eq 1) { return $found[0] }
+  $names = Get-ConnectorNames $Platform
+  Write-Host "Found $($found.Count) $($names.App) terminals on this computer:"
+  for ($i = 0; $i -lt $found.Count; $i++) {
+    Write-Host ("  {0}) {1}" -f ($i + 1), $found[$i])
+    Write-Host ("     {0}" -f (Get-ConnectorDataDirectoryLabel $found[$i] $names.Mql))
+  }
+  if (-not $AssumeYes -and (Test-ConnectorInteractive)) {
+    $answer = (Read-Host 'Which one do you trade in? Enter its number [1]').Trim()
+    if (-not $answer) { return $found[0] }
+    $number = 0
+    if (-not [int]::TryParse($answer, [ref]$number) -or $number -lt 1 -or $number -gt $found.Count) {
+      throw 'That is not one of the numbers above. Run the setup file again.'
+    }
+    return $found[$number - 1]
+  }
+  Write-Host 'Using number 1, the most recently used. To pick another, run the setup with -DataDirectory <folder>.'
+  return $found[0]
+}
+
+# A chart only opens when its symbol exists at the broker (a chart for a missing symbol is dropped and the EA
+# never runs). With no chart to copy, use a symbol this terminal already holds history for (prefer EURUSD*).
+function Get-ConnectorChartSymbol([string]$Data, [string]$Platform) {
+  $server = Get-ConnectorIniValue ([IO.Path]::Combine($Data, 'config', 'common.ini')) 'Common' 'Server'
+  $symbols = @()
+  if ($server) {
+    if ($Platform -eq 'mt5') {
+      $dir = [IO.Path]::Combine($Data, 'bases', $server, 'history')
+      if (Test-Path -LiteralPath $dir) { $symbols = @(Get-ChildItem -LiteralPath $dir -Directory -Force | ForEach-Object { $_.Name }) }
+    } else {
+      $dir = [IO.Path]::Combine($Data, 'history', $server)
+      if (Test-Path -LiteralPath $dir) {
+        $symbols = @(Get-ChildItem -LiteralPath $dir -Filter '*.hst' -File -Force | ForEach-Object {
+            if ($_.BaseName -match '^(.*[^0-9])(1|5|15|30|60|240|1440|10080|43200)$') { $Matches[1] }
+          } | Sort-Object -Unique)
+      }
+    }
+  }
+  $symbols = @($symbols | Where-Object { $_ -match '^[A-Za-z0-9._#-]+$' })
+  $preferred = @($symbols | Where-Object { $_ -match '^EURUSD' })
+  if ($preferred.Count -gt 0) { return $preferred[0] }
+  if ($symbols.Count -gt 0) { return $symbols[0] }
+  return 'EURUSD'
+}
+
 function Get-ConnectorInstallDirectory([string]$Data, [string]$Exe) {
   if (Test-Path -LiteralPath (Join-Path $Data $Exe)) { return @{ Path = $Data; Portable = $true } }
   $origin = Join-Path $Data 'origin.txt'
@@ -252,10 +311,12 @@ function Write-ConnectorChart([string]$Data, [hashtable]$Setup) {
       $out.Add($line)
     }
   } elseif ($Setup.platform -eq 'mt5') {
-    foreach ($l in @('<chart>', "id=$id", 'symbol=EURUSD', 'period_type=0', 'period_size=1') + $block +
+    $symbol = Get-ConnectorChartSymbol $Data 'mt5'
+    foreach ($l in @('<chart>', "id=$id", "symbol=$symbol", 'period_type=0', 'period_size=1') + $block +
         @('', '<window>', 'height=100.000000', 'objects=0', '', '<indicator>', 'name=Main', 'path=', 'apply=1', '</indicator>', '</window>', '</chart>')) { $out.Add($l) }
   } else {
-    foreach ($l in @('<chart>', "id=$id", 'symbol=EURUSD', 'period=60', '<window>', 'height=100', '</window>') + $block + @('</chart>')) { $out.Add($l) }
+    $symbol = Get-ConnectorChartSymbol $Data 'mt4'
+    foreach ($l in @('<chart>', "id=$id", "symbol=$symbol", 'period=60', '<window>', 'height=100', '</window>') + $block + @('</chart>')) { $out.Add($l) }
   }
   $n = 1
   while ((Test-Path -LiteralPath (Join-Path $dir ('chart{0:D2}.chr' -f $n)))) { $n++ }
@@ -621,7 +682,7 @@ function Invoke-ConnectorSetup {
   if (-not $data) {
     $portableRoots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
     $terminalRoots = @(([IO.Path]::Combine($env:APPDATA, 'MetaQuotes', 'Terminal')))
-    $data = Find-ConnectorDataDirectory $setup.platform $terminalRoots $portableRoots
+    $data = Select-ConnectorDataDirectory $setup.platform $terminalRoots $portableRoots $Yes.IsPresent
     if (-not $data) {
       Install-ConnectorMetaTrader $names $setup.platform
       # The terminal creates its data folder on first start: give it a moment.
