@@ -762,3 +762,96 @@ def test_mt5linux_script_runs_only_when_its_hash_is_pinned(
     assert (home / "mt5linux-ran").exists() is matches
     if not matches:
         assert "not the version this setup file was checked against" in out
+
+
+def test_several_terminals_are_listed_not_guessed_silently(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    old = mt5_data(home, "1" * 32)
+    new = mt5_data(home, "2" * 32)
+    (new / "logs").mkdir()
+    (old / "config/common.ini").write_bytes(
+        utf16("[Common]\nServer=PropFirm-Live\n[Charts]\nProfileLast=Default\n")
+    )
+    os.utime(old / "config", (1_000_000, 1_000_000))
+    result = run(home, base)
+    assert result.returncode == 0, result.stderr
+    assert "Found 2 MetaTrader 5 terminals" in result.stdout
+    assert str(old) in result.stdout
+    assert str(new) in result.stdout
+    assert "PropFirm-Live" in result.stdout
+    assert "--data-dir" in result.stdout
+    # --data-dir is the explicit choice and skips the list.
+    picked = run(home, base, extra=("--data-dir", str(old)))
+    assert picked.returncode == 0, picked.stderr
+    assert "terminals on this computer" not in picked.stdout
+    assert (old / "MQL5/Experts/MT5ConnectorEA.ex5").exists()
+
+
+def test_chart_symbol_comes_from_the_brokers_history_when_no_chart_exists(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt5_data(home)
+    for chart in (data / "MQL5/Profiles/Charts/Default").iterdir():
+        chart.unlink()
+    (data / "config/common.ini").write_bytes(
+        utf16(
+            "[Common]\nServer=Prop-Live\n[Charts]\nProfileLast=Default\n"
+            "[Experts]\nEnabled=0\n"
+        )
+    )
+    (data / "bases/Prop-Live/history/XAUUSD.r").mkdir(parents=True)
+    (data / "bases/Prop-Live/history/EURUSD.r").mkdir(parents=True)
+    result = run(home, base)
+    assert result.returncode == 0, result.stderr
+    (chart,) = charts_with_connector(data / "MQL5/Profiles/Charts/Default")
+    assert "symbol=EURUSD.r" in read_utf16(chart)
+
+
+def test_chart_symbol_falls_back_to_the_only_symbol_the_broker_has(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt5_data(home)
+    for chart in (data / "MQL5/Profiles/Charts/Default").iterdir():
+        chart.unlink()
+    (data / "config/common.ini").write_bytes(
+        utf16("[Common]\nServer=Futures-Live\n[Charts]\nProfileLast=Default\n")
+    )
+    (data / "bases/Futures-Live/history/NQ.H6").mkdir(parents=True)
+    result = run(home, base)
+    assert result.returncode == 0, result.stderr
+    (chart,) = charts_with_connector(data / "MQL5/Profiles/Charts/Default")
+    assert "symbol=NQ.H6" in read_utf16(chart)
+
+
+@pytest.mark.parametrize(
+    ("common_ini", "expected"),
+    [
+        ("[Common]\n[Charts]\nProfileLast=Default\n", "ACTION NEEDED: log in"),
+        (
+            "[Common]\nLogin=0\nServer=Prop-Live\n[Charts]\nProfileLast=Default\n",
+            "ACTION NEEDED: log in",
+        ),
+        (
+            "[Common]\nLogin=5550321\nServer=Prop-Live\n[Charts]\nProfileLast=Default\n",
+            "last logged in to server Prop-Live and should sign in by itself",
+        ),
+    ],
+)
+def test_setup_says_whether_the_terminal_will_log_in_by_itself(
+    tmp_path: Path, assets: tuple[str, Path], common_ini: str, expected: str
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt5_data(home)
+    (data / "config/common.ini").write_bytes(utf16(common_ini))
+    result = run(home, base, extra=("--no-restart",))
+    assert result.returncode == 0, result.stderr
+    assert expected in result.stdout, result.stdout
+    assert "5550321" not in result.stdout

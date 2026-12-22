@@ -39,8 +39,10 @@ with `installer-core.ps1` on Windows, `setup-connector.sh` elsewhere), checks th
    and portable installs under Program Files. macOS: the MetaTrader app's Wine prefix
    (`~/Library/Application Support/net.metaquotes.wine.metatrader5` or `...metatrader4`) and CrossOver
    bottles. Linux: `$WINEPREFIX`, `~/.mt5`, `~/.mt4`, `~/.wine`, `~/.local/share/wineprefixes/*`,
-   PlayOnLinux and Bottles prefixes. With several, the one whose logs changed last wins
-   (`--data-dir` / `-DataDirectory` overrides).
+   PlayOnLinux and Bottles prefixes. With several, the setup lists them (path, the account server each
+   last used, when it was last used) and asks which one the trader trades in (Enter = the most recently
+   used). Without a keyboard (`--yes` / `-Yes`, or redirected input) it uses the most recent and says how
+   to pick another. `--data-dir` / `-DataDirectory` picks one explicitly.
 2. Closes that terminal gracefully (Windows: CloseMainWindow; macOS: AppleScript quit; Linux:
    `wine taskkill` without /F, only processes of that Wine prefix). It asks the trader to close it if it
    does not exit within 45 seconds. The terminal rewrites its chart profile on exit, so the chart must
@@ -49,7 +51,10 @@ with `installer-core.ps1` on Windows, `setup-connector.sh` elsewhere), checks th
    full `installer-core.ps1` release verification), and puts it in `MQL5/Experts` or `MQL4/Experts`.
    A different existing EA file is kept as a `.connector-backup-*` file.
 4. Attaches the EA to a chart of the terminal's last profile, copied from one of the trader's own
-   charts (so the symbol exists at that broker) without that chart's EA. Inputs are filled in.
+   charts (so the symbol exists at that broker) without that chart's EA. A profile with no chart gets
+   a new chart on a symbol the terminal already holds history for (EURUSD* when present), never a
+   hard-coded symbol: a chart for a symbol the broker lacks is dropped by the terminal and the EA never
+   runs. Inputs are filled in.
    DLL imports and algo trading are allowed **for this EA only** (MT5 `expertmode=5`, MT4 `flags=279`).
    A rerun replaces the earlier connector chart instead of adding a second one.
 5. Switches the Algo Trading button on (`[Experts] Enabled=1`). The terminal-wide
@@ -117,7 +122,10 @@ RunnerToken; neither customer build does.
   installer, logs in to the broker account and presses Enter. With a broker-branded MetaTrader the
   trader installs that build first.
 - Logging in to the trading account (once; the terminal remembers it when "Save password" is ticked).
-- If the terminal does not save the password, the trader logs in again after the restart.
+- If the terminal does not save the password, the trader logs in again after the restart. The setup reads
+  `config/common.ini` (`Login` and `Server`, which MetaTrader writes after a login) and says so: either "last
+  logged in to server X and should sign in by itself", or "ACTION NEEDED: log in to your account now". It is a
+  hint, not proof (the saved password is encrypted); the Connect page tells the trader to log in first as well.
 - macOS/Linux: one Terminal command (browsers do not mark downloaded scripts executable).
 - Windows may show a SmartScreen or browser "keep file" prompt for the downloaded `.cmd`.
 
