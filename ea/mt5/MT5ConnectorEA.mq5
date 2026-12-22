@@ -259,6 +259,7 @@ int OnInit()
    g_ingestBaseUrl = connectorTrimBaseUrl(IngestUrl);
    g_sequenceStateKey = legacySequencePrefix() + ConnectorId;
    connectorRestoreIngestSequence();
+   connectorSendSetupDiagnostic(true);
    if(SnapshotRequired)
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
@@ -290,6 +291,7 @@ void OnTimer()
    if(TimeLocal() - g_hostedLastMarketWatchTrim >= HOSTED_MARKET_WATCH_TRIM_SECONDS)
       connectorHostedTrimMarketWatch();
 #endif
+   connectorSendSetupDiagnostic(false);
    if(g_runnerStandby)
      {
       connectorTickSetOn(false, 0);
@@ -2647,6 +2649,70 @@ void connectorTickPush()
    connectorTickApplyDirective(responseBody);
   }
 
+// ---- Setup diagnostic: before the first full heartbeat the EA tells the server how it sees itself (version,
+// terminal build, DLL / WebRequest permission, connected and logged in, trading allowed, last transport error).
+// Same signed envelope and HTTP code as every other request, sent to the "setup-ping" route with sequence 0
+// (the route keeps no sequence, so the heartbeat sequence is untouched). It repeats once a minute until the
+// account is logged in (the "EA loaded but not logged in yet" state), then stops. No account data is sent.
+#define CONNECTOR_DIAGNOSTIC_INTERVAL_SECONDS 60
+#define CONNECTOR_DIAGNOSTIC_MAX_ATTEMPTS 30
+long     g_lastTransportError = 0;
+datetime g_lastDiagnosticAt = 0;
+int      g_diagnosticAttempts = 0;
+bool     g_diagnosticDone = false;
+string connectorJsonBool(bool value)
+  {
+   return(value ? "true" : "false");
+  }
+
+// Inner payload of the diagnostic: keys sorted, no spaces, like the envelope. webrequest_allowed is only
+// present where it is known (the no-DLL build, which delivers it through WebRequest).
+string connectorBuildDiagnosticJson(long terminalBuild, bool dllAllowed, bool webRequestKnown, bool webRequestAllowed, bool connected, bool loggedIn, bool tradeAllowed, long lastError)
+  {
+   return(
+      "{\"build\":" + IntegerToString(terminalBuild) +
+      ",\"connected\":" + connectorJsonBool(connected) +
+      ",\"dll_allowed\":" + connectorJsonBool(dllAllowed) +
+      ",\"ea_version\":\"" + CONNECTOR_VERSION +
+      "\",\"last_error\":" + IntegerToString(lastError) +
+      ",\"logged_in\":" + connectorJsonBool(loggedIn) +
+      ",\"source\":\"ea\"" +
+      ",\"trade_allowed\":" + connectorJsonBool(tradeAllowed) +
+      (webRequestKnown ? ",\"webrequest_allowed\":" + connectorJsonBool(webRequestAllowed) : "") +
+      "}"
+   );
+  }
+
+void connectorSendSetupDiagnostic(bool force)
+  {
+   if(g_diagnosticDone || StringLen(g_ingestBaseUrl) < 8)
+      return;
+   if(!force && TimeLocal() - g_lastDiagnosticAt < CONNECTOR_DIAGNOSTIC_INTERVAL_SECONDS)
+      return;
+   g_lastDiagnosticAt = TimeLocal();
+   g_diagnosticAttempts++;
+   bool connected = (bool)TerminalInfoInteger(TERMINAL_CONNECTED);
+   bool loggedIn = connected && AccountInfoInteger(ACCOUNT_LOGIN) > 0;
+   bool tradeAllowed = (bool)TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) && (bool)MQLInfoInteger(MQL_TRADE_ALLOWED);
+   bool dllAllowed = (bool)MQLInfoInteger(MQL_DLLS_ALLOWED);
+   string inner = connectorBuildDiagnosticJson(
+      (long)TerminalInfoInteger(TERMINAL_BUILD),
+      dllAllowed,
+      !g_directHttp,
+      !g_directHttp,
+      connected,
+      loggedIn,
+      tradeAllowed,
+      g_lastTransportError
+   );
+   string responseText = "";
+   int httpCode = connectorPostMinimalRouteAttempt("setup-ping", inner, 0, responseText);
+   bool sent = (httpCode >= 200 && httpCode <= 299);
+   // Done once delivered with the account logged in; a server without the route (404) or too many tries also end it.
+   if((sent && loggedIn) || httpCode == 404 || g_diagnosticAttempts >= CONNECTOR_DIAGNOSTIC_MAX_ATTEMPTS)
+      g_diagnosticDone = true;
+  }
+
 int connectorPostMinimalRouteAttempt(
    string routeSuffix,
    string innerPayloadJson,
@@ -2700,6 +2766,7 @@ int connectorPostMinimalRouteAttempt(
       if(httpCode == -1)
         {
          int lastErrorCode = GetLastError();
+         g_lastTransportError = lastErrorCode;
          Print("Connector WebRequest failed route=", routeSuffix, " err=", lastErrorCode);
          if(lastErrorCode == 4014)
             Print("Connector err 4014: add the ingest URL under Tools > Options > Expert Advisors > Allow WebRequest for listed URL.");

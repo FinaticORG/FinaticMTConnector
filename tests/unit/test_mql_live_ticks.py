@@ -360,6 +360,7 @@ bool connectorResponseRequestsSnapshot(string) { return false; }
 void connectorPushSnapshot() { g_posts.push_back("snapshot"); }
 void connectorDrainPendingCommands(string) {}
 void connectorHostedTrimMarketWatch() {}
+void connectorSendSetupDiagnostic(bool) {}
 std::string joined() { std::string s; for (auto &p : g_posts) s += p + ","; g_posts.clear(); return s; }
 """
 
@@ -414,6 +415,7 @@ def test_the_timer_carries_ticks_between_heartbeats_and_backs_off(
             "connectorDrainPendingCommands",
             "connectorResponseRequestsSnapshot",
             "connectorHostedTrimMarketWatch",
+            "connectorSendSetupDiagnostic",
         },
         extra,
     )
