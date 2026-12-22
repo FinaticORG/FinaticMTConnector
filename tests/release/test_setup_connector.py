@@ -20,7 +20,7 @@ import pytest
 
 ROOT = Path(__file__).parents[2]
 SCRIPT = ROOT / "scripts/install/setup-connector.sh"
-SECRET = "s3cr3t-Value_0123456789abcdefABCDEF"
+SECRET = "s3cr3t-Value_0808080889abcdefABCDEF"
 TAG = "v1.0.7"
 
 pytestmark = pytest.mark.skipif(
@@ -72,7 +72,7 @@ def assets(tmp_path: Path) -> Iterator[tuple[str, Path]]:
 
 
 def mt5_data(
-    home: Path, name: str = "ABCDEF0123456789ABCDEF0123456789"
+    home: Path, name: str = "ABCDEF0808080889ABCDEF0808080889"
 ) -> Path:
     data = (
         home
@@ -104,7 +104,7 @@ def mt4_data(home: Path) -> Path:
     data = (
         home
         / ".wine/drive_c/users/trader/AppData/Roaming/MetaQuotes/Terminal"
-        / "0123456789ABCDEF0123456789ABCDEF"
+        / "0808080889ABCDEF0808080889ABCDEF"
     )
     (data / "MQL4/Experts").mkdir(parents=True)
     profiles = data / "profiles"
@@ -828,3 +828,30 @@ def test_chart_symbol_falls_back_to_the_only_symbol_the_broker_has(
     assert result.returncode == 0, result.stderr
     (chart,) = charts_with_connector(data / "MQL5/Profiles/Charts/Default")
     assert "symbol=NQ.H6" in read_utf16(chart)
+
+
+@pytest.mark.parametrize(
+    ("common_ini", "expected"),
+    [
+        ("[Common]\n[Charts]\nProfileLast=Default\n", "ACTION NEEDED: log in"),
+        (
+            "[Common]\nLogin=0\nServer=Prop-Live\n[Charts]\nProfileLast=Default\n",
+            "ACTION NEEDED: log in",
+        ),
+        (
+            "[Common]\nLogin=8080808\nServer=Prop-Live\n[Charts]\nProfileLast=Default\n",
+            "last logged in to server Prop-Live and should sign in by itself",
+        ),
+    ],
+)
+def test_setup_says_whether_the_terminal_will_log_in_by_itself(
+    tmp_path: Path, assets: tuple[str, Path], common_ini: str, expected: str
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt5_data(home)
+    (data / "config/common.ini").write_bytes(utf16(common_ini))
+    result = run(home, base, extra=("--no-restart",))
+    assert result.returncode == 0, result.stderr
+    assert expected in result.stdout, result.stdout
+    assert "8080808" not in result.stdout

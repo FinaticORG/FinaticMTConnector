@@ -410,6 +410,20 @@ dll_refusals() { # DATA
 }
 
 # Waits up to 2 minutes for the EA's start line in this terminal's MQL log. Prints running, dll-blocked or unknown.
+# The EA only runs once the terminal is logged in. MetaTrader writes Login and Server to common.ini after a
+# login; without them it starts at a login window and the connector never starts. Say which it will be.
+login_hint() { # DATA -> one line for the trader
+  local f="$1/config/common.ini" login="" server=""
+  if [ -f "$f" ]; then
+    login="$(ini_get "$f" Common Login 2>/dev/null || true)"
+    server="$(ini_get "$f" Common Server 2>/dev/null || true)"
+  fi
+  if [ -n "$login" ] && [ "$login" != 0 ] && [ -n "$server" ]; then
+    printf '%s' "$APP_NAME last logged in to server $server and should sign in by itself. If it shows a login window, log in to your account."
+  else
+    printf '%s' "ACTION NEEDED: log in to your account in $APP_NAME now (File, Login to Trade Account). The connector only starts after you are logged in."
+  fi
+}
 wait_connector_start() { # DATA DLL_REFUSALS_BEFORE STARTED_AT
   local log_dir line log i=0
   log_dir="$(pick_dir "$1/$MQL/Logs" "$1/$MQL/logs")"
@@ -771,6 +785,7 @@ fi
 [ -n "${CONNECTOR_SETUP_FILE:-}" ] && [ -f "$CONNECTOR_SETUP_FILE" ] && rm -f -- "$CONNECTOR_SETUP_FILE"
 if [ "$started" = 0 ]; then
   say "Done. Start $APP_NAME: the connector starts by itself and the connect page shows Connected."
+  say "$(login_hint "$DATA")"
   exit 0
 fi
 say "Starting $APP_NAME..."
@@ -778,5 +793,5 @@ NO_DLL_HINT="DLL imports are blocked for the connector, so $APP_NAME did not sta
 case "$(wait_connector_start "$DATA" "$DLL_REFUSALS_BEFORE" "$STARTED_AT")" in
   dll-blocked) say "$NO_DLL_HINT" ;;
   running) say "The connector is running in $APP_NAME. Return to the connect page: it shows Connected within a minute." ;;
-  *) say "$APP_NAME is starting. If you are asked to log in, log in to your account; the connector then starts by itself and the connect page shows Connected." ;;
+  *) say "$APP_NAME is starting. $(login_hint "$DATA") The connector then starts by itself and the connect page shows Connected." ;;
 esac

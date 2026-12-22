@@ -122,7 +122,10 @@ RunnerToken; neither customer build does.
   installer, logs in to the broker account and presses Enter. With a broker-branded MetaTrader the
   trader installs that build first.
 - Logging in to the trading account (once; the terminal remembers it when "Save password" is ticked).
-- If the terminal does not save the password, the trader logs in again after the restart.
+- If the terminal does not save the password, the trader logs in again after the restart. The setup reads
+  `config/common.ini` (`Login` and `Server`, which MetaTrader writes after a login) and says so: either "last
+  logged in to server X and should sign in by itself", or "ACTION NEEDED: log in to your account now". It is a
+  hint, not proof (the saved password is encrypted); the Connect page tells the trader to log in first as well.
 - macOS/Linux: one Terminal command (browsers do not mark downloaded scripts executable).
 - Windows may show a SmartScreen or browser "keep file" prompt for the downloaded `.cmd`.
 

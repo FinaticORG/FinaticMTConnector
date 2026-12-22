@@ -442,6 +442,22 @@ function Get-ConnectorDllRefusals([string]$Data, [hashtable]$Names) {
   return $count
 }
 
+# The EA only runs once the terminal is logged in. MetaTrader writes Login and Server to common.ini after a
+# login; without them it starts at a login window and the connector never starts. Say which it will be.
+function Get-ConnectorLoginHint([string]$Data, [hashtable]$Names) {
+  $ini = [IO.Path]::Combine($Data, 'config', 'common.ini')
+  $login = ''
+  $server = ''
+  if (Test-Path -LiteralPath $ini) {
+    $login = [string](Get-ConnectorIniValue $ini 'Common' 'Login')
+    $server = [string](Get-ConnectorIniValue $ini 'Common' 'Server')
+  }
+  if ($login -and $login -ne '0' -and $server) {
+    return "$($Names.App) last logged in to server $server and should sign in by itself. If it shows a login window, log in to your account."
+  }
+  return "ACTION NEEDED: log in to your account in $($Names.App) now (File, Login to Trade Account). The connector only starts after you are logged in."
+}
+
 function Wait-ConnectorStarted([string]$Data, [hashtable]$Names, [datetime]$Since, [int]$DllRefusalsBefore = 0) {
   $logs = [IO.Path]::Combine($Data, $Names.Mql, 'Logs')
   $deadline = (Get-Date).AddSeconds(120)
@@ -708,6 +724,7 @@ function Invoke-ConnectorSetup {
   if ($setupFile -and (Test-Path -LiteralPath $setupFile)) { Remove-Item -LiteralPath $setupFile -Force -ErrorAction SilentlyContinue }
   if ($NoRestart -or -not $install) {
     Write-Host "Done. Start $($names.App): the connector starts by itself and the connect page shows Connected."
+    Write-Host (Get-ConnectorLoginHint $data $names)
     return
   }
   $dllRefusals = Get-ConnectorDllRefusals $data $names
@@ -722,7 +739,7 @@ function Invoke-ConnectorSetup {
   switch (Wait-ConnectorStarted $data $names $since $dllRefusals) {
     'running' { Write-Host "The connector is running in $($names.App). Return to the connect page: it shows Connected within a minute." }
     'dll-blocked' { Write-Host "DLL imports are blocked for the connector, so $($names.App) did not start it. Run this setup file again, or open the EA's settings (Common tab), tick `"Allow DLL imports`", and click OK. If your prop firm does not allow DLLs, use the no-DLL build from the setup guide instead." }
-    default { Write-Host "$($names.App) is starting. If you are asked to log in, log in to your account; the connector then starts by itself and the connect page shows Connected." }
+    default { Write-Host "$($names.App) is starting. $(Get-ConnectorLoginHint $data $names) The connector then starts by itself and the connect page shows Connected." }
   }
 }
 
