@@ -181,6 +181,8 @@ function Select-ConnectorDataDirectory([string]$Platform, [string[]]$Roots, [str
     Write-Host ("     {0}" -f (Get-ConnectorDataDirectoryLabel $found[$i] $names.Mql))
   }
   if (-not $AssumeYes -and (Test-ConnectorInteractive)) {
+    # Setup stops at this question until the trader answers: say so (reports the last finished step, so it reads as waiting, not failed).
+    Send-ConnectorSetupPing 'started' 'ok' 'waiting_choose_terminal'
     $answer = (Read-Host 'Which one do you trade in? Enter its number [1]').Trim()
     if (-not $answer) { return $found[0] }
     $number = 0
@@ -431,6 +433,7 @@ function Stop-ConnectorTerminal([string]$InstallPath, [hashtable]$Names) {
     Start-Sleep -Milliseconds 500
   }
   if (@(Get-ConnectorTerminalProcesses $InstallPath $Names.Exe).Count -gt 0) {
+    Send-ConnectorSetupPing 'found_terminal' 'ok' 'waiting_close_terminal'
     $null = Read-Host "Please close $($Names.App) (File > Exit), then press Enter"
     $deadline = (Get-Date).AddSeconds(30)
     while (@(Get-ConnectorTerminalProcesses $InstallPath $Names.Exe).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
@@ -586,6 +589,7 @@ function Find-ConnectorInstalledTerminal([hashtable]$Names) {
 function Install-ConnectorMetaTrader([hashtable]$Names, [string]$Platform) {
   if (-not (Test-ConnectorInteractive)) { throw (Get-ConnectorNotFoundMessage $Names) }
   Write-Host "If your broker gives you its own $($Names.App), answer n, install your broker's version, then run this setup file again."
+  Send-ConnectorSetupPing 'started' 'ok' 'waiting_install_choice'
   $answer = Read-Host "$($Names.App) isn't installed on this computer. Download and install it now? [Y/n]"
   if ($answer -and $answer.Trim() -notmatch '^(y|yes)$') { throw (Get-ConnectorNotFoundMessage $Names) }
   $stage = New-ConnectorPrivateStage
@@ -607,6 +611,7 @@ function Install-ConnectorMetaTrader([hashtable]$Names, [string]$Platform) {
   if (@(Get-ConnectorTerminalProcesses (Split-Path -Parent $exe) $Names.Exe).Count -eq 0) {
     Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe)
   }
+  Send-ConnectorSetupPing 'started' 'ok' 'waiting_first_login'
   $null = Read-Host "Log in to your broker account in $($Names.App) (File > Login to Trade Account), then press Enter here"
 }
 

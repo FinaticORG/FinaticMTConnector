@@ -253,6 +253,7 @@ choose_data_dir() {
 $sorted
 EOF
   if [ "$ASSUME_YES" = 0 ] && [ -t 0 ]; then
+    ping_setup started ok waiting_choose_terminal   # the last finished step: reads as waiting for the trader, not failed
     printf 'Which one do you trade in? Enter its number [1]: '
     read -r answer || true
     case "$answer" in
@@ -419,12 +420,14 @@ install_macos() {
 offer_install() {
   if [ "$ASSUME_YES" = 1 ] || [ ! -t 0 ]; then fail_code terminal_not_found "$NOT_FOUND"; fi
   say "$BROKER_NOTE"
+  ping_setup started ok waiting_install_choice
   printf '%s isn'"'"'t installed on this computer. Download and install it now? [Y/n] ' "$APP_NAME"
   local answer=""; read -r answer || true
   case "$answer" in ""|y|Y|yes|Yes|YES) ;; *) fail_code terminal_not_found "$NOT_FOUND" ;; esac
   INSTALL_WORK="$(mktemp -d "${TMPDIR:-/tmp}/metatrader-install.XXXXXX")"
   trap cleanup_install EXIT
   if [ "$(uname -s)" = Darwin ]; then install_macos; else install_linux; fi
+  ping_setup started ok waiting_first_login
   printf 'Log in to your broker account in %s (File > Login to Trade Account), then press Enter here. ' "$APP_NAME"
   read -r _ || true
   # The terminal creates its data folder on first start: give it a moment.
@@ -528,6 +531,7 @@ close_terminal() {
   done
   if running; then
     if [ "$ASSUME_YES" = 1 ] || [ ! -t 0 ]; then fail "close $APP_NAME (File > Exit), then run this again."; fi
+    ping_setup found_terminal ok waiting_close_terminal
     printf 'Please close %s (File > Exit), then press Enter. ' "$APP_NAME"; read -r _
     i=0; while running && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
     running && fail "$APP_NAME is still running. Close it, then run this again."

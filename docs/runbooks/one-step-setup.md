@@ -81,6 +81,11 @@ after each step and at its end, so the connect page and support can read it:
 | `restarted` | the terminal was started again (`not_requested` with `--no-restart`) |
 | `waiting_login` | the EA started or MetaTrader is up; the trader still has to log in (`dll_blocked` is a fail) |
 
+A question the setup asks and waits on (which terminal, install MetaTrader now, close the terminal, log in after
+a fresh install) sends an `ok` ping for the last finished step with a `waiting_*` reason (`waiting_choose_terminal`,
+`waiting_install_choice`, `waiting_close_terminal`, `waiting_first_login`), so a setup left at its question reads as
+"waiting for the trader" on the connect page instead of looking stuck or failed.
+
 Payload: `step`, `status` (`ok`/`fail`), a short `reason` code (for example `terminal_not_found`,
 `download_failed`, `checksum_mismatch`, `provenance_failed`, `terminal_still_running`, `chart_write_failed`,
 `dll_blocked`), `installer_version`, `os`. Never the secret, the login or any account data.

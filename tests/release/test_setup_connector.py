@@ -1064,3 +1064,36 @@ def test_setup_says_whether_the_terminal_will_log_in_by_itself(
     assert result.returncode == 0, result.stderr
     assert expected in result.stdout, result.stdout
     assert "5550321" not in result.stdout
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="Linux install path")
+def test_questions_that_wait_for_the_trader_are_reported_as_waiting(
+    tmp_path: Path,
+    assets: tuple[str, Path],
+    fake_tools: str,
+    pings: PingServer,
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    home.mkdir()
+    code, out = interactive(
+        home,
+        base,
+        b"\n\n",
+        fake_tools,
+        extra_env={
+            "CONNECTOR_SETUP_PING": "on",
+            "CONNECTOR_PING_BASE": pings.base,
+        },
+    )
+    assert code == 0, out
+    waiting = [
+        (p["step"], p["status"], p["reason"])
+        for p in pings.payloads()
+        if str(p.get("reason", "")).startswith("waiting_")
+    ]
+    # The last finished step is reported, with ok: the setup waits, it has not failed.
+    assert waiting == [
+        ("started", "ok", "waiting_install_choice"),
+        ("started", "ok", "waiting_first_login"),
+    ]
