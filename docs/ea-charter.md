@@ -121,7 +121,7 @@ seconds. If it finds the order it reports it as accepted with its ticket. If not
 `"indeterminate": true` in `ea_result`; the order may still execute, so the caller must not blindly retry. MT4 also signs
 and posts text as UTF-8 (as MT5 does), so non-ASCII symbols and comments match what the server verifies.
 
-## Cancel acknowledgement (the EA release after 1.0.22)
+## Cancel acknowledgement (EA 1.0.23+)
 
 `cancel_order` reports whether the order is really gone, so a caller can place a replacement (a size change is a cancel
 and a new order) only after a confirmed cancel. After the trade server accepts the removal (MT5 `TRADE_ACTION_REMOVE`,
@@ -136,7 +136,7 @@ MT4 `OrderDelete`) the EA checks the terminal's order list for up to about one s
 An EA without the field (1.0.22 and older) sends the plain ack it always did. Core keeps handling that ack as before and
 flags the size change `ea_update_required` (the safe path needs the newer EA). No EA is cut off for its version.
 
-## Read-only (investor) logins (the EA release after 1.0.22)
+## Read-only (investor) logins (EA 1.0.23+)
 
 The snapshot's `accounts[]` rows carry `trade_allowed`: the terminal's own answer to "can this login trade?" (MT5
 `ACCOUNT_TRADE_ALLOWED`; MT4 `AccountInfoInteger(ACCOUNT_TRADE_ALLOWED)`). It is `false` when the login is an investor
@@ -145,7 +145,7 @@ The snapshot's `accounts[]` rows carry `trade_allowed`: the terminal's own answe
 A disconnected terminal answers `false` for everything, so the EA leaves the field out then; a missing field (a
 disconnected terminal, or an EA 1.0.22 and older) is unknown, never read-only.
 
-## Live ticks (the EA release after 1.0.22)
+## Live ticks (EA 1.0.23+)
 
 The EA can push live quotes for the market-data price table. It is **server-driven and off by default**: the heartbeat
 answer carries a `market_data` block only while something reads quotes from this account,
@@ -189,7 +189,7 @@ pending orders. `modify_order` on a stop-limit order edits the limit with `price
 MT4 has no stop-limit order and still refuses it (`unsupported order_type`). Older EAs refuse it the same way, so Core
 refuses a stop-limit before queueing unless the plugin reports 1.0.22 or newer.
 
-## Setup diagnostic (the EA release after 1.0.22)
+## Setup diagnostic (EA 1.0.23+)
 
 Before the first full heartbeat the EA posts one small diagnostic to `setup-ping` (a sibling of `heartbeat`,
 sequence 0, so the heartbeat sequence is untouched), through the same `connectorPostMinimalRouteAttempt` HTTP and

@@ -155,7 +155,7 @@ wheels = [
 
 [[package]]
 name = "finatic-mt-connector"
-version = "1.0.22"
+version = "1.0.23"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
