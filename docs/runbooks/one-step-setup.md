@@ -55,14 +55,35 @@ with `installer-core.ps1` on Windows, `setup-connector.sh` elsewhere), checks th
    a new chart on a symbol the terminal already holds history for (EURUSD* when present), never a
    hard-coded symbol: a chart for a symbol the broker lacks is dropped by the terminal and the EA never
    runs. Inputs are filled in.
-   DLL imports and algo trading are allowed **for this EA only** (MT5 `expertmode=5`, MT4 `flags=279`).
-   A rerun replaces the earlier connector chart instead of adding a second one.
-5. Switches the Algo Trading button on (`[Experts] Enabled=1`). The terminal-wide
-   "Allow DLL imports" option and the WebRequest allow-list are not touched.
-6. Starts the terminal again and waits for the EA's start line (`transport=direct`: it talks to the
-   ingest URL through WinINet, no WebRequest allow-list needed). If MetaTrader logs "DLL loading is not
-   allowed" for the EA instead, the script tells the trader to tick "Allow DLL imports" in the EA's
-   Common tab, or to use the no-DLL build when the prop firm forbids DLLs.
+   DLL imports and algo trading are allowed **for this EA only** (MT5 `expertmode=5`, MT4 `flags=343`;
+   see [MetaTrader 4 differences](#metatrader-4-differences)). A rerun replaces the earlier connector chart
+   instead of adding a second one.
+5. Switches the Algo Trading (MT4: AutoTrading) button on. The terminal-wide "Allow DLL imports" option
+   and the WebRequest allow-list are not touched.
+6. Starts the terminal again and waits for the EA to start (MT5: its `transport=direct` log line; MT4:
+   `MQL4/Files/connector-start.txt`). `direct` means it talks to the ingest URL through WinINet, no
+   WebRequest allow-list needed. If DLL imports are refused instead, the setup **fails** (exit code 1,
+   `dll_blocked` ping) and tells the trader to run a new setup file or tick "Allow DLL imports" in the
+   EA's Common tab, or to use the no-DLL build when the prop firm forbids DLLs.
+
+## MetaTrader 4 differences
+
+Do not carry MT5 values over to MT4. Checked on MT4 build 1492 under Wine:
+
+- Chart `<expert>` `flags` bits: 4 = live trading, **64 = DLL imports**, 256 = import of external experts
+  (bit 16 is not DLL imports). Setup files before v1.0.26 wrote `279`, so MT4 refused the first
+  `wininet.dll` call and removed the EA.
+- There is no `config/common.ini`. The server the terminal used is the newest `history/<server>/symbols.raw`.
+- `config/experts.ini` is binary (4388 bytes, first 32-bit number 400); AutoTrading is the 32-bit number at
+  byte 36. The setup changes only that number, and leaves a missing or unrecognised file alone (it then asks
+  the trader to press AutoTrading). Setup files before v1.0.26 rewrote it as text, which lost the Expert
+  Advisor options and the WebRequest list.
+- Log files are held in memory for many minutes, so the EA writes `running` or `dll-blocked` to
+  `MQL4/Files/connector-start.txt` and the setup reads that. The log lines are a fallback for refusals only:
+  MT4 writes "Cannot call 'wininet.dll::...', DLL is not allowed", without the EA's name.
+
+**Repairing an install made before v1.0.26:** download a new setup file from the connect page and run it.
+MT4 removed the refused EA from its chart together with its settings, so the update file cannot repair it.
 
 ## Setup ping: seeing where a setup stopped
 
@@ -126,19 +147,20 @@ Update mode:
    `MT5ConnectorEANoDLL.ex5`, `MT4ConnectorEA.ex4` or `MT4ConnectorEANoDLL.ex4`. `-DataDirectory` / `--data-dir`
    limits it to one terminal.
 2. Keeps each terminal's build. The no-DLL file stays the no-DLL build. The standard file stays standard where a
-   chart carrying the EA allows DLL imports for it (MT5 `expertmode` bit 4, MT4 `flags` bit 16); a standard
+   chart carrying the EA allows DLL imports for it (MT5 `expertmode` bit 4, MT4 `flags` bit 64); a standard
    file without DLL permission, or without any chart, is a release before v1.0.7 (WebRequest, allow-list set), so
    it gets the no-DLL build under the same file name. That build behaves the same way and needs no new setting.
-   MT4 flag bit 16 follows the value the setup file writes (`flags=279`) and has not been checked on a real
-   MetaTrader 4 terminal.
+   Exception: an MT4 terminal with no no-DLL file, no chart allowing DLL imports and a refused
+   `wininet.dll` call in its logs (checked after MetaTrader is closed) is left unchanged, and the update
+   fails telling the trader to run a new setup file.
 3. Verifies the release (Windows: full `installer-core.ps1` verification; macOS/Linux: SHA-256 against
    `checksums.sha256`) and compares each EA file with the release file. A terminal that is already current
    is not touched and not restarted.
 4. Says that MetaTrader will be closed and started again, to close open manual work first, and that open
    positions and orders are not touched, then waits for Enter (not when run without a terminal or with `--yes`).
 5. Per terminal that needs it: closes MetaTrader gracefully (never forced), replaces only the EA file (the old file stays
-   as `.connector-backup`), and starts MetaTrader again if it was running. It waits for the EA's start line
-   and reports it. Charts, inputs, ini files and the account are never read or written.
+   as `.connector-backup`), and starts MetaTrader again if it was running. It waits for the EA to start
+   and reports it. Charts, inputs, ini files and the account are never written.
 
 A release without a no-DLL build leaves a terminal that needs it as it is.
 
@@ -167,7 +189,8 @@ RunnerToken; neither customer build does.
   trader installs that build first.
 - Logging in to the trading account (once; the terminal remembers it when "Save password" is ticked).
 - If the terminal does not save the password, the trader logs in again after the restart. The setup reads
-  `config/common.ini` (`Login` and `Server`, which MetaTrader writes after a login) and says so: either "last
+  `config/common.ini` (`Login` and `Server`, which MetaTrader writes after a login; MT4: the server under
+  `history/`) and says so: either "last
   logged in to server X and should sign in by itself", or "ACTION NEEDED: log in to your account now". It is a
   hint, not proof (the saved password is encrypted); the Connect page tells the trader to log in first as well.
 - macOS/Linux: one Terminal command (browsers do not mark downloaded scripts executable).
@@ -188,4 +211,5 @@ RunnerToken; neither customer build does.
   (Windows PowerShell 5.1 and PowerShell 7 on Windows CI).
 - Live check: MT5 build 6411 under Wine with a demo account and staging ingest. With the terminal-wide
   DLL option off and no allow-list entry, the setup script closed the running terminal, attached the
-  EA, restarted it, the EA logged `transport=direct` and the connector reached `LIVE_DATA`.
+  EA, restarted it, the EA logged `transport=direct` and the connector reached `LIVE_DATA`. MT4 build 1492:
+  fresh install, repair of a `flags=279` install and the update all reached `LIVE_DATA` or reported running.

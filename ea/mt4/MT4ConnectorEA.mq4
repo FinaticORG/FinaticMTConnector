@@ -235,6 +235,16 @@ bool connectorHostedValidateRuntime()
   }
 #endif
 
+// Tells the setup file how the EA started: MT4 holds its log lines in memory for many minutes.
+void connectorWriteStartState(string state)
+  {
+   int handle = FileOpen("connector-start.txt", FILE_WRITE | FILE_TXT | FILE_ANSI);
+   if(handle == INVALID_HANDLE)
+      return;
+   FileWriteString(handle, state);
+   FileClose(handle);
+  }
+
 int OnInit()
   {
    if(!connectorSequenceRecoveryParserSelfTest())
@@ -260,6 +270,12 @@ int OnInit()
    g_directHttp = true;
 #endif
 #endif
+   if(g_directHttp && !IsDllsAllowed())
+     {
+      connectorWriteStartState("dll-blocked");
+      Print("Connector cannot start: DLL imports are not allowed for this EA (\"Allow DLL imports\" in its Common tab).");
+      return(INIT_FAILED);
+     }
    g_ingestBaseUrl = connectorTrimBaseUrl(IngestUrl);
    g_webRequestAllowlistOrigin = connectorExtractWebRequestAllowlistOrigin(g_ingestBaseUrl);
    g_sequenceStateKey = legacySequencePrefix() + ConnectorId;
@@ -286,6 +302,7 @@ int OnInit()
    );
    if(!g_directHttp)
       connectorWarnIfIngestUrlUsesCustomPort();  // WebRequest-only limit
+   connectorWriteStartState("running");
    return(INIT_SUCCEEDED);
   }
 

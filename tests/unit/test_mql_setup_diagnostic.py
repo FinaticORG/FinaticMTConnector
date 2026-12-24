@@ -172,3 +172,17 @@ def test_diagnostic_is_wired_in_and_holds_no_secret(source: Path) -> None:
         assert "ConnectorSecret" not in body[name], name
         assert "ConnectorId" not in body[name], name
     assert "g_lastTransportError = lastErrorCode;" in text
+
+
+def test_mt4_tells_the_setup_file_how_it_started() -> None:
+    """MT4 buffers its logs for minutes, so the setup file reads this instead."""
+    source = MT4.read_text()
+    body = source[source.index("int OnInit()") : source.index("void OnDeinit")]
+    refused = body.index('connectorWriteStartState("dll-blocked")')
+    assert body.index("if(g_directHttp && !IsDllsAllowed())") < refused
+    assert refused < body.index("return(INIT_FAILED);", refused)
+    assert refused < body.index("connectorSendSetupDiagnostic(true)")
+    assert body.index('connectorWriteStartState("running")') > body.index(
+        "EventSetTimer"
+    )
+    assert 'FileOpen("connector-start.txt"' in source
