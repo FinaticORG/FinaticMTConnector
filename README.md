@@ -58,7 +58,7 @@ imports. See the [one-step setup runbook](docs/runbooks/one-step-setup.md).
 ## One-click update
 
 Each release also carries an update file, `update-connector.cmd` (Windows) and `update-connector.sh`
-(macOS and Linux). It holds no connector secret and no account data: it finds the terminals that have
+(macOS and Linux). The file holds no connector secret and no account data: it finds the terminals that have
 the connector, keeps each one's build (standard or no-DLL), verifies the release checksums, replaces only
 the EA file and restarts MetaTrader. Charts, inputs and open positions or orders are not touched. The
 update runs the setup script in update mode (`setup-connector.ps1 -Update`, `setup-connector.sh --update`).

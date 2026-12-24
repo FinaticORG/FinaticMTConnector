@@ -778,3 +778,73 @@ def test_login_hint_says_whether_the_terminal_will_log_in_by_itself(
     assert result.returncode == 0, result.stderr
     assert expected in result.stdout
     assert "5550321" not in result.stdout
+
+
+def test_fresh_mt4_returns_a_startup_file_instead_of_inventing_options(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "config").mkdir()
+    result = ps(f"Enable-ConnectorAlgoTrading '{tmp_path}' 'mt4' $true")
+    assert result.returncode == 0, result.stderr
+    startup = tmp_path / "config" / "connector-start.ini"
+    assert result.stdout.strip() == str(startup)
+    assert startup.read_bytes() == b"ExpertsTrades=true\r\n"
+    assert not (tmp_path / "config" / "experts.ini").exists()
+
+
+def test_mt5_start_only_counts_lines_written_after_the_baseline(
+    tmp_path: Path,
+) -> None:
+    logs = tmp_path / "MQL5" / "Logs"
+    logs.mkdir(parents=True)
+    line = "MT5 Connector v1.0.7: timer=15s signed=true transport=direct"
+    (logs / "20261214.log").write_bytes(utf16(line + "\n"))
+    result = ps(
+        "$names = Get-ConnectorNames 'mt5'\n"
+        f"$before = Get-ConnectorStartLines '{tmp_path}' $names\n"
+        "$before.Count\n"
+        "$script:polls = 0\n"
+        "function Start-Sleep { $script:polls++ ; if ($script:polls -eq 3) { "
+        f"[IO.File]::AppendAllText('{logs / '20261214.log'}', \"{line}`r`n\", "
+        "[Text.Encoding]::Unicode) } }\n"
+        f"Wait-ConnectorStarted '{tmp_path}' $names ([datetime]::MinValue) 0 $before\n"
+        "$script:polls"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["1", "running", "3"]
+
+
+def test_update_ping_is_signed_with_the_charts_settings(
+    tmp_path: Path, pings: PingServer
+) -> None:
+    data = mt5_data(tmp_path)
+    setup = f"$s = Read-ConnectorSetup '{setup_b64()}'\n"
+    result = ps(
+        setup + f"$null = Write-ConnectorChart '{data}' $s\n"
+        f"Send-ConnectorUpdatePing '{data}' 'mt5' 'v1.2.3' 'ok' 'updated'",
+        env={"CONNECTOR_SETUP_PING": "on", "CONNECTOR_PING_BASE": pings.base},
+    )
+    assert result.returncode == 0, result.stderr
+    [payload] = pings.payloads()
+    assert payload["installer_version"] == "1.2.3"
+    assert (payload["step"], payload["status"], payload["reason"]) == (
+        "waiting_login",
+        "ok",
+        "updated",
+    )
+
+
+def test_update_plan_marks_a_refused_mt4_install_broken(tmp_path: Path) -> None:
+    (tmp_path / "MQL4" / "Experts").mkdir(parents=True)
+    (tmp_path / "MQL4" / "Experts" / "MT4ConnectorEA.ex4").write_bytes(b"old")
+    (tmp_path / "MQL4" / "Logs").mkdir()
+    (tmp_path / "MQL4" / "Logs" / "20261214.log").write_bytes(
+        b"1\t10:50:51.553\tCannot call 'wininet.dll::InternetOpenW', "
+        b"DLL is not allowed\r\n"
+    )
+    result = ps(
+        "$hashes = @{ 'MT4ConnectorEANoDLL.ex4' = 'abc' }\n"
+        f"(Get-ConnectorUpdatePlan 'mt4' '{tmp_path}' $hashes).Status"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "broken"

@@ -19,6 +19,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from conftest import PingServer
 from test_setup_connector import (  # type: ignore[import-not-found]
     SECRET,
     TAG,
@@ -361,10 +362,75 @@ def test_mt4_install_whose_dll_import_was_refused_is_left_for_setup(
         b"DLL is not allowed\r\n"
     )
     before = tree(data)
-    result = run_update(home, base)
+    result = run_update(home, base, extra=())
     assert result.returncode == 1
+    # Said up front, and MetaTrader is neither promised an update nor closed.
+    assert "can't be repaired by the update" in result.stdout
     assert "download a new setup file" in result.stdout
+    assert "will be updated" not in result.stdout
+    assert "closed and started again" not in result.stdout
     assert tree(data) == before
+
+
+def test_mt4_refusal_only_in_the_eas_start_file_is_also_seen_up_front(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt4_data(home)
+    (data / "MQL4/Experts/MT4ConnectorEA.ex4").write_bytes(b"old")
+    (data / "MQL4/Files").mkdir()
+    (data / "MQL4/Files/connector-start.txt").write_text("dll-blocked")
+    before = tree(data)
+    result = run_update(home, base, extra=())
+    assert result.returncode == 1
+    assert "can't be repaired by the update" in result.stdout
+    assert tree(data) == before
+
+
+@pytest.mark.parametrize("platform", ["mt5", "mt4"])
+def test_update_reports_its_installer_version(
+    tmp_path: Path,
+    assets: tuple[str, Path],
+    pings: PingServer,
+    platform: str,
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    expert = (
+        f"<expert>\nname={platform.upper()}ConnectorEA\nexpertmode=5\nflags=343\n"
+        "<inputs>\nConnectorId=11111111-2222-3333-4444-555555555555\n"
+        f"ConnectorSecret={SECRET}\n"
+        "IngestUrl=https://ingest.example.test/v1/mt/connectors/abc\n"
+        "SecretVersion=4\n</inputs>\n</expert>\n"
+    )
+    if platform == "mt5":
+        data = mt5_data(home)
+        (data / "MQL5/Experts/MT5ConnectorEA.ex5").write_bytes(b"old")
+        (data / "MQL5/Profiles/Charts/Default/chart02.chr").write_bytes(
+            utf16(f"<chart>\n{expert}</chart>\n")
+        )
+    else:
+        data = mt4_data(home)
+        (data / "MQL4/Experts/MT4ConnectorEA.ex4").write_bytes(b"old")
+        (data / "profiles/default/chart02.CHR").write_bytes(
+            f"<chart>\n{expert}</chart>\n".replace("\n", "\r\n").encode()
+        )
+    env = {"CONNECTOR_PING_BASE": pings.base}
+    result = run_update(home, base, env_extra=env)
+    assert result.returncode == 0, result.stderr
+    [payload] = pings.payloads(platform=platform)
+    assert payload == {
+        "installer_version": TAG[1:],
+        "os": "macos" if sys.platform == "darwin" else "linux",
+        "reason": "updated_not_started",
+        "source": "installer",
+        "status": "ok",
+        "step": "waiting_login",
+    }
+    # Nothing new to install: nothing to report.
+    assert run_update(home, base, env_extra=env).returncode == 0
+    assert len(pings.received) == 1
 
 
 def test_a_release_without_the_no_dll_build_leaves_that_terminal_alone(
