@@ -100,9 +100,13 @@ binding errors are PowerShell's own errors. Keep the terminal stopped after any
 failure until hashes are checked. A failure is **not proof that rollback succeeded**
 if the filesystem itself prevented recovery; retain every backup for inspection.
 
-The installer checks exact, nonempty allowlisted assets, byte lengths, all ten
-manifest entries, source semantic versions, published/stable tag, and provenance
-against the GitHub tag's resolved commit. Checksums detect corruption; the manifest,
+The installer downloads only allowlisted files by their release download URLs and checks
+all ten manifest entries, source semantic versions, and the provenance tag and commit. It
+makes no GitHub API call (the anonymous limit of 60 an hour per address would stop traders
+behind a shared IP): the release build writes its own tag and commit into
+`installer-core.ps1` and `setup-connector.sh` (`scripts/release/update_file_stamp.ps1`),
+and the provenance commit of that tag must equal it. Naming another tag skips only that
+commit comparison. Checksums detect corruption; the manifest,
 provenance and tag all share GitHub/repository trust. They are **not** an independent
 signature, protection from a compromised publisher, or a stronger trust root.
 It follows GitHub's HTTPS asset-CDN redirects and does not collect a GitHub token.

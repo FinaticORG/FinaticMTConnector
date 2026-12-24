@@ -443,6 +443,7 @@ Copy-Item (Join-Path $repoRoot "scripts/install/update-connector.cmd") (Join-Pat
 Copy-Item (Join-Path $repoRoot "scripts/install/update-connector.sh") (Join-Path $distDirectory "update-connector.sh") -Force
 . (Join-Path $repoRoot "scripts/release/update_file_stamp.ps1")
 Set-UpdateFileTag -Directory $distDirectory -Tag $releaseTag
+Set-InstallerReleaseStamp -Directory $distDirectory -Tag $releaseTag -Commit $releaseCommit
 . (Join-Path $repoRoot "scripts/release/white_label_guards.ps1")
 Assert-WhiteLabelBundle -Directory $distDirectory
 

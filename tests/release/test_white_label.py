@@ -195,3 +195,28 @@ def test_release_stamps_the_tag_into_both_update_files(tmp_path: Path) -> None:
         check=False,
     )
     assert bad.returncode != 0
+
+
+def test_release_build_stamps_tag_and_commit_into_the_installers(tmp_path: Path) -> None:
+    shell = os.environ.get("CONNECTOR_TEST_POWERSHELL") or shutil.which("pwsh")
+    if not shell:
+        assert os.environ.get("CI") != "true", "PowerShell is required in CI"
+        pytest.skip("PowerShell not installed")
+    for name in ("installer-core.ps1", "setup-connector.sh"):
+        shutil.copy(ROOT / "scripts/install" / name, tmp_path / name)
+    stamp = ROOT / "scripts/release/update_file_stamp.ps1"
+    command = [
+        shell,
+        "-NoProfile",
+        "-Command",
+        f". '{stamp}'; Set-InstallerReleaseStamp -Directory '{tmp_path}' -Tag 'v1.2.3' -Commit '{'c' * 40}'",
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    for name in ("installer-core.ps1", "setup-connector.sh"):
+        text = (tmp_path / name).read_text(encoding="utf-8")
+        assert "'v1.2.3'" in text and f"'{'c' * 40}'" in text
+        assert "__CONNECTOR_RELEASE_" not in text
+    # A second stamp finds no placeholder and refuses.
+    again = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert again.returncode != 0
