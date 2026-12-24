@@ -10,7 +10,7 @@ MT5 = REF / "mt5/MT5ConnectorEA.mq5"
 MT4 = REF / "mt4/MT4ConnectorEA.mq4"
 
 COMMON = r"""
-#define CONNECTOR_VERSION "1.0.26"
+#define CONNECTOR_VERSION "1.0.27"
 #define CONNECTOR_DIAGNOSTIC_INTERVAL_SECONDS 60
 #define CONNECTOR_DIAGNOSTIC_MAX_ATTEMPTS 3
 #define TERMINAL_BUILD 1
@@ -89,7 +89,7 @@ def test_diagnostic_repeats_until_logged_in_then_stops(
         "build": 5430,
         "connected": True,
         "dll_allowed": True,
-        "ea_version": "1.0.26",
+        "ea_version": "1.0.27",
         "last_error": 4014,
         "logged_in": False,
         "source": "ea",
