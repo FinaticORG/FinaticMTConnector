@@ -319,7 +319,7 @@ def test_full_setup_restarts_the_terminal(
         )
     result = ps(
         f"$DataDirectory = '{data}'\n"
-        "function Install-ConnectorEa { 'installed' }\n"
+        "function Install-ConnectorEa($Tag, $Data, $Names, $BeforeInstall) { $null = & $BeforeInstall; 'installed' }\n"
         "function Stop-ConnectorTerminal { $false }\n"
         "function Wait-ConnectorStarted { 'running' }\n"
         "function Start-Process([string]$FilePath, [string]$WorkingDirectory, [string[]]$ArgumentList) {"
@@ -347,7 +347,7 @@ def full_setup(
     )
     return ps(
         f"$DataDirectory = '{data}'\n"
-        "function Install-ConnectorEa { 'installed' }\n"
+        "function Install-ConnectorEa($Tag, $Data, $Names, $BeforeInstall) { $null = & $BeforeInstall; 'installed' }\n"
         "function Stop-ConnectorTerminal { $false }\n"
         "function Wait-ConnectorStarted { 'running' }\n"
         "function Start-Process { }\n"
