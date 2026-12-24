@@ -720,7 +720,9 @@ def test_unchecksummed_provenance_changes_nothing(
     assert snapshot(data) == before
 
 
-@pytest.mark.parametrize("released_from, ok", [("a" * 40, True), ("b" * 40, False)])
+@pytest.mark.parametrize(
+    ("released_from", "ok"), [("a" * 40, True), ("b" * 40, False)]
+)
 def test_released_script_checks_its_own_commit_without_the_github_api(
     tmp_path: Path, assets: tuple[str, Path], released_from: str, ok: bool
 ) -> None:
