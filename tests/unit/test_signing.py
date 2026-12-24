@@ -103,3 +103,13 @@ def test_connector_version_tampering_invalidates_signature() -> None:
     tampered = {**signable, "connector_version": "1.0.3"}
 
     assert not verify_payload_signature("secret", tampered, signature)
+
+
+def test_canonical_body_escapes_non_ascii_and_sorts_keys() -> None:
+    from finatic_mt_connector.security.signing import compute_canonical_body
+
+    payload = {"sequence": 7, "payload": {"name": "Zürich 東京 🚀"}}
+
+    assert compute_canonical_body(payload) == (
+        b'{"payload":{"name":"Z\\u00fcrich \\u6771\\u4eac \\ud83d\\ude80"},"sequence":7}'
+    )
