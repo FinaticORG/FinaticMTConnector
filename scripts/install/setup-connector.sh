@@ -727,13 +727,8 @@ ping_setup found_terminal ok
 
 find_install_dir "$DATA" "$PREFIX"
 
-# ---- 3. Close MetaTrader (close_terminal, defined above) ----------------------------------------
-STEP=closed_terminal
-close_terminal || true
-ping_setup closed_terminal ok
-
 STEP=installed_ea
-# ---- 4. Download and verify the EA ------------------------------------------------------------
+# ---- 3. Download and verify the EA ------------------------------------------------------------
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/connector-setup.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 fetch() { download "$1" "$2" || fail_code download_failed "download failed ($1). Check your internet connection and try again."; }
@@ -745,6 +740,13 @@ expected="$(sed -n "s/^\([0-9a-f]\{64\}\)  $EA_FILE\$/\1/p" "$WORK/checksums.sha
 [ "$(printf '%s\n' "$expected" | grep -c .)" = 1 ] || fail_code checksum_mismatch "the release checksum list has no single entry for the EA."
 actual="$( (sha256sum "$WORK/$EA_FILE" 2>/dev/null || shasum -a 256 "$WORK/$EA_FILE") | cut -d' ' -f1)"
 [ "$actual" = "$expected" ] || fail_code checksum_mismatch "the downloaded EA failed its checksum. Nothing was changed."
+
+# ---- 4. Close MetaTrader (close_terminal, defined above) ----------------------------------------
+# Only after the download is verified: a failed download leaves the running terminal alone.
+STEP=closed_terminal
+close_terminal || true
+ping_setup closed_terminal ok
+STEP=installed_ea
 
 EXPERTS="$DATA/$MQL/Experts"
 TARGET="$EXPERTS/$EA_FILE"

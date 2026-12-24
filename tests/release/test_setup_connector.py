@@ -289,6 +289,30 @@ def test_checksum_mismatch_changes_nothing(
     assert snapshot(data) == before
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+def test_failed_download_leaves_the_running_terminal_alone(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    base, directory = assets
+    home = tmp_path / "home"
+    mt5_data(home)
+    (directory / "MT5ConnectorEA.ex5").write_bytes(b"tampered")
+    terminal = subprocess.Popen(
+        ["terminal64.exe", "60"],
+        executable=shutil.which("sleep"),
+        env={"WINEPREFIX": str(home / ".mt5")},
+    )
+    try:
+        result = run(home, base)
+        assert result.returncode == 1
+        assert "checksum" in result.stderr
+        assert "Closing" not in result.stdout
+        assert terminal.poll() is None
+    finally:
+        terminal.kill()
+        terminal.wait()
+
+
 @pytest.mark.parametrize(
     "setup",
     [

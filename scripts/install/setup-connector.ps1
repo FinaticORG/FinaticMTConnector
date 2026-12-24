@@ -489,12 +489,13 @@ function Install-ConnectorEaFile([string]$Stage, [hashtable]$Hashes, [string]$Ex
 }
 
 # Downloads the release through the verified installer core and puts the EA in place (keeps a backup of a different EA file).
-function Install-ConnectorEa([string]$Tag, [string]$Data, [hashtable]$Names) {
+function Install-ConnectorEa([string]$Tag, [string]$Data, [hashtable]$Names, [scriptblock]$BeforeInstall) {
   $null = Assert-ConnectorTag $Tag
   $experts = [IO.Path]::Combine($Data, $Names.Mql, 'Experts')
   $stage = New-ConnectorPrivateStage
   try {
     $hashes = Get-ConnectorRelease $Tag $stage
+    if ($BeforeInstall) { $null = & $BeforeInstall }
     return Install-ConnectorEaFile $stage $hashes $experts $Names.File $Names.File
   } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
@@ -789,13 +790,16 @@ function Invoke-ConnectorSetup {
   if (-not (Test-Path -LiteralPath ([IO.Path]::Combine($data, $names.Mql, 'Experts')))) { throw "Not a $($names.App) data folder." }
   Write-Host "$($names.App) data folder: $data"
   Send-ConnectorSetupPing 'found_terminal' 'ok'
-  $script:SetupStep = 'closed_terminal'
+  $script:SetupStep = 'installed_ea'
   $install = Get-ConnectorInstallDirectory $data $names.Exe
   $installPath = if ($install) { $install.Path } else { '' }
-  $null = Stop-ConnectorTerminal $installPath $names
-  Send-ConnectorSetupPing 'closed_terminal' 'ok'
-  $script:SetupStep = 'installed_ea'
-  $result = Install-ConnectorEa $tag $data $names
+  # Close only after the download is verified: a failed download leaves the running terminal alone.
+  $result = Install-ConnectorEa $tag $data $names {
+    $script:SetupStep = 'closed_terminal'
+    $null = Stop-ConnectorTerminal $installPath $names
+    Send-ConnectorSetupPing 'closed_terminal' 'ok'
+    $script:SetupStep = 'installed_ea'
+  }
   if ($result -eq 'current') { Write-Host "EA already up to date ($tag)." } else { Write-Host "Installed the EA ($tag)." }
   Send-ConnectorSetupPing 'installed_ea' 'ok'
   $script:SetupStep = 'attached_chart'
