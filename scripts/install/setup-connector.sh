@@ -331,7 +331,7 @@ pick_chart_symbol() { # data folder -> symbol name
       [ -d "$dir" ] && list="$(ls "$dir" 2>/dev/null)"
     else
       dir="$(pick_dir "$1/history/$server" "$1/History/$server")"
-      [ -d "$dir" ] && list="$(ls "$dir" 2>/dev/null | sed -n 's/^\(.*[^0-9]\)\(1\|5\|15\|30\|60\|240\|1440\|10080\|43200\)\.hst$/\1/p' | sort -u)"
+      [ -d "$dir" ] && list="$(ls "$dir" 2>/dev/null | sed -nE 's/^(.*[^0-9])(1|5|15|30|60|240|1440|10080|43200)\.hst$/\1/p' | sort -u)"
     fi
   fi
   sym="$(printf '%s\n' "$list" | grep -E '^EURUSD' | head -n1 || true)"
