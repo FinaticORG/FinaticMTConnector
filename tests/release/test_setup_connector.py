@@ -128,6 +128,7 @@ def run(
     setup_file: Path | None = None,
     extra: tuple[str, ...] = (),
     ping_base: str | None = None,
+    script: Path = SCRIPT,
 ) -> subprocess.CompletedProcess[str]:
     config = {
         "platform": platform,
@@ -160,7 +161,7 @@ def run(
             "/bin/bash"
             if sys.platform == "darwin"
             else "bash",  # macOS: the stock bash 3.2
-            str(SCRIPT),
+            str(script),
             "--no-restart",
             "--yes",
             *extra,
@@ -717,6 +718,31 @@ def test_unchecksummed_provenance_changes_nothing(
     assert result.returncode == 1
     assert "provenance" in result.stderr
     assert snapshot(data) == before
+
+
+@pytest.mark.parametrize(
+    ("released_from", "ok"), [("a" * 40, True), ("b" * 40, False)]
+)
+def test_released_script_checks_its_own_commit_without_the_github_api(
+    tmp_path: Path, assets: tuple[str, Path], released_from: str, ok: bool
+) -> None:
+    """The release build stamps tag and commit: no api.github.com call (anonymous rate limit)."""
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt5_data(home)
+    released = tmp_path / "setup-connector.sh"
+    released.write_text(
+        SCRIPT.read_text()
+        .replace("__CONNECTOR_RELEASE_TAG__", TAG)
+        .replace("__CONNECTOR_RELEASE_COMMIT__", released_from)
+    )
+    before = snapshot(data)
+    result = run(home, base, script=released)
+    assert (result.returncode == 0) is ok, result.stderr
+    if not ok:
+        assert "does not match the release tag" in result.stderr
+        assert snapshot(data) == before
+    assert "api.github.com" not in released.read_text()
 
 
 def test_asset_base_from_the_environment_is_not_trusted(

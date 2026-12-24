@@ -31,19 +31,8 @@ function Save-Failure($Record) {
     message = $Record.Exception.Message
   }
 }
-function global:Invoke-RestMethod {
-  param($Uri, $Headers, $TimeoutSec, $ErrorAction)
-  if ($Uri -cmatch '^https://api.github.com/repos/FinaticORG/FinaticMTConnector/releases/tags/(v[0-9.]+)$') {
-    return Get-Content -LiteralPath (Join-Path $global:FixtureDirectory ($Matches[1] + '/release.json')) -Raw | ConvertFrom-Json
-  }
-  if ($Uri -cmatch '^https://api.github.com/repos/FinaticORG/FinaticMTConnector/git/ref/tags/(v[0-9.]+)$') {
-    return Get-Content -LiteralPath (Join-Path $global:FixtureDirectory ($Matches[1] + '/ref.json')) -Raw | ConvertFrom-Json
-  }
-  if ($Uri -cmatch '^https://api.github.com/repos/FinaticORG/FinaticMTConnector/git/tags/[a-f0-9]{40}$') {
-    return @{ object = @{ type = 'commit'; sha = ('a' * 40) } }
-  }
-  throw 'Unexpected network operation in offline fixture.'
-}
+# The installer must not call the GitHub API (anonymous rate limit): any such call fails the run.
+function global:Invoke-RestMethod { throw 'Unexpected GitHub API call.' }
 function global:Invoke-WebRequest {
   param($Uri, $OutFile, $TimeoutSec, [switch]$UseBasicParsing, $ErrorAction)
   if ($Uri -cnotmatch '^https://github.com/FinaticORG/FinaticMTConnector/releases/download/(v[0-9.]+)/([A-Za-z0-9.-]+)$') {
@@ -109,12 +98,20 @@ function global:Get-FileHash {
   return $value
 }
 $repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+# Run the scripts as a v1.0.5 release ships them: stamped with that release's tag and commit.
+$released = Join-Path $FixtureDirectory 'released-scripts'
+$null = [IO.Directory]::CreateDirectory($released)
+foreach ($name in @('install-ea.ps1', 'installer-core.ps1', 'setup-connector.sh')) {
+  [IO.File]::Copy((Join-Path $repo "scripts/install/$name"), (Join-Path $released $name), $true)
+}
+. (Join-Path $repo 'scripts/release/update_file_stamp.ps1')
+Set-InstallerReleaseStamp -Directory $released -Tag 'v1.0.5' -Commit ('a' * 40)
 $params = @{ ReleaseTag = $ReleaseTag; Platform = $Platform; TerminalDataDirectory = $DataDirectory; InstalledReleaseTag = $InstalledReleaseTag; AllowDowngrade = $AllowDowngrade; TerminalStopped = (-not $NoConfirmation) }
 try {
   if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     # Real customer entrypoint, with only network/process/hash boundaries mocked.
     $global:LASTEXITCODE = 0
-    & (Join-Path $repo 'scripts/install/install-ea.ps1') @params
+    & (Join-Path $released 'install-ea.ps1') @params
     if ($LASTEXITCODE -ne 0) {
       # Fixture data is synthetic; expose the boundary reason only in this harness.
       if ($Error.Count -gt 0) { Save-Failure $Error[0]; [Console]::Error.WriteLine($Error[0].Exception.Message) }
@@ -122,7 +119,7 @@ try {
     }
   } else {
     # Supplemental core coverage, NOT Windows/entrypoint acceptance evidence.
-    . (Join-Path $repo 'scripts/install/installer-core.ps1')
+    . (Join-Path $released 'installer-core.ps1')
     function Assert-ConnectorWindows([string]$Root) {
       if (-not [IO.Path]::IsPathRooted($Root) -or $Root.Contains('..')) { throw 'Absolute path required.' }
     }

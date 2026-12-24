@@ -57,8 +57,6 @@ def bundle(root: Path, tag: str = "v1.0.5", fault: str = "") -> Path:
         lines[0] = lines[0].replace(ASSETS[0], "../escape.ex4")
     if fault == "missing-manifest":
         lines.pop()
-    if fault == "extra-manifest":
-        lines.append(f"{'0' * 64}  extra.exe")
     (directory / "checksums.sha256").write_bytes(
         ("\n".join(lines) + "\n").encode()
     )
@@ -66,42 +64,6 @@ def bundle(root: Path, tag: str = "v1.0.5", fault: str = "") -> Path:
         (directory / ASSETS[0]).write_bytes(
             b"x" * (directory / ASSETS[0]).stat().st_size
         )
-    assets = [
-        {
-            "name": name,
-            "size": (directory / name).stat().st_size,
-            "browser_download_url": (
-                "https://github.com/FinaticORG/FinaticMTConnector/"
-                f"releases/download/{tag}/{name}"
-            ),
-        }
-        for name in (*names, "checksums.sha256")
-    ]
-    if fault == "duplicate-asset":
-        assets[-1] = assets[0]
-    if fault == "missing-asset":
-        assets.pop()
-    if fault == "unsafe-asset":
-        assets[0]["name"] = "../escape.ex4"
-    if fault == "url":
-        assets[0]["browser_download_url"] = "https://example.invalid/evil"
-    if fault == "empty":
-        assets[0]["size"] = 0
-    if fault == "truncated":
-        assets[0]["size"] = int(assets[0]["size"]) + 1
-    (directory / "release.json").write_text(
-        json.dumps(
-            {
-                "tag_name": tag,
-                "draft": fault == "draft",
-                "prerelease": fault == "prerelease",
-                "assets": assets,
-            }
-        )
-    )
-    (directory / "ref.json").write_text(
-        json.dumps({"object": {"type": "commit", "sha": "a" * 40}})
-    )
     return directory
 
 
@@ -249,20 +211,11 @@ def test_install_noop_update_and_explicit_rollback(
 # Guard anchors must remain unique; no production hooks or diagnostics are added.
 RELEASE_GUARDS = {
     "hash": "throw 'Checksum mismatch.'",
-    "provenance": "throw 'Release provenance mismatch.'",
+    "provenance": "throw 'Release provenance commit mismatch.'",
     "duplicate-provenance": "throw 'Release provenance mismatch.'",
     "duplicate-manifest": "throw 'Invalid checksum asset.'",
     "unsafe-manifest": "throw 'Invalid checksum manifest.'",
     "missing-manifest": "throw 'Incomplete checksum manifest.'",
-    "extra-manifest": "throw 'Invalid checksum asset.'",
-    "duplicate-asset": "throw 'Invalid release asset.'",
-    "missing-asset": "throw 'Unexpected release asset set.'",
-    "unsafe-asset": "throw 'Invalid release asset.'",
-    "url": "throw 'Noncanonical asset URL.'",
-    "empty": "throw 'Invalid release asset.'",
-    "truncated": "throw 'Incomplete download.'",
-    "draft": "throw 'Only published stable releases allowed.'",
-    "prerelease": "throw 'Only published stable releases allowed.'",
 }
 BOUNDARY_GUARDS = {
     "interrupt": "throw 'Synthetic interrupted download.'",

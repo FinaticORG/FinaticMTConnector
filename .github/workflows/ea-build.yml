@@ -498,6 +498,7 @@ jobs:
           Copy-Item "scripts/install/update-connector.sh" "$distDirectory\update-connector.sh"
           . "scripts/release/update_file_stamp.ps1"
           Set-UpdateFileTag -Directory $distDirectory -Tag "${{ steps.release-tag.outputs.release_tag }}"
+          Set-InstallerReleaseStamp -Directory $distDirectory -Tag "${{ steps.release-tag.outputs.release_tag }}" -Commit "$(git rev-parse HEAD)"
           . "scripts/release/white_label_guards.ps1"
           Assert-WhiteLabelBundle -Directory $distDirectory
 

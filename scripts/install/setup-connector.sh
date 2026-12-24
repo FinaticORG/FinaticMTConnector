@@ -62,6 +62,10 @@ fail_code() { # REASON MESSAGE...
 }
 fail() { fail_code "${FAIL_REASON:-$(step_fail_reason)}" "$@"; }
 
+# The release build writes its own tag and commit here (release_stamp.ps1).
+STAMPED_TAG='__CONNECTOR_RELEASE_TAG__'
+STAMPED_COMMIT='__CONNECTOR_RELEASE_COMMIT__'
+
 # ---- 1. Settings -----------------------------------------------------------------------------
 TAG="${CONNECTOR_RELEASE_TAG:-}"
 printf '%s' "$TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || fail "invalid release tag."
@@ -564,9 +568,10 @@ EOF
 file_sha() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
 release_sha() { sed -n "s/^\([0-9a-f]\{64\}\)  $1\$/\1/p" "$WORK/checksums.sha256" | head -n1; }
 
-# The release must say it is this tag, built from the commit GitHub has under that tag (as the Windows installer checks).
+# The release must say it is this tag, built from the commit this script was released from (as the Windows installer
+# checks). No GitHub API: its anonymous limit (60 an hour per address) stops traders behind a shared IP.
 verify_provenance() {
-  local want got line commit resolved FAIL_REASON=provenance_failed
+  local want got line commit FAIL_REASON=provenance_failed
   fetch build-provenance.txt "$WORK/build-provenance.txt"
   tr -d '\r' < "$WORK/build-provenance.txt" > "$WORK/build-provenance.lf"
   want="$(release_sha build-provenance.txt)"
@@ -577,10 +582,8 @@ verify_provenance() {
   [ "$(grep -c '^commit_sha=' "$WORK/build-provenance.lf")" = 1 ] || fail "the release provenance has no single commit. Nothing was changed."
   line="$(grep '^commit_sha=' "$WORK/build-provenance.lf")"; commit="${line#commit_sha=}"
   printf '%s' "$commit" | grep -Eq '^[0-9a-f]{40}$' || fail "the release provenance commit is malformed. Nothing was changed."
-  [ "$LOOPBACK" = 1 ] && return 0
-  resolved="$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 2 --max-time 60 -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/$REPO/commits/$TAG" 2>/dev/null | tr -d '[:space:]')" \
-    || fail "could not confirm the release commit with GitHub. Check your internet connection and try again."
-  [ "$resolved" = "$commit" ] || fail "the release provenance does not match the release tag. Nothing was changed."
+  [ "$TAG" != "$STAMPED_TAG" ] || [ "$commit" = "$STAMPED_COMMIT" ] \
+    || fail "the release provenance does not match the release tag. Nothing was changed."
 }
 
 # One tab-separated line per installed connector file: platform prefix data file asset build status.

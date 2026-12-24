@@ -100,6 +100,14 @@ use it); only a loopback http address in `CONNECTOR_PING_BASE` may replace the i
 The EA adds one more report of its own, a diagnostic before its first full heartbeat (see
 `docs/ea-charter.md`, "Setup diagnostic").
 
+## No GitHub API calls
+
+The setup and update scripts only download release files (`github.com/.../releases/download/<tag>/...`), never
+`api.github.com`, whose anonymous limit (60 an hour per address) stopped traders behind a shared IP. The release
+build writes its tag and commit into `setup-connector.sh` and `installer-core.ps1`, and the release's
+`build-provenance.txt` must name that commit. A checkout holds placeholders, so only released copies check the commit.
+This takes effect from the first release built with it; the release pinned on the connect page must be bumped.
+
 ## Update
 
 The update file (`update-connector.cmd` for Windows, `update-connector.sh` for macOS and Linux, release
