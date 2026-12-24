@@ -14,7 +14,9 @@
 #   CONNECTOR_RELEASE_TAG  release to update to
 # It finds every terminal that has the connector EA, keeps each one's build (standard or no-DLL), verifies the
 # release checksums, replaces only the EA file, and restarts the terminals it had to close. Charts, inputs
-# and account data are not read or changed. Open positions and orders are never touched.
+# and account data are never changed, and open positions and orders are never touched. It reads the connector
+# settings from the connector's own chart only to sign the same setup ping the setup sends (the new installer
+# version); the secret is never printed or sent.
 [CmdletBinding()]
 param(
   [string]$DataDirectory = '',
@@ -37,11 +39,18 @@ function Read-ConnectorSetup([string]$Encoded) {
     secret_version = [string]$raw.secret_version
   }
   if ($setup.platform -cnotin @('mt4', 'mt5')) { throw 'Unknown platform in the settings.' }
-  if ($setup.ingest_url -cnotmatch '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._~/%-]*$') { throw 'Invalid ingest URL in the settings.' }
-  if ($setup.connector_id -cnotmatch '^[A-Za-z0-9-]{8,64}$') { throw 'Invalid connector id in the settings.' }
-  if ($setup.connector_secret -cnotmatch '^[A-Za-z0-9_=+/.-]{16,256}$') { throw 'Invalid connector secret in the settings.' }
-  if ($setup.secret_version -cnotmatch '^[0-9]{1,6}$') { throw 'Invalid secret version in the settings.' }
+  $problem = Get-ConnectorSettingsProblem $setup
+  if ($problem) { throw "Invalid $problem in the settings." }
   return $setup
+}
+
+# The first setting that is not well formed, or $null.
+function Get-ConnectorSettingsProblem([hashtable]$Setup) {
+  if ($Setup.ingest_url -cnotmatch '^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9._~/%-]*$') { return 'ingest URL' }
+  if ($Setup.connector_id -cnotmatch '^[A-Za-z0-9-]{8,64}$') { return 'connector id' }
+  if ($Setup.connector_secret -cnotmatch '^[A-Za-z0-9_=+/.-]{16,256}$') { return 'connector secret' }
+  if ($Setup.secret_version -cnotmatch '^[0-9]{1,6}$') { return 'secret version' }
+  return $null
 }
 
 # ---- Setup ping: a signed progress report (step, ok/fail, a short reason code, installer version, OS; never the
@@ -348,20 +357,65 @@ function Get-ConnectorExpertBlock([hashtable]$Setup) {
   return @('<expert>', "name=$($names.Ea)", 'flags=343', 'window_num=0') + $inputs + @('</expert>')
 }
 
+# The profile the terminal last used and its chart folder.
+function Get-ConnectorChartProfile([string]$Data, [string]$Platform) {
+  if ($Platform -eq 'mt5') {
+    $name = Get-ConnectorIniValue ([IO.Path]::Combine($Data, 'config', 'common.ini')) 'Charts' 'ProfileLast'
+    if (-not $name) { $name = 'Default' }
+    return @{ Name = $name; Directory = [IO.Path]::Combine($Data, 'MQL5', 'Profiles', 'Charts', $name) }
+  }
+  $last = [IO.Path]::Combine($Data, 'profiles', 'lastprofile.ini')
+  $name = if (Test-Path -LiteralPath $last) { ([IO.File]::ReadAllLines($last) | Select-Object -First 1) } else { '' }
+  if (-not $name) { $name = 'default' }
+  return @{ Name = $name; Directory = [IO.Path]::Combine($Data, 'profiles', $name) }
+}
+
+# The connector settings of the terminal's own connector chart (to sign the update's setup ping), or $null.
+# Never printed.
+function Get-ConnectorChartSettings([string]$Data, [string]$Platform) {
+  $names = Get-ConnectorNames $Platform
+  $dir = (Get-ConnectorChartProfile $Data $Platform).Directory
+  foreach ($chart in @(Get-ChildItem -LiteralPath $dir -Filter '*.chr' -File -Force -ErrorAction SilentlyContinue | Sort-Object Name)) {
+    try { $text = (Read-ConnectorText $chart.FullName).Text } catch { continue }
+    $values = $null; $mine = $false
+    foreach ($line in ($text -split "`r?`n")) {
+      if ($line -ceq '<expert>') { $values = @{}; $mine = $false; continue }
+      if ($null -eq $values) { continue }
+      if ($line -ceq '</expert>') {
+        if ($mine) {
+          $setup = @{
+            platform = $Platform; ingest_url = [string]$values['IngestUrl']; connector_id = [string]$values['ConnectorId']
+            connector_secret = [string]$values['ConnectorSecret']; secret_version = [string]$values['SecretVersion']
+          }
+          if (Get-ConnectorSettingsProblem $setup) { return $null }
+          return $setup
+        }
+        $values = $null; continue
+      }
+      if ($line -ceq "name=$($names.Ea)" -or $line -ceq "name=$($names.Ea)NoDLL") { $mine = $true; continue }
+      $pair = $line.Split('=', 2)
+      if ($pair.Count -eq 2) { $values[$pair[0]] = $pair[1] }
+    }
+  }
+  return $null
+}
+
+# The update reports the installer version it just installed the same way the setup does.
+function Send-ConnectorUpdatePing([string]$Data, [string]$Platform, [string]$Tag, [string]$Status, [string]$Reason) {
+  try {
+    $setup = Get-ConnectorChartSettings $Data $Platform
+    if (-not $setup) { return }
+    Initialize-ConnectorSetupPing $setup $Tag
+    Send-ConnectorSetupPing 'waiting_login' $Status $Reason
+  } catch { } finally { $script:SetupPing = $null }
+}
+
 # Attaches the EA to a chart of the terminal's last profile. The terminal must be closed: it rewrites
 # its profile on exit. A rerun replaces the earlier chart instead of adding a second EA.
 function Write-ConnectorChart([string]$Data, [hashtable]$Setup) {
   $names = Get-ConnectorNames $Setup.platform
-  if ($Setup.platform -eq 'mt5') {
-    $profileName = Get-ConnectorIniValue ([IO.Path]::Combine($Data, 'config', 'common.ini')) 'Charts' 'ProfileLast'
-    if (-not $profileName) { $profileName = 'Default' }
-    $dir = [IO.Path]::Combine($Data, 'MQL5', 'Profiles', 'Charts', $profileName)
-  } else {
-    $last = [IO.Path]::Combine($Data, 'profiles', 'lastprofile.ini')
-    $profileName = if (Test-Path -LiteralPath $last) { ([IO.File]::ReadAllLines($last) | Select-Object -First 1) } else { '' }
-    if (-not $profileName) { $profileName = 'default' }
-    $dir = [IO.Path]::Combine($Data, 'profiles', $profileName)
-  }
+  $chartProfile = Get-ConnectorChartProfile $Data $Setup.platform
+  $profileName = $chartProfile.Name; $dir = $chartProfile.Directory
   $null = [IO.Directory]::CreateDirectory($dir)
   $template = $null
   foreach ($chart in @(Get-ChildItem -LiteralPath $dir -Filter '*.chr' -File -Force | Sort-Object Name)) {
@@ -408,24 +462,46 @@ function Write-ConnectorChart([string]$Data, [hashtable]$Setup) {
 
 # MT4's experts.ini is a binary file (400 as a 32-bit number first, 4388 bytes). AutoTrading is the number at
 # byte 36. Never rewrite it as text: that loses the trader's Expert Advisor options and WebRequest list.
-function Enable-ConnectorMt4AutoTrading([string]$Path) {
-  if (-not (Test-Path -LiteralPath $Path)) { return $false }
+function Read-ConnectorMt4Options([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path)) { return $null }
   $bytes = [IO.File]::ReadAllBytes($Path)
-  if ($bytes.Length -ne 4388 -or [BitConverter]::ToInt32($bytes, 0) -ne 400) { return $false }
+  if ($bytes.Length -ne 4388 -or [BitConverter]::ToInt32($bytes, 0) -ne 400) { return $null }
+  return , $bytes
+}
+
+function Test-ConnectorMt4AutoTrading([string]$Path) {
+  $bytes = Read-ConnectorMt4Options $Path
+  return ($null -ne $bytes -and [BitConverter]::ToInt32($bytes, 36) -eq 1)
+}
+
+function Enable-ConnectorMt4AutoTrading([string]$Path) {
+  $bytes = Read-ConnectorMt4Options $Path
+  if ($null -eq $bytes) { return $false }
   [BitConverter]::GetBytes([int]1).CopyTo($bytes, 36)
   [IO.File]::WriteAllBytes($Path, $bytes)
   return $true
 }
 
-function Enable-ConnectorAlgoTrading([string]$Data, [string]$Platform) {
+$script:AutoTradingHint = 'To place orders through the connector, also turn AutoTrading on in MetaTrader 4 (the toolbar button).'
+
+# An MT4 that never saved its Expert Advisor options has no experts.ini. We do not make that binary file up:
+# MetaTrader writes it, with its own defaults, when it starts with MetaQuotes' startup setting ExpertsTrades=true.
+# With -CanStart (we start the terminal next) returns the startup file to pass to it, else $null.
+function Enable-ConnectorAlgoTrading([string]$Data, [string]$Platform, [bool]$CanStart = $false) {
   if ($Platform -eq 'mt5') {
     $common = [IO.Path]::Combine($Data, 'config', 'common.ini')
     if (Test-Path -LiteralPath $common) { Set-ConnectorIniValue $common 'Experts' 'Enabled' '1' $true }
-  } else {
-    if (-not (Enable-ConnectorMt4AutoTrading ([IO.Path]::Combine($Data, 'config', 'experts.ini')))) {
-      Write-Host 'To place orders through the connector, also turn AutoTrading on in MetaTrader 4 (the toolbar button).'
-    }
+    return $null
   }
+  $options = [IO.Path]::Combine($Data, 'config', 'experts.ini')
+  if (Enable-ConnectorMt4AutoTrading $options) { return $null }
+  if ($CanStart -and -not (Test-Path -LiteralPath $options) -and (Test-Path -LiteralPath ([IO.Path]::Combine($Data, 'config')))) {
+    $startup = [IO.Path]::Combine($Data, 'config', 'connector-start.ini')
+    [IO.File]::WriteAllText($startup, "ExpertsTrades=true`r`n")
+    return $startup
+  }
+  Write-Host $script:AutoTradingHint
+  return $null
 }
 
 function Get-ConnectorTerminalProcesses([string]$InstallPath, [string]$Exe) {
@@ -560,8 +636,19 @@ function Get-ConnectorStartStatePath([string]$Data, [hashtable]$Names) {
   return [IO.Path]::Combine($Data, $Names.Mql, 'Files', 'connector-start.txt')
 }
 
-function Wait-ConnectorStarted([string]$Data, [hashtable]$Names, [datetime]$Since, [int]$DllRefusalsBefore = 0) {
-  $logs = [IO.Path]::Combine($Data, $Names.Mql, 'Logs')
+# The newest MQL log and the number of EA start lines in it: the log is the day's, so it holds earlier runs too.
+function Get-ConnectorStartLines([string]$Data, [hashtable]$Names) {
+  $log = Get-ChildItem -LiteralPath ([IO.Path]::Combine($Data, $Names.Mql, 'Logs')) -Filter '*.log' -File -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  if (-not $log) { return @{ Path = ''; Count = 0; Time = [datetime]::MinValue } }
+  try { $text = (Read-ConnectorText $log.FullName).Text } catch { $text = '' }
+  $count = @($text -split "`r?`n" | Where-Object { $_ -match 'Connector v.*transport=' }).Count
+  return @{ Path = $log.FullName; Count = $count; Time = $log.LastWriteTime }
+}
+
+# Waits up to 2 minutes for the EA to start: the file it writes, or (MT5, fallback) a new start line in the MQL log.
+# Before starting the terminal, remove the file and take both counts.
+function Wait-ConnectorStarted([string]$Data, [hashtable]$Names, [datetime]$Since, [int]$DllRefusalsBefore = 0, [hashtable]$StartLinesBefore = $null) {
   $deadline = (Get-Date).AddSeconds(120)
   while ((Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 2
@@ -571,11 +658,10 @@ function Wait-ConnectorStarted([string]$Data, [hashtable]$Names, [datetime]$Sinc
     if ((Get-ConnectorDllRefusals $Data $Names) -gt $DllRefusalsBefore) { return 'dll-blocked' }
     # An MT4 start line in the log can be an earlier run's, written out late: only the file counts there.
     if ($Names.Mql -eq 'MQL4') { continue }
-    $log = Get-ChildItem -LiteralPath $logs -Filter '*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (-not $log -or $log.LastWriteTime -lt $Since) { continue }
-    try { $text = (Read-ConnectorText $log.FullName).Text } catch { continue }
-    $line = @($text -split "`r?`n" | Where-Object { $_ -match 'Connector v' }) | Select-Object -Last 1
-    if ($line -match 'transport=') { return 'running' }
+    $now = Get-ConnectorStartLines $Data $Names
+    if ($now.Time -lt $Since) { continue }
+    $before = if ($StartLinesBefore -and $StartLinesBefore.Path -ceq $now.Path) { $StartLinesBefore.Count } else { 0 }
+    if ($now.Count -gt $before) { return 'running' }
   }
   return 'unknown'
 }
@@ -692,12 +778,15 @@ function Resolve-ConnectorUpdateAsset([hashtable]$Names, [string]$InstalledFile,
 
 # MetaTrader 4 refused this connector its DLL import and no chart allows it now: an install from a setup file
 # before v1.0.26, or "Allow DLL imports" unticked. The update cannot repair it (MetaTrader removes a refused EA
-# from its chart, settings included) and the no-DLL build would not help. Call with MetaTrader closed: MT4 writes
-# its logs out when it exits.
+# from its chart, settings included) and the no-DLL build would not help. MT4 writes its logs out when it exits, so
+# a running terminal may not show the refusal yet: ask before (to say so up front) and again once it is closed.
 function Test-ConnectorMt4DllRefused([string]$Data, [string]$Platform) {
   $names = Get-ConnectorNames $Platform
   if ($Platform -ne 'mt4' -or (Test-Path -LiteralPath ([IO.Path]::Combine($Data, $names.Mql, 'Experts', $names.NoDllFile)))) { return $false }
   if ((Get-ConnectorChartDllAllowed $Data $Platform) -eq $true) { return $false }
+  $state = ''
+  try { $state = [IO.File]::ReadAllText((Get-ConnectorStartStatePath $Data $names)).Trim() } catch { $state = '' }
+  if ($state -ceq 'dll-blocked') { return $true }
   foreach ($log in @(Get-ChildItem -LiteralPath ([IO.Path]::Combine($Data, $names.Mql, 'Logs')) -Filter '*.log' -File -ErrorAction SilentlyContinue)) {
     try { $text = (Read-ConnectorText $log.FullName).Text } catch { continue }
     if ($text -match $script:DllRefusalPattern) { return $true }
@@ -719,6 +808,7 @@ function Get-ConnectorUpdatePlan([string]$Platform, [string]$Data, [hashtable]$H
     $build = if ($asset -ceq $names.NoDllFile) { 'no-DLL' } else { 'standard' }
     $status = if (-not $Hashes.ContainsKey($asset)) { 'unavailable' }
       elseif ((Get-ConnectorHash $path) -ceq $Hashes[$asset]) { 'current' } else { 'update' }
+    if ($status -eq 'update' -and $asset -cne $file -and (Test-ConnectorMt4DllRefused $Data $Platform)) { $status = 'broken' }
     $items += @{ File = $file; Asset = $asset; Build = $build; Status = $status }
   }
   return $items
@@ -754,20 +844,35 @@ function Invoke-ConnectorUpdate {
   try {
     $hashes = Get-ConnectorRelease $tag $stage
     $work = @()
+    $unrepairable = 0
     foreach ($terminal in $terminals) {
       Write-Host "$($terminal.Names.App): $($terminal.Data)"
       $plan = @(Get-ConnectorUpdatePlan $terminal.Platform $terminal.Data $hashes)
       foreach ($item in $plan) {
+        if ($item.Status -eq 'broken') {
+          $unrepairable++
+          Write-Host "  This install can't be repaired by the update. $($terminal.Names.App) blocked DLL imports for the connector and removed it from its chart, settings included. To repair it, download a new setup file from the connection page and run it. Nothing is changed here."
+          continue
+        }
         $text = switch ($item.Status) {
           'update' { "will be updated to $tag" }
           'current' { "is already $tag" }
           default { "has no $($item.Build) build in $tag and stays as it is" }
         }
         Write-Host "  $($item.File) ($($item.Build) build) $text."
+        if ($item.Status -eq 'update' -and $terminal.Platform -eq 'mt4' -and $item.Asset -cne $item.File) {
+          $install = Get-ConnectorInstallDirectory $terminal.Data $terminal.Names.Exe
+          if (@(Get-ConnectorTerminalProcesses $(if ($install) { $install.Path } else { '' }) $terminal.Names.Exe).Count -gt 0) {
+            Write-Host "  $($terminal.Names.App) saves its log when it closes. If the log then shows that DLL imports were blocked, this install is left unchanged and needs a new setup file from the connection page."
+          }
+        }
       }
       if (@($plan | Where-Object { $_.Status -eq 'update' }).Count -gt 0) { $work += @{ Terminal = $terminal; Plan = $plan } }
     }
-    if ($work.Count -eq 0) { Write-Host "Nothing to update: the connector is already $tag."; return }
+    if ($work.Count -eq 0) {
+      if ($unrepairable -gt 0) { throw 'The connector was not updated. Download a new setup file from the connection page and run it.' }
+      Write-Host "Nothing to update: the connector is already $tag."; return
+    }
     Write-Host ''
     Write-Host 'MetaTrader will be closed and started again to load the new connector (about a minute).'
     Write-Host 'Close any open manual work in it first, such as an order window you are filling in.'
@@ -775,7 +880,7 @@ function Invoke-ConnectorUpdate {
     if (-not $Yes -and (Test-ConnectorInteractive)) {
       $null = Read-Host 'Press Enter to update now, or close this window to cancel'
     }
-    $failed = 0
+    $failed = $unrepairable
     foreach ($entry in $work) {
       $terminal = $entry.Terminal
       $names = $terminal.Names
@@ -784,7 +889,7 @@ function Invoke-ConnectorUpdate {
       $wasRunning = @(Get-ConnectorTerminalProcesses $installPath $names.Exe).Count -gt 0
       $null = Stop-ConnectorTerminal $installPath $names
       $experts = [IO.Path]::Combine($terminal.Data, $names.Mql, 'Experts')
-      $broken = $false
+      $broken = $false; $updated = $false
       foreach ($item in ($entry.Plan | Where-Object { $_.Status -eq 'update' })) {
         if ($item.Asset -cne $item.File -and (Test-ConnectorMt4DllRefused $terminal.Data $terminal.Platform)) {
           $broken = $true; $failed++
@@ -792,14 +897,17 @@ function Invoke-ConnectorUpdate {
           continue
         }
         $null = Install-ConnectorEaFile $stage $hashes $experts $item.Asset $item.File
+        $updated = $true
         Write-Host "Updated $($item.File) ($($item.Build) build) to $tag."
       }
       if ($NoRestart -or -not $install -or -not $wasRunning) {
         if (-not $broken) { Write-Host "Done. The new connector loads the next time $($names.App) starts." }
+        if ($updated) { Send-ConnectorUpdatePing $terminal.Data $terminal.Platform $tag 'ok' 'updated_not_started' }
         continue
       }
       Remove-Item -LiteralPath (Get-ConnectorStartStatePath $terminal.Data $names) -Force -ErrorAction SilentlyContinue
       $dllRefusals = Get-ConnectorDllRefusals $terminal.Data $names
+      $startLines = Get-ConnectorStartLines $terminal.Data $names
       $since = Get-Date
       Write-Host "Starting $($names.App)..."
       $arguments = @(if ($install.Portable) { '/portable' })
@@ -809,7 +917,15 @@ function Invoke-ConnectorUpdate {
         Start-Process -FilePath (Join-Path $install.Path $names.Exe) -WorkingDirectory $install.Path
       }
       if ($broken) { continue }
-      switch (Wait-ConnectorStarted $terminal.Data $names $since $dllRefusals) {
+      $state = Wait-ConnectorStarted $terminal.Data $names $since $dllRefusals $startLines
+      if ($updated) {
+        switch ($state) {
+          'running' { Send-ConnectorUpdatePing $terminal.Data $terminal.Platform $tag 'ok' 'updated' }
+          'dll-blocked' { Send-ConnectorUpdatePing $terminal.Data $terminal.Platform $tag 'fail' 'dll_blocked' }
+          default { Send-ConnectorUpdatePing $terminal.Data $terminal.Platform $tag 'ok' 'update_start_unconfirmed' }
+        }
+      }
+      switch ($state) {
         'running' { Write-Host "The connector $tag is running in $($names.App). The connect page shows the new version within a minute." }
         'dll-blocked' { $failed++; Write-Host "DLL imports are blocked for the connector, so $($names.App) did not start it. Open the EA's settings (Common tab), tick `"Allow DLL imports`", and click OK, or use the no-DLL build from the setup guide if your prop firm does not allow DLLs." }
         default { Write-Host "$($names.App) is starting. If you are asked to log in, log in to your account; the connector then starts by itself." }
@@ -865,7 +981,7 @@ function Invoke-ConnectorSetup {
   Write-Host "Attached the connector to a chart in profile `"$($chart.Profile)`" with your settings."
   Send-ConnectorSetupPing 'attached_chart' 'ok'
   $script:SetupStep = 'enabled_algo'
-  Enable-ConnectorAlgoTrading $data $setup.platform
+  $startupFile = Enable-ConnectorAlgoTrading $data $setup.platform ([bool](-not $NoRestart -and $install))
   Send-ConnectorSetupPing 'enabled_algo' 'ok'
   $script:SetupStep = 'restarted'
   $setupFile = [string]$env:CONNECTOR_SETUP_FILE
@@ -878,8 +994,10 @@ function Invoke-ConnectorSetup {
   }
   Remove-Item -LiteralPath (Get-ConnectorStartStatePath $data $names) -Force -ErrorAction SilentlyContinue
   $dllRefusals = Get-ConnectorDllRefusals $data $names
+  $startLines = Get-ConnectorStartLines $data $names
   $since = Get-Date
-  $arguments = @(if ($install.Portable) { '/portable' })
+  # Start-Process joins the arguments with spaces, so the path is quoted.
+  $arguments = @(if ($install.Portable) { '/portable' }) + @(if ($startupFile) { '"' + $startupFile + '"' })
   Write-Host "Starting $($names.App)..."
   if ($arguments.Count -gt 0) {
     Start-Process -FilePath (Join-Path $install.Path $names.Exe) -WorkingDirectory $install.Path -ArgumentList $arguments
@@ -888,7 +1006,13 @@ function Invoke-ConnectorSetup {
   }
   Send-ConnectorSetupPing 'restarted' 'ok'
   $script:SetupStep = 'waiting_login'
-  switch (Wait-ConnectorStarted $data $names $since $dllRefusals) {
+  $state = Wait-ConnectorStarted $data $names $since $dllRefusals $startLines
+  # MetaTrader has read its startup file by now.
+  if ($startupFile) {
+    Remove-Item -LiteralPath $startupFile -Force -ErrorAction SilentlyContinue
+    if (-not (Test-ConnectorMt4AutoTrading ([IO.Path]::Combine($data, 'config', 'experts.ini')))) { Write-Host $script:AutoTradingHint }
+  }
+  switch ($state) {
     'running' {
       Send-ConnectorSetupPing 'waiting_login' 'ok' 'ea_started'; Write-Host "The connector is running in $($names.App). Return to the connect page: it shows Connected within a minute."
       # MT4 starts the EA before any login.

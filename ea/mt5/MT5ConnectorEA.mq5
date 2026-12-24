@@ -231,6 +231,16 @@ bool connectorHostedValidateRuntime()
   }
 #endif
 
+// Tells the setup file how this start went: the day's log also holds the lines of earlier runs.
+void connectorWriteStartState(string state)
+  {
+   int handle = FileOpen("connector-start.txt", FILE_WRITE | FILE_TXT | FILE_ANSI);
+   if(handle == INVALID_HANDLE)
+      return;
+   FileWriteString(handle, state);
+   FileClose(handle);
+  }
+
 int OnInit()
   {
    if(!connectorSequenceRecoveryParserSelfTest())
@@ -269,6 +279,7 @@ int OnInit()
    Print("MT5 Connector v1.0.26: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
          " transport=", (g_directHttp ? "direct" : "webrequest"));
 #endif
+   connectorWriteStartState("running");
    return(INIT_SUCCEEDED);
   }
 

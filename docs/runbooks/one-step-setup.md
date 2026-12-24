@@ -58,10 +58,13 @@ with `installer-core.ps1` on Windows, `setup-connector.sh` elsewhere), checks th
    DLL imports and algo trading are allowed **for this EA only** (MT5 `expertmode=5`, MT4 `flags=343`;
    see [MetaTrader 4 differences](#metatrader-4-differences)). A rerun replaces the earlier connector chart
    instead of adding a second one.
-5. Switches the Algo Trading (MT4: AutoTrading) button on. The terminal-wide "Allow DLL imports" option
-   and the WebRequest allow-list are not touched.
-6. Starts the terminal again and waits for the EA to start (MT5: its `transport=direct` log line; MT4:
-   `MQL4/Files/connector-start.txt`). `direct` means it talks to the ingest URL through WinINet, no
+5. Switches the Algo Trading (MT4: AutoTrading) button on (see [MetaTrader 4 differences](#metatrader-4-differences)
+   for an MT4 with no options file). The terminal-wide "Allow DLL imports" option and the WebRequest allow-list are
+   not touched.
+6. Starts the terminal again and waits for the EA to start: `MQL5/Files/connector-start.txt` or
+   `MQL4/Files/connector-start.txt`, which the EA writes and the setup removes before the start. MT5 also has a
+   fallback for when the file is missing: a new `Connector v... transport=` line in the day's MQL log (the lines
+   already there from earlier runs are counted before the start and do not count). `direct` means it talks to the ingest URL through WinINet, no
    WebRequest allow-list needed. If DLL imports are refused instead, the setup **fails** (exit code 1,
    `dll_blocked` ping) and tells the trader to run a new setup file or tick "Allow DLL imports" in the
    EA's Common tab, or to use the no-DLL build when the prop firm forbids DLLs.
@@ -75,20 +78,31 @@ Do not carry MT5 values over to MT4. Checked on MT4 build 1492 under Wine:
   `wininet.dll` call and removed the EA.
 - There is no `config/common.ini`. The server the terminal used is the newest `history/<server>/symbols.raw`.
 - `config/experts.ini` is binary (4388 bytes, first 32-bit number 400); AutoTrading is the 32-bit number at
-  byte 36. The setup changes only that number, and leaves a missing or unrecognised file alone (it then asks
-  the trader to press AutoTrading). Setup files before v1.0.26 rewrote it as text, which lost the Expert
+  byte 36. In an existing file the setup changes only that number, and leaves an unrecognised file alone (it then
+  asks the trader to press AutoTrading). Setup files before v1.0.26 rewrote it as text, which lost the Expert
   Advisor options and the WebRequest list.
+- A fresh MT4 has no `experts.ini`: the installer does not ship one, and starting and closing the terminal does
+  not write one (checked on build 1492 under Wine). MetaQuotes does not document the format, so the setup never
+  builds the file itself (a zero-filled one would change the other options in it). Instead it starts MetaTrader
+  once with a startup file holding `ExpertsTrades=true` (MetaQuotes,
+  [Configuration at startup](https://www.metatrader4.com/en/trading-platform/help/service/start_conf_file);
+  settings left out keep the terminal's own values). MetaTrader then writes `experts.ini` with its own defaults
+  and AutoTrading on, and it stays on at later starts. The setup removes the startup file, and asks the trader to
+  press AutoTrading when the number is still not 1. It also asks when it cannot pass a startup file: the macOS
+  MetaTrader app, `--no-restart`, or no installation folder. An existing `experts.ini` never gets a startup file.
+  Not checked on real Windows.
 - Log files are held in memory for many minutes, so the EA writes `running` or `dll-blocked` to
   `MQL4/Files/connector-start.txt` and the setup reads that. The log lines are a fallback for refusals only:
   MT4 writes "Cannot call 'wininet.dll::...', DLL is not allowed", without the EA's name.
 
 **Repairing an install made before v1.0.26:** download a new setup file from the connect page and run it.
-MT4 removed the refused EA from its chart together with its settings, so the update file cannot repair it.
+MT4 removed the refused EA from its chart together with its settings, so the update file cannot repair it. The
+update says so before it touches MetaTrader, and does not close it for that install.
 
 ## Setup ping: seeing where a setup stopped
 
 Nothing server-side used to record whether the setup file ran. The setup script (`setup-connector.ps1`,
-`setup-connector.sh`; not update mode) now posts a small signed report to `<ingest URL>/setup-ping` at its start,
+`setup-connector.sh`; update mode posts one report, see [Update](#update)) now posts a small signed report to `<ingest URL>/setup-ping` at its start,
 after each step and at its end, so the connect page and support can read it:
 
 | Step | Meaning (the ping says ok or fail) |
@@ -151,8 +165,12 @@ Update mode:
    file without DLL permission, or without any chart, is a release before v1.0.7 (WebRequest, allow-list set), so
    it gets the no-DLL build under the same file name. That build behaves the same way and needs no new setting.
    Exception: an MT4 terminal with no no-DLL file, no chart allowing DLL imports and a refused
-   `wininet.dll` call in its logs (checked after MetaTrader is closed) is left unchanged, and the update
-   fails telling the trader to run a new setup file.
+   `wininet.dll` call in its logs (or `dll-blocked` in `MQL4/Files/connector-start.txt`) is left unchanged, and
+   the update fails telling the trader to download a new setup file from the connection page. This is checked
+   before anything else: such a terminal is not listed as "will be updated" and is not closed for it. MT4 writes
+   its logs out when it closes, so a running terminal may not show the refusal yet; the update then says up front
+   that this can happen, checks again once MetaTrader is closed, leaves the install unchanged and starts
+   MetaTrader again.
 3. Verifies the release (Windows: full `installer-core.ps1` verification; macOS/Linux: SHA-256 against
    `checksums.sha256`) and compares each EA file with the release file. A terminal that is already current
    is not touched and not restarted.
@@ -161,6 +179,11 @@ Update mode:
 5. Per terminal that needs it: closes MetaTrader gracefully (never forced), replaces only the EA file (the old file stays
    as `.connector-backup`), and starts MetaTrader again if it was running. It waits for the EA to start
    and reports it. Charts, inputs, ini files and the account are never written.
+6. For each terminal whose EA file it replaced, sends one [setup ping](#setup-ping-seeing-where-a-setup-stopped)
+   so the recorded installer version moves with the EA version: step `waiting_login`, reason `updated`,
+   `update_start_unconfirmed` or `updated_not_started`, or a `fail` with `dll_blocked`. To sign it, the update reads
+   `IngestUrl`, `ConnectorId`, `ConnectorSecret` and `SecretVersion` from the connector's chart in the terminal's
+   last profile. They are never printed, and the secret is never sent. Without such a chart no ping is sent.
 
 A release without a no-DLL build leaves a terminal that needs it as it is.
 

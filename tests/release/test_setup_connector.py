@@ -799,6 +799,130 @@ def test_mt4_start_reports_running_or_blocked_dll_imports(
     assert expected in result.stdout + result.stderr
 
 
+FAKE_MT5_SLOW = r"""#!/bin/bash
+# MetaTrader 5 that appends to today's log and only then says how this run went.
+[ "$1" = terminal64.exe ] || exit 0
+data="$(find "$WINEPREFIX/drive_c/users" -type d -name MQL5 | head -n1)/.."
+log() { printf '%s\r\n' "$2" | iconv -f UTF-8 -t UTF-16LE >> "$1"; }
+log "$data/MQL5/Logs/20261214.log" "network: connecting"
+if [ "$FAKE_START" = file ]; then mkdir -p "$data/MQL5/Files"; printf running > "$data/MQL5/Files/connector-start.txt"; exit 0; fi
+( sleep 5; log "$data/Logs/20261214.log" "MT5ConnectorEA DLL loading is not allowed" ) >/dev/null 2>&1 &
+"""
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="Wine start path")
+@pytest.mark.parametrize(
+    ("start", "code", "expected"),
+    [
+        # The start line of an earlier run today must not read as this run starting.
+        ("later-refusal", 1, "DLL imports are blocked"),
+        ("file", 0, "The connector is running in MetaTrader 5."),
+    ],
+)
+def test_mt5_start_only_counts_this_run(
+    tmp_path: Path,
+    assets: tuple[str, Path],
+    start: str,
+    code: int,
+    expected: str,
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt5_data(home)
+    (data / "origin.txt").write_bytes(utf16("C:\\Program Files\\MetaTrader 5"))
+    install = home / ".mt5/drive_c/Program Files/MetaTrader 5"
+    install.mkdir(parents=True)
+    (install / "terminal64.exe").write_bytes(b"MZ")
+    (data / "Logs").mkdir()
+    (data / "MQL5/Logs").mkdir()
+    (data / "MQL5/Logs/20261214.log").write_bytes(
+        utf16("MT5 Connector v1.0.7: timer=15s signed=true transport=direct\n")
+    )
+    result = run_restarting(tmp_path, home, base, "mt5", FAKE_MT5_SLOW, start)
+    assert result.returncode == code, result.stdout + result.stderr
+    assert expected in result.stdout + result.stderr
+
+
+FAKE_MT4_FRESH = r"""#!/bin/bash
+# MetaTrader 4 with no experts.ini: given a startup file with ExpertsTrades=true it writes the options itself.
+[ "$1" = terminal.exe ] || exit 0
+data="$(find "$WINEPREFIX/drive_c/users" -type d -name MQL4 | head -n1)/.."
+printf '%s\n' "$@" > "$HOME/terminal-args"
+if [ "$FAKE_START" = writes ] && grep -q '^ExpertsTrades=true' "$data/config/connector-start.ini"; then
+  { printf '\220\001\000\000'; head -c 32 /dev/zero; printf '\001'; head -c 4351 /dev/zero; } > "$data/config/experts.ini"
+fi
+mkdir -p "$data/MQL4/Files"; printf running > "$data/MQL4/Files/connector-start.txt"
+"""
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="Wine start path")
+@pytest.mark.parametrize("start", ["writes", "ignores"])
+def test_fresh_mt4_gets_autotrading_from_its_own_startup_file(
+    tmp_path: Path, assets: tuple[str, Path], start: str
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt4_data(home)
+    (data / "config").mkdir()
+    (data / "origin.txt").write_bytes(utf16("C:\\Program Files\\MetaTrader 4"))
+    install = home / ".wine/drive_c/Program Files/MetaTrader 4"
+    install.mkdir(parents=True)
+    (install / "terminal.exe").write_bytes(b"MZ")
+    result = run_restarting(tmp_path, home, base, "mt4", FAKE_MT4_FRESH, start)
+    assert result.returncode == 0, result.stderr
+    args = (home / "terminal-args").read_text().splitlines()
+    assert args[-1] == (
+        "C:\\users\\trader\\AppData\\Roaming\\MetaQuotes\\Terminal\\"
+        "0123456789ABCDEF0123456789ABCDEF\\config\\connector-start.ini"
+    )
+    assert not (data / "config/connector-start.ini").exists()
+    assert ("turn AutoTrading on" in result.stdout) is (start == "ignores")
+
+
+def run_restarting(
+    tmp_path: Path,
+    home: Path,
+    base: str,
+    platform: str,
+    fake: str,
+    start: str,
+) -> subprocess.CompletedProcess[str]:
+    """Setup that restarts the terminal, with ``fake`` standing in for Wine."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "wine").write_text(fake)
+    (tools / "wine").chmod(0o755)
+    config = {
+        "platform": platform,
+        "ingest_url": "https://ingest.example.test/v1/mt/connectors/abc",
+        "connector_id": "11111111-2222-3333-4444-555555555555",
+        "connector_secret": SECRET,
+        "secret_version": 4,
+    }
+    env = {
+        "PATH": f"{tools}:{os.environ['PATH']}",
+        "HOME": str(home),
+        "TMPDIR": str(home),
+        "CONNECTOR_SETUP": base64.b64encode(
+            json.dumps(config).encode()
+        ).decode(),
+        "CONNECTOR_RELEASE_TAG": TAG,
+        "CONNECTOR_ASSET_BASE": base,
+        "CONNECTOR_SETUP_PING": "off",
+        "FAKE_START": start,
+    }
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--yes"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert SECRET not in result.stdout + result.stderr
+    return result
+
+
 # ---- Release trust (COV20-70, 168) --------------------------------------------------------------
 
 
