@@ -136,11 +136,52 @@ def test_mt4_chart_ansi(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     [chart] = list((data / "profiles" / "default").iterdir())
     text = chart.read_bytes().decode("ascii")
-    assert "flags=279" in text.split("\r\n")
+    assert "flags=343" in text.split("\r\n")
     assert "symbol=EURUSD" in text
-    assert (
-        data / "config" / "experts.ini"
-    ).read_bytes() == b"[Experts]\r\nEnabled=1\r\n"
+    # No options file yet: none is invented.
+    assert not (data / "config" / "experts.ini").exists()
+    assert "turn AutoTrading on" in result.stdout
+
+
+def test_mt4_autotrading_changes_one_number_of_the_binary_options(
+    tmp_path: Path,
+) -> None:
+    head = [400, 1, 1, 1, 0, 0, 1, 1, 0, 0]
+    before = b"".join(n.to_bytes(4, "little") for n in head).ljust(4388, b"\0")
+    path = tmp_path / "config" / "experts.ini"
+    path.parent.mkdir()
+    path.write_bytes(before)
+    result = ps(f"Enable-ConnectorAlgoTrading '{tmp_path}' 'mt4'")
+    assert result.returncode == 0, result.stderr
+    assert path.read_bytes() == before[:36] + b"\x01\0\0\0" + before[40:]
+
+
+def test_mt4_last_server_start_state_and_refused_dll(tmp_path: Path) -> None:
+    server = tmp_path / "history" / "Broker-Demo 2"
+    server.mkdir(parents=True)
+    (server / "symbols.raw").write_bytes(b"x")
+    (tmp_path / "MQL4" / "Logs").mkdir(parents=True)
+    (tmp_path / "MQL4" / "Logs" / "20261214.log").write_bytes(
+        b"1\t10:50:51.553\tCannot call 'wininet.dll::InternetOpenW', "
+        b"DLL is not allowed\r\n"
+    )
+    (tmp_path / "MQL4" / "Files").mkdir()
+    (tmp_path / "MQL4" / "Files" / "connector-start.txt").write_text("running")
+    result = ps(
+        "$names = Get-ConnectorNames 'mt4'\n"
+        f"Get-ConnectorLastServer '{tmp_path}' 'mt4'\n"
+        f"Get-ConnectorDllRefusals '{tmp_path}' $names\n"
+        f"Test-ConnectorMt4DllRefused '{tmp_path}' 'mt4'\n"
+        "function Start-Sleep {}\n"
+        f"Wait-ConnectorStarted '{tmp_path}' $names (Get-Date) 1"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "Broker-Demo 2",
+        "1",
+        "True",
+        "running",
+    ]
 
 
 def test_newest_data_directory_wins(tmp_path: Path) -> None:

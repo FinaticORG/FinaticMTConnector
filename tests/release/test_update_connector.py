@@ -308,7 +308,11 @@ def test_data_dir_option_limits_the_update(
 
 @pytest.mark.parametrize(
     ("flags", "asset"),
-    [(279, "MT4ConnectorEA.ex4"), (263, "MT4ConnectorEANoDLL.ex4")],
+    [
+        (343, "MT4ConnectorEA.ex4"),
+        (279, "MT4ConnectorEANoDLL.ex4"),
+        (263, "MT4ConnectorEANoDLL.ex4"),
+    ],
 )
 def test_mt4_keeps_its_build(
     tmp_path: Path, assets: tuple[str, Path], flags: int, asset: str
@@ -333,6 +337,34 @@ def test_mt4_keeps_its_build(
         directory / asset
     ).read_bytes()
     assert untouched(before, tree(data))
+
+
+@pytest.mark.parametrize("flags", [None, 279])
+def test_mt4_install_whose_dll_import_was_refused_is_left_for_setup(
+    tmp_path: Path, assets: tuple[str, Path], flags: int | None
+) -> None:
+    """Setup files before v1.0.26 wrote flags=279: MT4 refused the DLL call and removed the EA."""
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt4_data(home)
+    (data / "MQL4/Experts/MT4ConnectorEA.ex4").write_bytes(b"old")
+    if flags is not None:
+        (data / "profiles/default/chart02.chr").write_bytes(
+            (
+                "<chart>\r\n<expert>\r\nname=MT4ConnectorEA\r\n"
+                f"flags={flags}\r\n</expert>\r\n</chart>\r\n"
+            ).encode()
+        )
+    (data / "MQL4/Logs").mkdir()
+    (data / "MQL4/Logs/20261214.log").write_bytes(
+        b"1\t10:50:51.553\tCannot call 'wininet.dll::InternetOpenW', "
+        b"DLL is not allowed\r\n"
+    )
+    before = tree(data)
+    result = run_update(home, base)
+    assert result.returncode == 1
+    assert "download a new setup file" in result.stdout
+    assert tree(data) == before
 
 
 def test_a_release_without_the_no_dll_build_leaves_that_terminal_alone(

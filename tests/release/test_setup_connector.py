@@ -245,12 +245,56 @@ def test_mt4_case_insensitive_profile_and_flags(
     [chart] = charts_with_connector(data / "profiles/default", decode=False)
     text = chart.read_bytes().decode("latin-1")
     lines = text.split("\r\n")
-    assert "flags=279" in lines
+    assert (
+        "flags=343" in lines
+    )  # 64 = DLL imports; 279 (without it) never started
     assert "symbol=GBPUSD" in lines
     assert lines.index("</expert>") < lines.index("</chart>")
-    assert (
-        data / "config/experts.ini"
-    ).read_bytes() == b"[Experts]\r\nEnabled=1\r\n"
+    # A terminal that never exited has no options file: none is invented.
+    assert not (data / "config/experts.ini").exists()
+    assert "turn AutoTrading on" in result.stdout
+
+
+def mt4_options(autotrading: int = 0) -> bytes:
+    """MT4's binary config/experts.ini as far as the setup reads it."""
+    head = [400, 1, 1, 1, 0, 0, 1, 1, 0, autotrading]
+    data = b"".join(n.to_bytes(4, "little") for n in head)
+    data += "https://example.test".encode("utf-16-le")
+    return data.ljust(4388, b"\0")
+
+
+def test_mt4_autotrading_changes_one_number_of_the_binary_options(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt4_data(home)
+    (data / "config").mkdir()
+    (data / "config/experts.ini").write_bytes(mt4_options())
+    result = run(home, base, "mt4")
+    assert result.returncode == 0, result.stderr
+    assert (data / "config/experts.ini").read_bytes() == mt4_options(1)
+    assert "AutoTrading" not in result.stdout
+
+
+def test_mt4_new_chart_uses_a_symbol_of_the_server_it_has_used(
+    tmp_path: Path, assets: tuple[str, Path]
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt4_data(home)
+    (data / "profiles/default/chart01.CHR").unlink()
+    server = data / "history/Broker-Demo 2"
+    server.mkdir(parents=True)
+    (server / "symbols.raw").write_bytes(b"x")
+    (server / "EURUSD.r60.hst").write_bytes(b"x")
+    result = run(home, base, "mt4")
+    assert result.returncode == 0, result.stderr
+    [chart] = charts_with_connector(data / "profiles/default", decode=False)
+    assert b"symbol=EURUSD.r\r\n" in chart.read_bytes()
+    # MT4 has no common.ini: the server folder says it has logged in.
+    assert "last logged in to server Broker-Demo 2" in result.stdout
+    assert "ACTION NEEDED" not in result.stdout
 
 
 def test_most_recently_used_terminal_wins(
@@ -673,10 +717,86 @@ def test_start_reports_running_or_blocked_dll_imports(
         check=False,
         timeout=60,
     )
-    assert result.returncode == 0, result.stderr
-    assert expected in result.stdout, result.stdout
     if start == "dll":
-        assert "no-DLL build" in result.stdout
+        assert result.returncode == 1, result.stdout
+        assert expected in result.stderr, result.stderr
+        assert "no-DLL build" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert expected in result.stdout, result.stdout
+
+
+FAKE_MT4 = r"""#!/bin/bash
+# MetaTrader 4 starting: the EA writes how it started; a refused DLL call is logged without the EA's name.
+[ "$1" = terminal.exe ] || exit 0
+data="$(find "$WINEPREFIX/drive_c/users" -type d -name MQL4 | head -n1)/.."
+mkdir -p "$data/MQL4/Files" "$data/MQL4/Logs"
+case "$FAKE_START" in
+  log) printf '1\t10:50:51.553\tCannot call %s, DLL is not allowed\r\n' "'wininet.dll::InternetOpenW'" >> "$data/MQL4/Logs/20261214.log" ;;
+  *) printf '%s' "$FAKE_START" > "$data/MQL4/Files/connector-start.txt" ;;
+esac
+"""
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="Wine start path")
+@pytest.mark.parametrize(
+    ("start", "code", "expected"),
+    [
+        ("running", 0, "The connector is running in MetaTrader 4."),
+        ("dll-blocked", 1, "DLL imports are blocked"),
+        ("log", 1, "DLL imports are blocked"),
+    ],
+)
+def test_mt4_start_reports_running_or_blocked_dll_imports(
+    tmp_path: Path,
+    assets: tuple[str, Path],
+    start: str,
+    code: int,
+    expected: str,
+) -> None:
+    base, _ = assets
+    home = tmp_path / "home"
+    data = mt4_data(home)
+    (data / "origin.txt").write_bytes(utf16("C:\\Program Files\\MetaTrader 4"))
+    install = home / ".wine/drive_c/Program Files/MetaTrader 4"
+    install.mkdir(parents=True)
+    (install / "terminal.exe").write_bytes(b"MZ")
+    # A state left by an earlier start must not count.
+    (data / "MQL4/Files").mkdir()
+    (data / "MQL4/Files/connector-start.txt").write_text("dll-blocked")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "wine").write_text(FAKE_MT4)
+    (tools / "wine").chmod(0o755)
+    config = {
+        "platform": "mt4",
+        "ingest_url": "https://ingest.example.test/v1/mt/connectors/abc",
+        "connector_id": "11111111-2222-3333-4444-555555555555",
+        "connector_secret": SECRET,
+        "secret_version": 4,
+    }
+    env = {
+        "PATH": f"{tools}:{os.environ['PATH']}",
+        "HOME": str(home),
+        "TMPDIR": str(home),
+        "CONNECTOR_SETUP": base64.b64encode(
+            json.dumps(config).encode()
+        ).decode(),
+        "CONNECTOR_RELEASE_TAG": TAG,
+        "CONNECTOR_ASSET_BASE": base,
+        "CONNECTOR_SETUP_PING": "off",
+        "FAKE_START": start,
+    }
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--yes"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == code, result.stdout + result.stderr
+    assert expected in result.stdout + result.stderr
 
 
 # ---- Release trust (COV20-70, 168) --------------------------------------------------------------

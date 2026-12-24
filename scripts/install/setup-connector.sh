@@ -15,7 +15,7 @@
 # Update mode (--update, started by the downloaded update file; no secret, no account data) needs only
 # CONNECTOR_RELEASE_TAG. It finds every terminal that has the connector EA, keeps each
 # one's build (standard or no-DLL), verifies the release checksums, replaces only the EA file, and restarts the
-# terminals it had to close. Charts, inputs and account data are not read or changed. Open positions and
+# terminals it had to close. Charts, inputs and account data are never changed. Open positions and
 # orders are never touched.
 # Bash 3.2 compatible (macOS). Never prints the connector secret.
 set -euo pipefail
@@ -235,8 +235,8 @@ EOF
 # silently. List them with the account server each last used; the trader picks (Enter = the one used most
 # recently). Without a keyboard (--yes, no terminal) the most recent is used and the list says how to pick another.
 describe_data_dir() { # data folder, last-activity epoch -> "server, last used ..."
-  local server="" when=""
-  if [ -f "$1/config/common.ini" ]; then server="$(ini_get "$1/config/common.ini" Common Server 2>/dev/null || true)"; fi
+  local server when=""
+  server="$(last_server "$1")"
   [ -n "$server" ] || server="not logged in yet"
   when="$(date -d "@$2" '+%Y-%m-%d %H:%M' 2>/dev/null || date -r "$2" '+%Y-%m-%d %H:%M' 2>/dev/null || true)"
   printf '%s' "$server"
@@ -307,11 +307,24 @@ ini_set() { # file section key value (keeps the file's encoding; creates the sec
   mv -f "$f.tmp" "$f"
 }
 
+# The account server the terminal last used; empty when unknown. MT5 writes it to config/common.ini. MT4's
+# settings files are binary: it keeps history/<server>/symbols.raw for each server it has used.
+last_server() { # data folder
+  if [ "$PLATFORM" = mt5 ]; then
+    if [ -f "$1/config/common.ini" ]; then ini_get "$1/config/common.ini" Common Server 2>/dev/null || true; fi
+    return 0
+  fi
+  local f
+  f="$(ls -t "$1"/history/*/symbols.raw "$1"/History/*/symbols.raw 2>/dev/null | head -n1 || true)"
+  if [ -n "$f" ]; then basename "$(dirname "$f")"; fi
+  return 0
+}
+
 # A chart is only opened when its symbol exists at the broker (a chart for a missing symbol is dropped and the
 # EA never runs). With no chart to copy, use a symbol this terminal already holds history for (prefer EURUSD*).
 pick_chart_symbol() { # data folder -> symbol name
-  local server="" dir list="" sym=""
-  if [ -f "$1/config/common.ini" ]; then server="$(ini_get "$1/config/common.ini" Common Server 2>/dev/null || true)"; fi
+  local server dir list="" sym=""
+  server="$(last_server "$1")"
   if [ -n "$server" ]; then
     if [ "$PLATFORM" = mt5 ]; then
       dir="$(pick_dir "$1/bases/$server/history" "$1/Bases/$server/history")"
@@ -471,25 +484,30 @@ start_terminal() {
   return 1
 }
 
-# "DLL loading is not allowed" lines for this EA already in the logs (today's files are appended to).
+# MT5 logs "DLL loading is not allowed" with the EA's name; MT4 logs "Cannot call 'wininet.dll::...', DLL is not
+# allowed" without it.
+DLL_REFUSAL="ConnectorEA.*DLL loading is not allowed|'wininet\.dll::[A-Za-z]+', DLL is not allowed"
+
+# Those lines already in the newest logs (today's files are appended to).
 dll_refusals() { # DATA
   local dir log n=0
   for dir in "$(pick_dir "$1/$MQL/Logs" "$1/$MQL/logs")" "$(pick_dir "$1/Logs" "$1/logs")"; do
     log="$(ls -t "$dir"/*.log 2>/dev/null | head -n1 || true)"
     [ -n "$log" ] || continue
-    n=$((n + $(from_mt "$log" 2>/dev/null | grep -a "ConnectorEA" | grep -ac "DLL loading is not allowed" || true)))
+    n=$((n + $(from_mt "$log" 2>/dev/null | grep -aEc "$DLL_REFUSAL" || true)))
   done
   printf '%s' "$n"
 }
 
-# Waits up to 2 minutes for the EA's start line in this terminal's MQL log. Prints running, dll-blocked or unknown.
 # The EA only runs once the terminal is logged in. MetaTrader writes Login and Server to common.ini after a
 # login; without them it starts at a login window and the connector never starts. Say which it will be.
 login_hint() { # DATA -> one line for the trader
-  local f="$1/config/common.ini" login="" server=""
-  if [ -f "$f" ]; then
+  local f="$1/config/common.ini" login="" server
+  server="$(last_server "$1")"
+  if [ "$PLATFORM" = mt4 ]; then
+    login="$server"   # MT4 has no readable login number; a server it holds data for means it has logged in
+  elif [ -f "$f" ]; then
     login="$(ini_get "$f" Common Login 2>/dev/null || true)"
-    server="$(ini_get "$f" Common Server 2>/dev/null || true)"
   fi
   if [ -n "$login" ] && [ "$login" != 0 ] && [ -n "$server" ]; then
     printf '%s' "$APP_NAME last logged in to server $server and should sign in by itself. If it shows a login window, log in to your account."
@@ -497,12 +515,22 @@ login_hint() { # DATA -> one line for the trader
     printf '%s' "ACTION NEEDED: log in to your account in $APP_NAME now (File, Login to Trade Account). The connector only starts after you are logged in."
   fi
 }
+# MT4 holds its log lines in memory for many minutes, so its EA also writes how it started to this file.
+start_state_file() { printf '%s' "$1/$MQL/Files/connector-start.txt"; } # DATA
+# Waits up to 2 minutes for the EA to start: that file (MT4), or the EA's start line in the MQL log (MT5). Prints
+# running, dll-blocked or unknown. Remove the file before starting the terminal.
 wait_connector_start() { # DATA DLL_REFUSALS_BEFORE STARTED_AT
   local log_dir line log i=0
   log_dir="$(pick_dir "$1/$MQL/Logs" "$1/$MQL/logs")"
   while [ $i -lt 120 ]; do
     sleep 2; i=$((i + 2))
+    case "$(tr -d '\r\n' 2>/dev/null < "$(start_state_file "$1")" || true)" in
+      running) printf 'running'; return 0 ;;
+      dll-blocked) printf 'dll-blocked'; return 0 ;;
+    esac
     if [ "$(dll_refusals "$1")" -gt "$2" ]; then printf 'dll-blocked'; return 0; fi
+    # An MT4 start line in the log can be an earlier run's, written out late: only the file counts there.
+    [ "$PLATFORM" = mt5 ] || continue
     log="$(ls -t "$log_dir"/*.log 2>/dev/null | head -n1 || true)"
     [ -n "$log" ] || continue
     [ "$(stat -c %Y "$log" 2>/dev/null || stat -f %m "$log")" -ge "$3" ] || continue
@@ -545,11 +573,10 @@ close_terminal() {
 
 
 # ---- Update mode ---------------------------------------------------------------------------------
-# Does a chart that carries the standard EA let it use DLLs? MT5 expertmode bit 4, MT4 flags bit 16 (what the
-# setup file writes). Prints allowed, denied, or nothing when no chart carries the EA.
+# Does a chart that carries the standard EA let it use DLLs? MT5 expertmode bit 4, MT4 flags bit 64. Prints allowed, denied, or nothing when no chart carries the EA.
 chart_dll_allowed() { # DATA
   local root f key bit out seen=0 allowed=0
-  if [ "$PLATFORM" = mt5 ]; then key=expertmode; bit=4; root="$1"; else key=flags; bit=16; root="$1"; fi
+  if [ "$PLATFORM" = mt5 ]; then key=expertmode; bit=4; root="$1"; else key=flags; bit=64; root="$1"; fi
   while IFS= read -r f; do
     [ -f "$f" ] || continue
     out="$(from_mt "$f" 2>/dev/null | awk -v name="$EA_NAME" -v key="$key" -v bit="$bit" '
@@ -563,6 +590,19 @@ chart_dll_allowed() { # DATA
 $(find "$root" -maxdepth 5 -iname '*.chr' -ipath "$root/*profiles*" 2>/dev/null)
 EOF
   if [ "$allowed" = 1 ]; then printf allowed; elif [ "$seen" = 1 ]; then printf denied; fi
+}
+
+# MetaTrader 4 refused this connector its DLL import and no chart allows it now: an install from a setup file
+# before v1.0.26, or "Allow DLL imports" unticked. The update cannot repair it (MetaTrader removes a refused EA
+# from its chart, settings included) and the no-DLL build would not help. Call with MetaTrader closed: MT4 writes
+# its logs out when it exits.
+mt4_dll_refused() { # DATA
+  [ "$PLATFORM" = mt4 ] && [ ! -f "$1/$MQL/Experts/$NODLL_FILE" ] && [ "$(chart_dll_allowed "$1")" != allowed ] || return 1
+  local f
+  for f in "$(pick_dir "$1/$MQL/Logs" "$1/$MQL/logs")"/*.log; do
+    [ -f "$f" ] && grep -aEq "$DLL_REFUSAL" "$f" && return 0
+  done
+  return 1
 }
 
 file_sha() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
@@ -614,7 +654,7 @@ plan_terminal() { # PREFIX DATA
 
 run_update() {
   local plan="$WORK/plan.tsv" groups="$WORK/groups.tsv" root d plat updates=0
-  local pf pr data file asset build status g_pf g_pr was failed=0 state refusals started=""
+  local pf pr data file asset build status g_pf g_pr was failed=0 state refusals started="" broken=""
   : > "$plan"
   fetch checksums.sha256 "$WORK/checksums.sha256"
 tr -d '\r' < "$WORK/checksums.sha256" > "$WORK/checksums.lf" && mv "$WORK/checksums.lf" "$WORK/checksums.sha256"  # releases are built on Windows: CRLF
@@ -667,6 +707,11 @@ EOF
     was=0; if close_terminal; then was=1; fi
     while IFS="$(printf '\t')" read -r pf pr data file asset build status <&4; do
       if [ "$pf" = "$g_pf" ] && [ "$pr" = "$g_pr" ] && [ "$status" = update ]; then
+        if [ "$asset" != "$file" ] && mt4_dll_refused "$data"; then
+          failed=1; broken="$broken|$data|"
+          say "$data: DLL imports were blocked, so the connector never started in this $APP_NAME. Nothing was changed there. To repair it, download a new setup file from the connect page and run it."
+          continue
+        fi
         cp "$WORK/$asset" "$data/$MQL/Experts/.connector-incoming"
         chmod 644 "$data/$MQL/Experts/.connector-incoming"
         cp -p "$data/$MQL/Experts/$file" "$data/$MQL/Experts/.connector-backup.${file##*.}"
@@ -675,7 +720,7 @@ EOF
       fi
     done 4< "$plan"
     if [ "$RESTART" = 0 ] || [ "$was" = 0 ]; then
-      say "Done. The new connector loads the next time $APP_NAME starts."
+      case "$broken" in *"|"*) ;; *) say "Done. The new connector loads the next time $APP_NAME starts." ;; esac
       continue
     fi
     # Restart every terminal of this program that has the connector (the close request stopped them all).
@@ -684,6 +729,8 @@ EOF
         case " $started " in *" $data "*) continue ;; esac
         started="$started $data"
         find_install_dir "$data" "$g_pr"
+        case "$broken" in *"|$data|"*) start_terminal || true; continue ;; esac
+        rm -f "$(start_state_file "$data")"
         refusals="$(dll_refusals "$data")"
         STARTED_AT="$(date +%s)"
         if start_terminal; then
@@ -806,10 +853,10 @@ SignEnvelopes=true
 </inputs>
 </expert>"
 else
-  # flags 279: live trading and DLL imports allowed for this EA.
+  # flags 343: live trading (4), DLL imports (64) and external experts (256) allowed for this EA, plus MT4's defaults.
   EXPERT_BLOCK="<expert>
 name=$EA_NAME
-flags=279
+flags=343
 window_num=0
 <inputs>
 Platform=$PLATFORM
@@ -851,16 +898,25 @@ say "Attached the connector to a chart in profile \"$PROFILE\" with your setting
 ping_setup attached_chart ok
 STEP=enabled_algo
 
+# MT4's experts.ini is a binary file (400 as a 32-bit number first, 4388 bytes). AutoTrading is the number at
+# byte 36. Never rewrite it as text: that loses the trader's Expert Advisor options and WebRequest list.
+enable_mt4_autotrading() { # experts.ini
+  [ -f "$1" ] && [ "$(wc -c < "$1" | tr -d ' ')" = 4388 ] && [ "$(head -c 4 "$1" | od -An -tx1 | tr -d ' \n')" = 90010000 ] || return 1
+  printf '\001\000\000\000' | dd of="$1" bs=1 seek=36 conv=notrunc 2>/dev/null
+}
+
 # Algo Trading on (the toolbar button). DLL imports stay off terminal-wide; only this EA has them.
 if [ "$PLATFORM" = mt5 ]; then
   if [ -f "$CONFIG_DIR/common.ini" ]; then ini_set "$CONFIG_DIR/common.ini" Experts Enabled 1; fi
 else
-  mkdir -p "$CONFIG_DIR"; ini_set "$CONFIG_DIR/experts.ini" Experts Enabled 1
+  enable_mt4_autotrading "$CONFIG_DIR/experts.ini" \
+    || say "To place orders through the connector, also turn AutoTrading on in $APP_NAME (the toolbar button)."
 fi
 ping_setup enabled_algo ok
 STEP=restarted
 
 # ---- 6. Start MetaTrader and confirm the connector started -------------------------------------
+rm -f "$(start_state_file "$DATA")"
 DLL_REFUSALS_BEFORE="$(dll_refusals "$DATA")"
 STARTED_AT="$(date +%s)"
 started=0
@@ -877,9 +933,11 @@ fi
 ping_setup restarted ok
 STEP=waiting_login
 say "Starting $APP_NAME..."
-NO_DLL_HINT="DLL imports are blocked for the connector, so $APP_NAME did not start it. Run this setup file again, or open the EA's settings (Common tab), tick \"Allow DLL imports\", and click OK. If your prop firm does not allow DLLs, use the no-DLL build from the setup guide instead."
+NO_DLL_HINT="DLL imports are blocked for the connector, so $APP_NAME did not start it. Download a new setup file from the connect page and run it, or open the EA's settings (Common tab), tick \"Allow DLL imports\", and click OK. If your prop firm does not allow DLLs, use the no-DLL build from the setup guide instead."
 case "$(wait_connector_start "$DATA" "$DLL_REFUSALS_BEFORE" "$STARTED_AT")" in
-  dll-blocked) ping_setup waiting_login fail dll_blocked; say "$NO_DLL_HINT" ;;
-  running) ping_setup waiting_login ok ea_started; say "The connector is running in $APP_NAME. Return to the connect page: it shows Connected within a minute." ;;
+  dll-blocked) ping_setup waiting_login fail dll_blocked; printf 'Setup did not finish: %s\n' "$NO_DLL_HINT" >&2; exit 1 ;;
+  running) ping_setup waiting_login ok ea_started; say "The connector is running in $APP_NAME. Return to the connect page: it shows Connected within a minute."
+    # MT4 starts the EA before any login.
+    if [ "$PLATFORM" = mt4 ] && [ -z "$(last_server "$DATA")" ]; then say "$(login_hint "$DATA")"; fi ;;
   *) ping_setup waiting_login ok ea_start_unconfirmed; say "$APP_NAME is starting. $(login_hint "$DATA") The connector then starts by itself and the connect page shows Connected." ;;
 esac

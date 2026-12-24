@@ -159,11 +159,22 @@ function Find-ConnectorDataDirectory([string]$Platform, [string[]]$Roots, [strin
   return $found[0]
 }
 
+# The account server the terminal last used; '' when unknown. MT5 writes it to config\common.ini. MT4's settings
+# files are binary: it keeps history\<server>\symbols.raw for each server it has used.
+function Get-ConnectorLastServer([string]$Data, [string]$Platform) {
+  if ($Platform -eq 'mt5') { return [string](Get-ConnectorIniValue ([IO.Path]::Combine($Data, 'config', 'common.ini')) 'Common' 'Server') }
+  $used = @(Get-ChildItem -LiteralPath ([IO.Path]::Combine($Data, 'history')) -Directory -Force -ErrorAction SilentlyContinue |
+      ForEach-Object { Get-Item -LiteralPath (Join-Path $_.FullName 'symbols.raw') -ErrorAction SilentlyContinue } |
+      Sort-Object LastWriteTimeUtc -Descending)
+  if ($used.Count -eq 0) { return '' }
+  return $used[0].Directory.Name
+}
+
 # Several terminals on one computer (the broker's own, MetaQuotes', a prop firm's) is normal: never guess
 # silently. List them with the account server each last used; the trader picks (Enter = the one used most
 # recently). Without a keyboard (-Yes, redirected input) the most recent is used and the list says how to pick another.
 function Get-ConnectorDataDirectoryLabel([string]$Directory, [string]$Mql) {
-  $server = Get-ConnectorIniValue ([IO.Path]::Combine($Directory, 'config', 'common.ini')) 'Common' 'Server'
+  $server = Get-ConnectorLastServer $Directory $(if ($Mql -eq 'MQL4') { 'mt4' } else { 'mt5' })
   if (-not $server) { $server = 'not logged in yet' }
   $when = Get-ConnectorActivity $Directory $Mql
   if ($when -gt [datetime]::MinValue) { return "$server, last used $($when.ToLocalTime().ToString('yyyy-MM-dd HH:mm'))" }
@@ -198,7 +209,7 @@ function Select-ConnectorDataDirectory([string]$Platform, [string[]]$Roots, [str
 # A chart only opens when its symbol exists at the broker (a chart for a missing symbol is dropped and the EA
 # never runs). With no chart to copy, use a symbol this terminal already holds history for (prefer EURUSD*).
 function Get-ConnectorChartSymbol([string]$Data, [string]$Platform) {
-  $server = Get-ConnectorIniValue ([IO.Path]::Combine($Data, 'config', 'common.ini')) 'Common' 'Server'
+  $server = Get-ConnectorLastServer $Data $Platform
   $symbols = @()
   if ($server) {
     if ($Platform -eq 'mt5') {
@@ -333,8 +344,8 @@ function Get-ConnectorExpertBlock([hashtable]$Setup) {
     # expertmode: 1 = algo trading allowed, 4 = DLL imports allowed (this EA only).
     return @('<expert>', "name=$($names.Ea)", "path=Experts\$($names.File)", 'expertmode=5') + $inputs + @('</expert>')
   }
-  # flags 279: live trading and DLL imports allowed for this EA.
-  return @('<expert>', "name=$($names.Ea)", 'flags=279', 'window_num=0') + $inputs + @('</expert>')
+  # flags 343: live trading (4), DLL imports (64) and external experts (256) allowed for this EA, plus MT4's defaults.
+  return @('<expert>', "name=$($names.Ea)", 'flags=343', 'window_num=0') + $inputs + @('</expert>')
 }
 
 # Attaches the EA to a chart of the terminal's last profile. The terminal must be closed: it rewrites
@@ -395,13 +406,25 @@ function Write-ConnectorChart([string]$Data, [hashtable]$Setup) {
   return @{ Profile = $profileName; Chart = $path }
 }
 
+# MT4's experts.ini is a binary file (400 as a 32-bit number first, 4388 bytes). AutoTrading is the number at
+# byte 36. Never rewrite it as text: that loses the trader's Expert Advisor options and WebRequest list.
+function Enable-ConnectorMt4AutoTrading([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path)) { return $false }
+  $bytes = [IO.File]::ReadAllBytes($Path)
+  if ($bytes.Length -ne 4388 -or [BitConverter]::ToInt32($bytes, 0) -ne 400) { return $false }
+  [BitConverter]::GetBytes([int]1).CopyTo($bytes, 36)
+  [IO.File]::WriteAllBytes($Path, $bytes)
+  return $true
+}
+
 function Enable-ConnectorAlgoTrading([string]$Data, [string]$Platform) {
   if ($Platform -eq 'mt5') {
     $common = [IO.Path]::Combine($Data, 'config', 'common.ini')
     if (Test-Path -LiteralPath $common) { Set-ConnectorIniValue $common 'Experts' 'Enabled' '1' $true }
   } else {
-    $null = [IO.Directory]::CreateDirectory([IO.Path]::Combine($Data, 'config'))
-    Set-ConnectorIniValue ([IO.Path]::Combine($Data, 'config', 'experts.ini')) 'Experts' 'Enabled' '1' $false
+    if (-not (Enable-ConnectorMt4AutoTrading ([IO.Path]::Combine($Data, 'config', 'experts.ini')))) {
+      Write-Host 'To place orders through the connector, also turn AutoTrading on in MetaTrader 4 (the toolbar button).'
+    }
   }
 }
 
@@ -502,14 +525,18 @@ function Install-ConnectorEa([string]$Tag, [string]$Data, [hashtable]$Names, [sc
   }
 }
 
-# "DLL loading is not allowed" lines for the connector in the newest MQL and terminal logs.
+# MT5 logs "DLL loading is not allowed" with the EA's name; MT4 logs "Cannot call 'wininet.dll::...', DLL is not
+# allowed" without it.
+$script:DllRefusalPattern = "ConnectorEA.*DLL loading is not allowed|'wininet\.dll::[A-Za-z]+', DLL is not allowed"
+
+# Those lines in the newest MQL and terminal logs.
 function Get-ConnectorDllRefusals([string]$Data, [hashtable]$Names) {
   $count = 0
   foreach ($dir in @([IO.Path]::Combine($Data, $Names.Mql, 'Logs'), [IO.Path]::Combine($Data, 'Logs'))) {
     $log = Get-ChildItem -LiteralPath $dir -Filter '*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not $log) { continue }
     try { $text = (Read-ConnectorText $log.FullName).Text } catch { continue }
-    $count += @($text -split "`r?`n" | Where-Object { $_ -match 'ConnectorEA' -and $_ -match 'DLL loading is not allowed' }).Count
+    $count += @($text -split "`r?`n" | Where-Object { $_ -match $script:DllRefusalPattern }).Count
   }
   return $count
 }
@@ -517,17 +544,20 @@ function Get-ConnectorDllRefusals([string]$Data, [hashtable]$Names) {
 # The EA only runs once the terminal is logged in. MetaTrader writes Login and Server to common.ini after a
 # login; without them it starts at a login window and the connector never starts. Say which it will be.
 function Get-ConnectorLoginHint([string]$Data, [hashtable]$Names) {
-  $ini = [IO.Path]::Combine($Data, 'config', 'common.ini')
-  $login = ''
-  $server = ''
-  if (Test-Path -LiteralPath $ini) {
-    $login = [string](Get-ConnectorIniValue $ini 'Common' 'Login')
-    $server = [string](Get-ConnectorIniValue $ini 'Common' 'Server')
-  }
+  $platform = if ($Names.Mql -eq 'MQL4') { 'mt4' } else { 'mt5' }
+  $server = Get-ConnectorLastServer $Data $platform
+  # MT4 has no readable login number; a server it holds data for means it has logged in.
+  $login = if ($platform -eq 'mt4') { $server } else { [string](Get-ConnectorIniValue ([IO.Path]::Combine($Data, 'config', 'common.ini')) 'Common' 'Login') }
   if ($login -and $login -ne '0' -and $server) {
     return "$($Names.App) last logged in to server $server and should sign in by itself. If it shows a login window, log in to your account."
   }
   return "ACTION NEEDED: log in to your account in $($Names.App) now (File, Login to Trade Account). The connector only starts after you are logged in."
+}
+
+# MT4 holds its log lines in memory for many minutes, so its EA also writes how it started to this file.
+# Remove it before starting the terminal.
+function Get-ConnectorStartStatePath([string]$Data, [hashtable]$Names) {
+  return [IO.Path]::Combine($Data, $Names.Mql, 'Files', 'connector-start.txt')
 }
 
 function Wait-ConnectorStarted([string]$Data, [hashtable]$Names, [datetime]$Since, [int]$DllRefusalsBefore = 0) {
@@ -535,7 +565,12 @@ function Wait-ConnectorStarted([string]$Data, [hashtable]$Names, [datetime]$Sinc
   $deadline = (Get-Date).AddSeconds(120)
   while ((Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 2
+    $state = ''
+    try { $state = [IO.File]::ReadAllText((Get-ConnectorStartStatePath $Data $Names)).Trim() } catch { $state = '' }
+    if ($state -ceq 'running' -or $state -ceq 'dll-blocked') { return $state }
     if ((Get-ConnectorDllRefusals $Data $Names) -gt $DllRefusalsBefore) { return 'dll-blocked' }
+    # An MT4 start line in the log can be an earlier run's, written out late: only the file counts there.
+    if ($Names.Mql -eq 'MQL4') { continue }
     $log = Get-ChildItem -LiteralPath $logs -Filter '*.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not $log -or $log.LastWriteTime -lt $Since) { continue }
     try { $text = (Read-ConnectorText $log.FullName).Text } catch { continue }
@@ -617,13 +652,13 @@ function Install-ConnectorMetaTrader([hashtable]$Names, [string]$Platform) {
 }
 
 # ---- Update: keep the terminal's connector settings, replace only the EA file -----------------------
-# Which chart settings let the EA use DLLs: MT5 expertmode bit 4, MT4 flags bit 16 (what the setup file writes).
+# Which chart settings let the EA use DLLs: MT5 expertmode bit 4, MT4 flags bit 64.
 # Returns $true / $false for the charts that carry the standard EA, $null when no chart carries it.
 function Get-ConnectorChartDllAllowed([string]$Data, [string]$Platform) {
   $names = Get-ConnectorNames $Platform
   $dirs = if ($Platform -eq 'mt5') { @([IO.Path]::Combine($Data, 'MQL5', 'Profiles', 'Charts'), [IO.Path]::Combine($Data, 'Profiles', 'Charts')) } else { @([IO.Path]::Combine($Data, 'profiles')) }
   $key = if ($Platform -eq 'mt5') { 'expertmode' } else { 'flags' }
-  $bit = if ($Platform -eq 'mt5') { 4 } else { 16 }
+  $bit = if ($Platform -eq 'mt5') { 4 } else { 64 }
   $seen = $false
   foreach ($root in $dirs) {
     if (-not (Test-Path -LiteralPath $root)) { continue }
@@ -653,6 +688,21 @@ function Resolve-ConnectorUpdateAsset([hashtable]$Names, [string]$InstalledFile,
   if ($InstalledFile -ceq $Names.NoDllFile) { return $Names.NoDllFile }
   if ($DllAllowed -eq $true) { return $Names.File }
   return $Names.NoDllFile
+}
+
+# MetaTrader 4 refused this connector its DLL import and no chart allows it now: an install from a setup file
+# before v1.0.26, or "Allow DLL imports" unticked. The update cannot repair it (MetaTrader removes a refused EA
+# from its chart, settings included) and the no-DLL build would not help. Call with MetaTrader closed: MT4 writes
+# its logs out when it exits.
+function Test-ConnectorMt4DllRefused([string]$Data, [string]$Platform) {
+  $names = Get-ConnectorNames $Platform
+  if ($Platform -ne 'mt4' -or (Test-Path -LiteralPath ([IO.Path]::Combine($Data, $names.Mql, 'Experts', $names.NoDllFile)))) { return $false }
+  if ((Get-ConnectorChartDllAllowed $Data $Platform) -eq $true) { return $false }
+  foreach ($log in @(Get-ChildItem -LiteralPath ([IO.Path]::Combine($Data, $names.Mql, 'Logs')) -Filter '*.log' -File -ErrorAction SilentlyContinue)) {
+    try { $text = (Read-ConnectorText $log.FullName).Text } catch { continue }
+    if ($text -match $script:DllRefusalPattern) { return $true }
+  }
+  return $false
 }
 
 # One entry per terminal that has the connector EA: the files to look at and what to do with each.
@@ -734,14 +784,21 @@ function Invoke-ConnectorUpdate {
       $wasRunning = @(Get-ConnectorTerminalProcesses $installPath $names.Exe).Count -gt 0
       $null = Stop-ConnectorTerminal $installPath $names
       $experts = [IO.Path]::Combine($terminal.Data, $names.Mql, 'Experts')
+      $broken = $false
       foreach ($item in ($entry.Plan | Where-Object { $_.Status -eq 'update' })) {
+        if ($item.Asset -cne $item.File -and (Test-ConnectorMt4DllRefused $terminal.Data $terminal.Platform)) {
+          $broken = $true; $failed++
+          Write-Host "DLL imports were blocked, so the connector never started in this $($names.App). Nothing was changed there. To repair it, download a new setup file from the connect page and run it."
+          continue
+        }
         $null = Install-ConnectorEaFile $stage $hashes $experts $item.Asset $item.File
         Write-Host "Updated $($item.File) ($($item.Build) build) to $tag."
       }
       if ($NoRestart -or -not $install -or -not $wasRunning) {
-        Write-Host "Done. The new connector loads the next time $($names.App) starts."
+        if (-not $broken) { Write-Host "Done. The new connector loads the next time $($names.App) starts." }
         continue
       }
+      Remove-Item -LiteralPath (Get-ConnectorStartStatePath $terminal.Data $names) -Force -ErrorAction SilentlyContinue
       $dllRefusals = Get-ConnectorDllRefusals $terminal.Data $names
       $since = Get-Date
       Write-Host "Starting $($names.App)..."
@@ -751,6 +808,7 @@ function Invoke-ConnectorUpdate {
       } else {
         Start-Process -FilePath (Join-Path $install.Path $names.Exe) -WorkingDirectory $install.Path
       }
+      if ($broken) { continue }
       switch (Wait-ConnectorStarted $terminal.Data $names $since $dllRefusals) {
         'running' { Write-Host "The connector $tag is running in $($names.App). The connect page shows the new version within a minute." }
         'dll-blocked' { $failed++; Write-Host "DLL imports are blocked for the connector, so $($names.App) did not start it. Open the EA's settings (Common tab), tick `"Allow DLL imports`", and click OK, or use the no-DLL build from the setup guide if your prop firm does not allow DLLs." }
@@ -818,6 +876,7 @@ function Invoke-ConnectorSetup {
     Write-Host (Get-ConnectorLoginHint $data $names)
     return
   }
+  Remove-Item -LiteralPath (Get-ConnectorStartStatePath $data $names) -Force -ErrorAction SilentlyContinue
   $dllRefusals = Get-ConnectorDllRefusals $data $names
   $since = Get-Date
   $arguments = @(if ($install.Portable) { '/portable' })
@@ -830,8 +889,12 @@ function Invoke-ConnectorSetup {
   Send-ConnectorSetupPing 'restarted' 'ok'
   $script:SetupStep = 'waiting_login'
   switch (Wait-ConnectorStarted $data $names $since $dllRefusals) {
-    'running' { Send-ConnectorSetupPing 'waiting_login' 'ok' 'ea_started'; Write-Host "The connector is running in $($names.App). Return to the connect page: it shows Connected within a minute." }
-    'dll-blocked' { Send-ConnectorSetupPing 'waiting_login' 'fail' 'dll_blocked'; Write-Host "DLL imports are blocked for the connector, so $($names.App) did not start it. Run this setup file again, or open the EA's settings (Common tab), tick `"Allow DLL imports`", and click OK. If your prop firm does not allow DLLs, use the no-DLL build from the setup guide instead." }
+    'running' {
+      Send-ConnectorSetupPing 'waiting_login' 'ok' 'ea_started'; Write-Host "The connector is running in $($names.App). Return to the connect page: it shows Connected within a minute."
+      # MT4 starts the EA before any login.
+      if ($setup.platform -eq 'mt4' -and -not (Get-ConnectorLastServer $data 'mt4')) { Write-Host (Get-ConnectorLoginHint $data $names) }
+    }
+    'dll-blocked' { $script:ExitCode = 1; Send-ConnectorSetupPing 'waiting_login' 'fail' 'dll_blocked'; [Console]::Error.WriteLine("Setup did not finish: DLL imports are blocked for the connector, so $($names.App) did not start it. Download a new setup file from the connect page and run it, or open the EA's settings (Common tab), tick `"Allow DLL imports`", and click OK. If your prop firm does not allow DLLs, use the no-DLL build from the setup guide instead.") }
     default { Send-ConnectorSetupPing 'waiting_login' 'ok' 'ea_start_unconfirmed'; Write-Host "$($names.App) is starting. $(Get-ConnectorLoginHint $data $names) The connector then starts by itself and the connect page shows Connected." }
   }
 }
