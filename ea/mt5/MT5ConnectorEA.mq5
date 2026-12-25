@@ -1,15 +1,15 @@
-#property version   "1.22"
+#property version   "1.27"
 #ifdef CONNECTOR_HOSTED_BUILD
-#property description "MT5 Connector v1.0.22 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.27 (hosted build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
 #ifdef CONNECTOR_NO_DLL_BUILD
-#property description "MT5 Connector v1.0.22 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.27 (no-DLL build) — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #else
-#property description "MT5 Connector v1.0.22 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
+#property description "MT5 Connector v1.0.27 — place/modify/cancel trading, Mode A/C SL/TP, signed ingest."
 #endif
 #endif
 
-#define CONNECTOR_VERSION "1.0.22"
+#define CONNECTOR_VERSION "1.0.27"
 
 input string Platform = "mt5";
 input string ConnectorId = "";
@@ -24,6 +24,9 @@ input bool   SignEnvelopes = true;
 // Set only on hosted cloud terminals by the provisioner. Leave empty on your own terminal.
 input string RunnerToken = "";
 input int    HistoryMaxRows = 1500;
+// Live ticks are opt-in by the server: it asks for them in its heartbeat answer only while something reads quotes
+// from this account. Set false to never send ticks, whatever the server asks.
+input bool   SendTicks = true;
 
 #define CONNECTOR_MAX_PERSISTED_SEQUENCE 9007199254740991
 #define CONNECTOR_MAX_RECOVERABLE_SEQUENCE 9007199254740990
@@ -39,6 +42,28 @@ string g_sequenceStateKey = "";
 bool     g_runnerStandby = false;
 datetime g_lastStandbyHeartbeat = 0;
 #define CONNECTOR_STANDBY_HEARTBEAT_SECONDS 60
+
+// ---- Live ticks (server-driven; see connectorTickApplyDirective).
+// The EA sends nothing until the heartbeat answer carries {"market_data":{"ticks":true,"interval_ms":1000,"watch":[..]}}.
+// An older server never sends it and an older EA ignores it, so either side can be updated first.
+#define CONNECTOR_TICK_SLOTS 24
+#define CONNECTOR_TICK_DEFAULT_INTERVAL_MS 1000
+#define CONNECTOR_TICK_MIN_INTERVAL_MS 250
+#define CONNECTOR_TICK_MAX_INTERVAL_MS 5000
+#define CONNECTOR_TICK_BACKOFF_MAX_SECONDS 60
+bool     g_ticksOn = false;
+int      g_ticksIntervalMs = CONNECTOR_TICK_DEFAULT_INTERVAL_MS;
+int      g_ticksTimerMs = 0;
+string   g_tickWatch = "|";
+datetime g_lastHeartbeatAt = 0;
+datetime g_ticksBackoffUntil = 0;
+int      g_ticksBackoffSeconds = 0;
+int      g_tickSlots = 0;
+string   g_tickSymbol[CONNECTOR_TICK_SLOTS];
+double   g_tickBid[CONNECTOR_TICK_SLOTS];
+double   g_tickAsk[CONNECTOR_TICK_SLOTS];
+double   g_tickLast[CONNECTOR_TICK_SLOTS];
+long     g_tickTimeMsc[CONNECTOR_TICK_SLOTS];
 
 // ---- Transport. Three builds from this one source:
 // - Standard build (this file): HTTP goes through WinINet, so the terminal needs no WebRequest
@@ -185,7 +210,7 @@ void connectorHostedTrimMarketWatch()
    for(int index = SymbolsTotal(true) - 1; index >= 0; index--)
      {
       string symbolName = SymbolName(index, true);
-      if(symbolName != _Symbol)
+      if(symbolName != _Symbol && !connectorTickSymbolListed(g_tickWatch, symbolName))
          SymbolSelect(symbolName, false);
      }
   }
@@ -205,6 +230,16 @@ bool connectorHostedValidateRuntime()
    return(true);
   }
 #endif
+
+// Tells the setup file how this start went: the day's log also holds the lines of earlier runs.
+void connectorWriteStartState(string state)
+  {
+   int handle = FileOpen("connector-start.txt", FILE_WRITE | FILE_TXT | FILE_ANSI);
+   if(handle == INVALID_HANDLE)
+      return;
+   FileWriteString(handle, state);
+   FileClose(handle);
+  }
 
 int OnInit()
   {
@@ -234,15 +269,17 @@ int OnInit()
    g_ingestBaseUrl = connectorTrimBaseUrl(IngestUrl);
    g_sequenceStateKey = legacySequencePrefix() + ConnectorId;
    connectorRestoreIngestSequence();
+   connectorSendSetupDiagnostic(true);
    if(SnapshotRequired)
       connectorPushSnapshot();
    EventSetTimer(HeartbeatSeconds);
 #ifdef CONNECTOR_HOSTED_BUILD
-   Print("MT5 Connector v1.0.22 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
+   Print("MT5 Connector v1.0.27 (hosted build): timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes);
 #else
-   Print("MT5 Connector v1.0.22: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
+   Print("MT5 Connector v1.0.27: timer=", HeartbeatSeconds, "s base=", g_ingestBaseUrl, " signed=", SignEnvelopes,
          " transport=", (g_directHttp ? "direct" : "webrequest"));
 #endif
+   connectorWriteStartState("running");
    return(INIT_SUCCEEDED);
   }
 
@@ -265,20 +302,31 @@ void OnTimer()
    if(TimeLocal() - g_hostedLastMarketWatchTrim >= HOSTED_MARKET_WATCH_TRIM_SECONDS)
       connectorHostedTrimMarketWatch();
 #endif
+   connectorSendSetupDiagnostic(false);
    if(g_runnerStandby)
      {
+      connectorTickSetOn(false, 0);
       if(TimeLocal() - g_lastStandbyHeartbeat < CONNECTOR_STANDBY_HEARTBEAT_SECONDS)
          return;
       g_lastStandbyHeartbeat = TimeLocal();
      }
+   // While ticks run the timer fires every interval_ms; the heartbeat keeps its own cadence.
+   if(g_ticksOn && TimeLocal() - g_lastHeartbeatAt < HeartbeatSeconds)
+     {
+      connectorTickPush();
+      return;
+     }
+   g_lastHeartbeatAt = TimeLocal();
    bool wasStandby = g_runnerStandby;
    string responseBody = connectorPostMinimalRoute("heartbeat", "{}");
    if(StringLen(responseBody) == 0 || g_runnerStandby)
       return;
+   connectorTickApplyDirective(responseBody);
    // Back from standby: send a fresh snapshot (no data was sent while on standby).
    if(wasStandby || connectorResponseRequestsSnapshot(responseBody))
       connectorPushSnapshot();
    connectorDrainPendingCommands(responseBody);
+   connectorTickPush();
   }
 
 void OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeRequest& request, const MqlTradeResult& result)
@@ -496,6 +544,16 @@ string connectorSnapshotCompleteJson(bool listsComplete)
    return(",\"snapshot_complete\":true");
   }
 
+// Snapshot accounts[].trade_allowed: the terminal's own answer to "can this login trade?" (ACCOUNT_TRADE_ALLOWED
+// is false for an investor, read-only password; MT4 reads it with AccountInfoInteger too). A disconnected terminal
+// answers false for everything, so it is left out then: the server reads a missing field as unknown, never as read-only.
+string connectorAccountTradeAllowedJson()
+  {
+   if(TerminalInfoInteger(TERMINAL_CONNECTED) == 0)
+      return("");
+   return(AccountInfoInteger(ACCOUNT_TRADE_ALLOWED) != 0 ? ",\"trade_allowed\":true" : ",\"trade_allowed\":false");
+  }
+
 string connectorBuildSnapshotInnerPayload()
   {
    string login = IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN));
@@ -514,7 +572,8 @@ string connectorBuildSnapshotInnerPayload()
       "[{\"login\":\"" + login +
       "\",\"server\":\"" + server +
       "\",\"trade_mode\":\"" + tradeMode +
-      "\",\"currency\":\"" + currency +
+      "\"" + connectorAccountTradeAllowedJson() +
+      ",\"currency\":\"" + currency +
       "\",\"balance\":" + DoubleToString(balance, 2) +
       ",\"equity\":" + DoubleToString(equity, 2) +
       ",\"margin\":" + DoubleToString(margin, 2) +
@@ -1767,6 +1826,24 @@ void connectorExecuteClosePositionCommand(string commandObject)
    connectorPostCommandResultDetailed(commandIdentifier, true, ticket, tradeResult.retcode, tradeResult.comment, fillEvidence);
   }
 
+// True while the terminal still lists the pending order (cancel ack, EA 1.0.23+).
+bool connectorMt5OrderStillPending(long ticket)
+  {
+   return(OrderSelect((ulong)ticket));
+  }
+
+// Waits up to ~1 s for a removed pending order to leave the terminal's order list.
+bool connectorMt5CancelConfirmed(long ticket)
+  {
+   for(int attempt = 0; attempt < 10; attempt++)
+     {
+      if(!connectorMt5OrderStillPending(ticket))
+         return(true);
+      Sleep(100);
+     }
+   return(false);
+  }
+
 void connectorExecuteCancelOrderCommand(string commandObject)
   {
    string commandIdentifier = connectorExtractJsonStringField(commandObject, "command_id");
@@ -1779,6 +1856,17 @@ void connectorExecuteCancelOrderCommand(string commandObject)
      {
       connectorPostCommandResultDetailed(commandIdentifier, false, 0, 0, "order_id required");
       return;
+     }
+
+   // Volume already executed when the cancel is sent (a partly filled pending
+   // order keeps working with the rest), so a replacement is sized from it.
+   string filledJson = "";
+   if(OrderSelect((ulong)orderTicket))
+     {
+      double filledVolume = OrderGetDouble(ORDER_VOLUME_INITIAL) - OrderGetDouble(ORDER_VOLUME_CURRENT);
+      if(filledVolume < 0.0)
+         filledVolume = 0.0;
+      filledJson = ",\"filled_quantity\":" + DoubleToString(filledVolume, 8);
      }
 
    MqlTradeRequest tradeRequest;
@@ -1804,7 +1892,25 @@ void connectorExecuteCancelOrderCommand(string commandObject)
       );
       return;
      }
-   connectorPostCommandResultDetailed(commandIdentifier, true, orderTicket, tradeResult.retcode, tradeResult.comment);
+   // The cancel ack says whether the order is really gone (EA 1.0.23+). A
+   // removal the server accepted but the terminal still lists is unknown, never
+   // a confirmed cancel: the caller must not place a replacement.
+   if(!connectorMt5CancelConfirmed(orderTicket))
+     {
+      connectorPostCommandResultDetailed(
+         commandIdentifier,
+         false,
+         orderTicket,
+         tradeResult.retcode,
+         "cancel sent but the order is still listed: outcome unknown",
+         ",\"indeterminate\":true,\"cancel_confirmed\":false" + filledJson
+      );
+      return;
+     }
+   connectorPostCommandResultDetailed(
+      commandIdentifier, true, orderTicket, tradeResult.retcode, tradeResult.comment,
+      ",\"cancel_confirmed\":true" + filledJson
+   );
   }
 
 void connectorExecuteModifyOrderCommand(string commandObject)
@@ -2266,6 +2372,358 @@ string connectorHmacSha256Hex(string secretValue, string messageValue)
    return(hexResult);
   }
 
+// Symbols of the open positions and pending orders ("|A|B|").
+string connectorTickAccountSymbols()
+  {
+   string list = "|";
+   int count = 0;
+   for(int index = PositionsTotal() - 1; index >= 0 && count < CONNECTOR_TICK_SLOTS; index--)
+     {
+      string name = PositionGetSymbol(index);
+      if(StringLen(name) > 0 && !connectorTickSymbolListed(list, name))
+        {
+         list += name + "|";
+         count++;
+        }
+     }
+   for(int orderIndex = OrdersTotal() - 1; orderIndex >= 0 && count < CONNECTOR_TICK_SLOTS; orderIndex--)
+     {
+      if(OrderGetTicket(orderIndex) == 0)
+         continue;
+      string orderSymbol = OrderGetString(ORDER_SYMBOL);
+      if(StringLen(orderSymbol) > 0 && !connectorTickSymbolListed(list, orderSymbol))
+        {
+         list += orderSymbol + "|";
+         count++;
+        }
+     }
+   return(list);
+  }
+
+// The terminal's latest tick. time_msc is trade-server wall-clock milliseconds.
+bool connectorTickRead(string symbol, double &bid, double &ask, double &last, long &timeMsc)
+  {
+   MqlTick tick;
+   if(!SymbolInfoTick(symbol, tick))
+      return(false);
+   bid = tick.bid;
+   ask = tick.ask;
+   last = tick.last;
+   timeMsc = (long)tick.time_msc;
+   return(true);
+  }
+
+// Trade-server time minus UTC, so the server can turn time_msc into UTC. Left out when the terminal is offline.
+string connectorTickServerOffsetJson()
+  {
+   if(TerminalInfoInteger(TERMINAL_CONNECTED) == 0)
+      return("");
+   return(",\"server_offset_s\":" + IntegerToString(connectorServerUtcOffsetSeconds()));
+  }
+
+// ---- Live ticks. Which symbols: the account's own positions and orders, plus the watch list the server asked
+// for (at most CONNECTOR_TICK_SLOTS in all, the account's first). How often: one batch per timer tick, at most
+// one row per symbol and only for symbols whose quote changed since the last batch (coalescing), so the rate per
+// symbol never passes 1000/interval_ms updates a second (interval_ms is 250 or more). A price that is not known
+// is left out of the row, never sent as 0.
+bool connectorTickSymbolListed(string list, string symbol)
+  {
+   return(StringFind(list, "|" + symbol + "|", 0) >= 0);
+  }
+
+// Next name of a "|A|B|" list; cursor starts at 1. Empty string at the end.
+string connectorTickNextName(string list, int &cursor)
+  {
+   if(cursor >= StringLen(list))
+      return("");
+   int separator = StringFind(list, "|", cursor);
+   if(separator < 0)
+      return("");
+   string name = StringSubstr(list, cursor, separator - cursor);
+   cursor = separator + 1;
+   return(name);
+  }
+
+string connectorTickParseWatch(string directiveObject)
+  {
+   string list = "|";
+   int fieldStart = StringFind(directiveObject, "\"watch\"", 0);
+   if(fieldStart < 0)
+      return(list);
+   int open = StringFind(directiveObject, "[", fieldStart);
+   if(open < 0)
+      return(list);
+   int close = StringFind(directiveObject, "]", open);
+   if(close < open)
+      return(list);
+   int cursor = open + 1;
+   int count = 0;
+   while(cursor < close && count < CONNECTOR_TICK_SLOTS)
+     {
+      int quoteOpen = StringFind(directiveObject, "\"", cursor);
+      if(quoteOpen < 0 || quoteOpen > close)
+         break;
+      int quoteClose = StringFind(directiveObject, "\"", quoteOpen + 1);
+      if(quoteClose < 0 || quoteClose > close)
+         break;
+      string name = StringSubstr(directiveObject, quoteOpen + 1, quoteClose - quoteOpen - 1);
+      cursor = quoteClose + 1;
+      if(StringLen(name) < 1 || StringLen(name) > 32 || StringFind(name, "|", 0) >= 0 || StringFind(name, "\\", 0) >= 0)
+         continue;
+      if(!connectorTickSymbolListed(list, name))
+        {
+         list += name + "|";
+         count++;
+        }
+     }
+   return(list);
+  }
+
+// Switches between the plain heartbeat timer and the millisecond timer that carries ticks.
+void connectorTickSetOn(bool wantTicks, int intervalMs)
+  {
+   if(wantTicks == g_ticksOn && (!wantTicks || intervalMs == g_ticksTimerMs))
+      return;
+   EventKillTimer();
+   g_ticksOn = wantTicks;
+   g_tickSlots = 0;
+   g_ticksBackoffSeconds = 0;
+   g_ticksBackoffUntil = 0;
+   if(wantTicks)
+     {
+      g_ticksTimerMs = intervalMs;
+      EventSetMillisecondTimer(intervalMs);
+      Print("Connector: live ticks on, every ", intervalMs, " ms");
+     }
+   else
+     {
+      g_ticksTimerMs = 0;
+      g_tickWatch = "|";
+      EventSetTimer(HeartbeatSeconds);
+      Print("Connector: live ticks off");
+     }
+  }
+
+// Reads the "market_data" block of an ingest answer. No block, or SendTicks=false, or a standby EA: no ticks.
+void connectorTickApplyDirective(string responseBody)
+  {
+   bool wantTicks = false;
+   int intervalMs = g_ticksIntervalMs;
+   if(SendTicks && !g_runnerStandby)
+     {
+      string directive = connectorExtractJsonObjectField(responseBody, "market_data");
+      if(StringLen(directive) > 1 && connectorExtractJsonBoolField(directive, "ticks", false))
+        {
+         wantTicks = true;
+         intervalMs = connectorExtractJsonIntField(directive, "interval_ms", CONNECTOR_TICK_DEFAULT_INTERVAL_MS);
+         if(intervalMs < CONNECTOR_TICK_MIN_INTERVAL_MS)
+            intervalMs = CONNECTOR_TICK_MIN_INTERVAL_MS;
+         if(intervalMs > CONNECTOR_TICK_MAX_INTERVAL_MS)
+            intervalMs = CONNECTOR_TICK_MAX_INTERVAL_MS;
+         g_ticksIntervalMs = intervalMs;
+         g_tickWatch = connectorTickParseWatch(directive);
+        }
+     }
+   connectorTickSetOn(wantTicks, intervalMs);
+  }
+
+int connectorTickSlot(string symbol)
+  {
+   for(int index = 0; index < g_tickSlots; index++)
+      if(g_tickSymbol[index] == symbol)
+         return(index);
+   if(g_tickSlots >= CONNECTOR_TICK_SLOTS)
+      return(-1);
+   if(!SymbolSelect(symbol, true))
+      return(-1);  // the broker has no such symbol on this account
+   int slot = g_tickSlots;
+   g_tickSlots++;
+   g_tickSymbol[slot] = symbol;
+   g_tickBid[slot] = 0.0;
+   g_tickAsk[slot] = 0.0;
+   g_tickLast[slot] = 0.0;
+   g_tickTimeMsc[slot] = 0;
+   return(slot);
+  }
+
+// Drops the state of symbols that are no longer wanted, so a changing watch list never fills the slots.
+void connectorTickPrune(string wanted)
+  {
+   int kept = 0;
+   for(int index = 0; index < g_tickSlots; index++)
+     {
+      if(!connectorTickSymbolListed(wanted, g_tickSymbol[index]))
+         continue;
+      if(kept != index)
+        {
+         g_tickSymbol[kept] = g_tickSymbol[index];
+         g_tickBid[kept] = g_tickBid[index];
+         g_tickAsk[kept] = g_tickAsk[index];
+         g_tickLast[kept] = g_tickLast[index];
+         g_tickTimeMsc[kept] = g_tickTimeMsc[index];
+        }
+      kept++;
+     }
+   g_tickSlots = kept;
+  }
+
+// The account's own symbols first, then the server's watch list, never more than the slot count.
+string connectorTickWantedSymbols()
+  {
+   string wanted = connectorTickAccountSymbols();
+   int count = 0;
+   int cursor = 1;
+   while(StringLen(connectorTickNextName(wanted, cursor)) > 0)
+      count++;
+   cursor = 1;
+   while(count < CONNECTOR_TICK_SLOTS)
+     {
+      string name = connectorTickNextName(g_tickWatch, cursor);
+      if(StringLen(name) < 1)
+         break;
+      if(!connectorTickSymbolListed(wanted, name))
+        {
+         wanted += name + "|";
+         count++;
+        }
+     }
+   return(wanted);
+  }
+
+// One batch of changed quotes as an ingest payload, or "" when nothing changed.
+string connectorTickBuildBatch()
+  {
+   string wanted = connectorTickWantedSymbols();
+   connectorTickPrune(wanted);
+   string rows = "";
+   int rowCount = 0;
+   int cursor = 1;
+   while(rowCount < CONNECTOR_TICK_SLOTS)
+     {
+      string symbol = connectorTickNextName(wanted, cursor);
+      if(StringLen(symbol) < 1)
+         break;
+      int slot = connectorTickSlot(symbol);
+      if(slot < 0)
+         continue;
+      double bid = 0.0;
+      double ask = 0.0;
+      double last = 0.0;
+      long timeMsc = 0;
+      if(!connectorTickRead(symbol, bid, ask, last, timeMsc))
+         continue;
+      if(bid == g_tickBid[slot] && ask == g_tickAsk[slot] && last == g_tickLast[slot] && timeMsc == g_tickTimeMsc[slot])
+         continue;
+      g_tickBid[slot] = bid;
+      g_tickAsk[slot] = ask;
+      g_tickLast[slot] = last;
+      g_tickTimeMsc[slot] = timeMsc;
+      string row = "{\"symbol\":\"" + connectorJsonEscape(symbol) + "\"";
+      if(bid > 0.0)
+         row += ",\"bid\":\"" + connectorPriceText(symbol, bid) + "\"";
+      if(ask > 0.0)
+         row += ",\"ask\":\"" + connectorPriceText(symbol, ask) + "\"";
+      if(last > 0.0)
+         row += ",\"last\":\"" + connectorPriceText(symbol, last) + "\"";
+      if(timeMsc > 0)
+         row += ",\"time_msc\":" + IntegerToString(timeMsc);
+      row += "}";
+      if(rowCount > 0)
+         rows += ",";
+      rows += row;
+      rowCount++;
+     }
+   if(rowCount == 0)
+      return("");
+   return("{\"ticks\":[" + rows + "]" + connectorTickServerOffsetJson() + "}");
+  }
+
+// Sends one batch. A failed send backs off (2 s doubling to a minute) and drops that batch: ticks are a latest-value
+// feed, the next change carries the current quote. The answer's market_data block can switch ticks off at once.
+void connectorTickPush()
+  {
+   if(!g_ticksOn || g_runnerStandby)
+      return;
+   if(TimeLocal() < g_ticksBackoffUntil)
+      return;
+   string batch = connectorTickBuildBatch();
+   if(StringLen(batch) < 1)
+      return;
+   string responseBody = connectorPostMinimalRoute("ticks", batch);
+   if(StringLen(responseBody) == 0)
+     {
+      g_ticksBackoffSeconds = (g_ticksBackoffSeconds < 1) ? 2 : MathMin(g_ticksBackoffSeconds * 2, CONNECTOR_TICK_BACKOFF_MAX_SECONDS);
+      g_ticksBackoffUntil = TimeLocal() + g_ticksBackoffSeconds;
+      return;
+     }
+   g_ticksBackoffSeconds = 0;
+   connectorTickApplyDirective(responseBody);
+  }
+
+// ---- Setup diagnostic: before the first full heartbeat the EA tells the server how it sees itself (version,
+// terminal build, DLL / WebRequest permission, connected and logged in, trading allowed, last transport error).
+// Same signed envelope and HTTP code as every other request, sent to the "setup-ping" route with sequence 0
+// (the route keeps no sequence, so the heartbeat sequence is untouched). It repeats once a minute until the
+// account is logged in (the "EA loaded but not logged in yet" state), then stops. No account data is sent.
+#define CONNECTOR_DIAGNOSTIC_INTERVAL_SECONDS 60
+#define CONNECTOR_DIAGNOSTIC_MAX_ATTEMPTS 30
+long     g_lastTransportError = 0;
+datetime g_lastDiagnosticAt = 0;
+int      g_diagnosticAttempts = 0;
+bool     g_diagnosticDone = false;
+string connectorJsonBool(bool value)
+  {
+   return(value ? "true" : "false");
+  }
+
+// Inner payload of the diagnostic: keys sorted, no spaces, like the envelope. webrequest_allowed is only
+// present where it is known (the no-DLL build, which delivers it through WebRequest).
+string connectorBuildDiagnosticJson(long terminalBuild, bool dllAllowed, bool webRequestKnown, bool webRequestAllowed, bool connected, bool loggedIn, bool tradeAllowed, long lastError)
+  {
+   return(
+      "{\"build\":" + IntegerToString(terminalBuild) +
+      ",\"connected\":" + connectorJsonBool(connected) +
+      ",\"dll_allowed\":" + connectorJsonBool(dllAllowed) +
+      ",\"ea_version\":\"" + CONNECTOR_VERSION +
+      "\",\"last_error\":" + IntegerToString(lastError) +
+      ",\"logged_in\":" + connectorJsonBool(loggedIn) +
+      ",\"source\":\"ea\"" +
+      ",\"trade_allowed\":" + connectorJsonBool(tradeAllowed) +
+      (webRequestKnown ? ",\"webrequest_allowed\":" + connectorJsonBool(webRequestAllowed) : "") +
+      "}"
+   );
+  }
+
+void connectorSendSetupDiagnostic(bool force)
+  {
+   if(g_diagnosticDone || StringLen(g_ingestBaseUrl) < 8)
+      return;
+   if(!force && TimeLocal() - g_lastDiagnosticAt < CONNECTOR_DIAGNOSTIC_INTERVAL_SECONDS)
+      return;
+   g_lastDiagnosticAt = TimeLocal();
+   g_diagnosticAttempts++;
+   bool connected = (bool)TerminalInfoInteger(TERMINAL_CONNECTED);
+   bool loggedIn = connected && AccountInfoInteger(ACCOUNT_LOGIN) > 0;
+   bool tradeAllowed = (bool)TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) && (bool)MQLInfoInteger(MQL_TRADE_ALLOWED);
+   bool dllAllowed = (bool)MQLInfoInteger(MQL_DLLS_ALLOWED);
+   string inner = connectorBuildDiagnosticJson(
+      (long)TerminalInfoInteger(TERMINAL_BUILD),
+      dllAllowed,
+      !g_directHttp,
+      !g_directHttp,
+      connected,
+      loggedIn,
+      tradeAllowed,
+      g_lastTransportError
+   );
+   string responseText = "";
+   int httpCode = connectorPostMinimalRouteAttempt("setup-ping", inner, 0, responseText);
+   bool sent = (httpCode >= 200 && httpCode <= 299);
+   // Done once delivered with the account logged in; a server without the route (404) or too many tries also end it.
+   if((sent && loggedIn) || httpCode == 404 || g_diagnosticAttempts >= CONNECTOR_DIAGNOSTIC_MAX_ATTEMPTS)
+      g_diagnosticDone = true;
+  }
+
 int connectorPostMinimalRouteAttempt(
    string routeSuffix,
    string innerPayloadJson,
@@ -2319,6 +2777,7 @@ int connectorPostMinimalRouteAttempt(
       if(httpCode == -1)
         {
          int lastErrorCode = GetLastError();
+         g_lastTransportError = lastErrorCode;
          Print("Connector WebRequest failed route=", routeSuffix, " err=", lastErrorCode);
          if(lastErrorCode == 4014)
             Print("Connector err 4014: add the ingest URL under Tools > Options > Expert Advisors > Allow WebRequest for listed URL.");
@@ -2440,7 +2899,7 @@ void connectorUpdateRunnerRole(string responseText)
 
 string connectorPostMinimalRoute(string routeSuffix, string innerPayloadJson)
   {
-   if(g_runnerStandby && (routeSuffix == "events" || routeSuffix == "snapshot"))
+   if(g_runnerStandby && (routeSuffix == "events" || routeSuffix == "snapshot" || routeSuffix == "ticks"))
       return("");  // standby: the cloud terminal reports this account
    if(g_ingestSequence > CONNECTOR_MAX_RECOVERABLE_SEQUENCE)
      {

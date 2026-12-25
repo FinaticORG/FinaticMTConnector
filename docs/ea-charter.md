@@ -121,6 +121,65 @@ seconds. If it finds the order it reports it as accepted with its ticket. If not
 `"indeterminate": true` in `ea_result`; the order may still execute, so the caller must not blindly retry. MT4 also signs
 and posts text as UTF-8 (as MT5 does), so non-ASCII symbols and comments match what the server verifies.
 
+## Cancel acknowledgement (EA 1.0.23+)
+
+`cancel_order` reports whether the order is really gone, so a caller can place a replacement (a size change is a cancel
+and a new order) only after a confirmed cancel. After the trade server accepts the removal (MT5 `TRADE_ACTION_REMOVE`,
+MT4 `OrderDelete`) the EA checks the terminal's order list for up to about one second and puts in `ea_result`:
+
+- `"cancel_confirmed": true` with `accepted=true`: the order is no longer pending. MT5 also adds `"filled_quantity"`
+  (initial volume minus remaining volume, read just before the removal), so a partly filled order's replacement is sized
+  from what really executed.
+- `"cancel_confirmed": false` with `accepted=false` and `"indeterminate": true`: the removal was accepted but the order
+  is still listed. The outcome is unknown; the caller must not place a replacement.
+
+An EA without the field (1.0.22 and older) sends the plain ack it always did. Core keeps handling that ack as before and
+flags the size change `ea_update_required` (the safe path needs the newer EA). No EA is cut off for its version.
+
+## Read-only (investor) logins (EA 1.0.23+)
+
+The snapshot's `accounts[]` rows carry `trade_allowed`: the terminal's own answer to "can this login trade?" (MT5
+`ACCOUNT_TRADE_ALLOWED`; MT4 `AccountInfoInteger(ACCOUNT_TRADE_ALLOWED)`). It is `false` when the login is an investor
+(read-only) password, whichever password the owner said they gave, so the terminal decides. Core stores it as
+`integration.accounts.trading_allowed` and refuses orders on `false`; positions, orders and history sync as usual.
+A disconnected terminal answers `false` for everything, so the EA leaves the field out then; a missing field (a
+disconnected terminal, or an EA 1.0.22 and older) is unknown, never read-only.
+
+## Live ticks (EA 1.0.23+)
+
+The EA can push live quotes for the market-data price table. It is **server-driven and off by default**: the heartbeat
+answer carries a `market_data` block only while something reads quotes from this account,
+
+```json
+{"runner": "active", "market_data": {"ticks": true, "interval_ms": 1000, "watch": ["EURUSD", "XAUUSD"]}}
+```
+
+and the EA sends ticks only while the block is present. A server that never sends it, an EA that predates the field,
+and an EA with the input `SendTicks=false` all send nothing, so either side can be updated first and no EA is cut off.
+
+- **Symbols.** The symbols of the account's open positions and pending orders, plus the `watch` list the server asked for,
+  at most 24 in all (the account's own come first). A watch symbol is added to Market Watch if the broker has it; on a
+  hosted terminal the periodic Market Watch trim keeps watched symbols.
+- **Rate.** One `POST .../ticks` batch per timer tick, `interval_ms` apart (default 1000, never below 250, so at most four
+  updates a second per symbol). A batch carries only symbols whose bid, ask, last or time changed since the previous
+  batch, one row each (the latest quote; ticks in between are coalesced away). Nothing changed: nothing is sent. The
+  heartbeat keeps its own 15 s cadence on the same timer.
+- **Row.** `{"symbol", "bid", "ask", "last", "time_msc"}`; prices are strings in the symbol's digits. A price the terminal
+  does not know (no quote, MT4's missing last price) is **left out**, never sent as `0`. `time_msc` is trade-server wall
+  clock in milliseconds (MT4: whole seconds times 1000); the batch carries `server_offset_s` (server minus UTC) so the
+  server can derive UTC. MT4 has no server clock, so it sends the offset only when the last quote is fresh (within a
+  minute of a whole quarter hour); otherwise the tick time is unknown and the server uses its receive time. Core marks the
+  broker feed's delay as unknown.
+- **Failure.** A failed send drops that batch (ticks are a latest-value feed) and backs the ticks off 2 s, doubling to
+  60 s. The answer's `market_data` block can switch ticks off at once; a standby EA sends none.
+- **Cost.** Per timer tick: at most 24 quote reads (MT4: three `MarketInfo` calls each), one string build, one HMAC over the
+  batch and one HTTPS POST. A batch row is about 85 bytes, so the worst case (24 symbols all changing every second) is
+  about 2 KB of body a second per terminal plus the envelope and HTTP headers; a typical account with a few open symbols
+  is a few hundred bytes a second. This is computed from the test fixtures (`tests/unit/test_mql_live_ticks.py` caps the
+  payload per symbol); CPU on a real terminal has not been measured, and is part of proving the feature live.
+
+The server side (route, store and gate) is described in FinaticBackground and FinaticCore `market-data-streaming.md`.
+
 ## MT5 stop-limit orders (EA 1.0.22+)
 
 `place_order` accepts `order_type: "stop_limit"` on MT5: `stop_price` is the trigger (`MqlTradeRequest.price`) and
@@ -129,3 +188,14 @@ and posts text as UTF-8 (as MT5 does), so non-ASCII symbols and comments match w
 pending orders. `modify_order` on a stop-limit order edits the limit with `price` and the trigger with `stop_price`.
 MT4 has no stop-limit order and still refuses it (`unsupported order_type`). Older EAs refuse it the same way, so Core
 refuses a stop-limit before queueing unless the plugin reports 1.0.22 or newer.
+
+## Setup diagnostic (EA 1.0.23+)
+
+Before the first full heartbeat the EA posts one small diagnostic to `setup-ping` (a sibling of `heartbeat`,
+sequence 0, so the heartbeat sequence is untouched), through the same `connectorPostMinimalRouteAttempt` HTTP and
+signing code as every other request. Payload: `build` (terminal build), `connected`, `logged_in`,
+`dll_allowed`, `trade_allowed`, `ea_version`, `last_error` (the last WebRequest error, for example 4014/4060 when
+the URL is not allowed) and, in the no-DLL build only, `webrequest_allowed`. It exists for the state where the EA
+has loaded but the account is not logged in yet, so it repeats once a minute until the account is logged in
+(at most 30 tries), and stops at once on a server without the route (404). No account number, balance or
+secret is sent.

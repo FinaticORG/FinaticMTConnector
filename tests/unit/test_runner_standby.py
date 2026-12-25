@@ -148,7 +148,7 @@ def test_legacy_ea_runner_token_and_standby(platform: str) -> None:
     assert drain.split("\n", 3)[2].strip() == "if(g_runnerStandby)"
     post = source.split("string connectorPostMinimalRoute(", 1)[1]
     assert re.search(
-        r'if\(g_runnerStandby && \(routeSuffix == "events" \|\| routeSuffix == "snapshot"\)\)',
+        r'if\(g_runnerStandby && \(routeSuffix == "events" \|\| routeSuffix == "snapshot" \|\| routeSuffix == "ticks"\)\)',
         post.split("\n", 4)[2],
     )
     assert "CONNECTOR_STANDBY_HEARTBEAT_SECONDS 60" in source

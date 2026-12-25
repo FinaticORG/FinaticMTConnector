@@ -25,12 +25,12 @@ permissions:
 
 jobs:
   actionlint:
-    uses: FinaticORG/.github/.github/workflows/reusable-actionlint.yml@main
+    uses: FinaticORG/.github/.github/workflows/reusable-actionlint.yml@9b4ce4ed702142045d66d2d06cdca9330f4f56a9 # .github main
     with:
       strict: true
 
   gitleaks:
-    uses: FinaticORG/.github/.github/workflows/reusable-gitleaks.yml@main
+    uses: FinaticORG/.github/.github/workflows/reusable-gitleaks.yml@9b4ce4ed702142045d66d2d06cdca9330f4f56a9 # .github main
     with:
       strict: true
       scan-mode: no-git
@@ -40,7 +40,7 @@ jobs:
       github.actor != 'dependabot[bot]' &&
       (github.event_name == 'schedule' ||
        github.event_name == 'workflow_dispatch')
-    uses: FinaticORG/.github/.github/workflows/reusable-osv.yml@main
+    uses: FinaticORG/.github/.github/workflows/reusable-osv.yml@9b4ce4ed702142045d66d2d06cdca9330f4f56a9 # .github main
     with:
       strict: true
 
@@ -49,7 +49,7 @@ jobs:
       github.actor != 'dependabot[bot]' &&
       (github.event_name == 'schedule' ||
        github.event_name == 'workflow_dispatch')
-    uses: FinaticORG/.github/.github/workflows/reusable-licenses-pip.yml@main
+    uses: FinaticORG/.github/.github/workflows/reusable-licenses-pip.yml@9b4ce4ed702142045d66d2d06cdca9330f4f56a9 # .github main
     with:
       strict: true
 
@@ -58,6 +58,6 @@ jobs:
       github.actor != 'dependabot[bot]' &&
       (github.event_name == 'schedule' ||
        github.event_name == 'workflow_dispatch')
-    uses: FinaticORG/.github/.github/workflows/reusable-codeql.yml@main
+    uses: FinaticORG/.github/.github/workflows/reusable-codeql.yml@9b4ce4ed702142045d66d2d06cdca9330f4f56a9 # .github main
     with:
       languages: '["python"]'

@@ -12,6 +12,11 @@ on:
           - patch
           - minor
           - major
+      version:
+        description: "Optional explicit version (for example 1.0.22) when several reviewed versions landed without tags; must equal pyproject and EA versions. Overrides bump."
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -52,10 +57,29 @@ jobs:
         shell: bash
         env:
           BUMP_TYPE: ${{ github.event.inputs.bump }}
+          EXPLICIT_VERSION: ${{ github.event.inputs.version }}
         run: |
           latest_tag="$(git tag -l 'v*' --sort=-v:refname | head -n 1)"
           if [[ -z "$latest_tag" ]]; then
             latest_tag="v0.1.0"
+          fi
+          if [[ -n "$EXPLICIT_VERSION" ]]; then
+            if [[ ! "$EXPLICIT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Explicit version must be <major>.<minor>.<patch>."
+              exit 1
+            fi
+            if git rev-parse --verify --quiet "refs/tags/v$EXPLICIT_VERSION" >/dev/null; then
+              echo "Tag v$EXPLICIT_VERSION already exists."
+              exit 1
+            fi
+            if [[ "$(printf '%s\n%s\n' "${latest_tag#v}" "$EXPLICIT_VERSION" | sort -V | tail -n 1)" != "$EXPLICIT_VERSION" ]]; then
+              echo "Explicit version must be newer than $latest_tag."
+              exit 1
+            fi
+            echo "latest_tag=$latest_tag" >> "$GITHUB_OUTPUT"
+            echo "next_version=$EXPLICIT_VERSION" >> "$GITHUB_OUTPUT"
+            echo "next_tag=v$EXPLICIT_VERSION" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           latest_version="${latest_tag#v}"
           IFS='.' read -r major minor patch <<< "$latest_version"

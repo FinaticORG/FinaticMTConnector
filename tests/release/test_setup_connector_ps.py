@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from conftest import PingServer
 
 ROOT = Path(__file__).parents[2]
 SCRIPT = ROOT / "scripts/install/setup-connector.ps1"
@@ -53,7 +54,7 @@ def ps(
         text=True,
         check=False,
         timeout=60,
-        env={**os.environ, **(env or {})},
+        env={**os.environ, "CONNECTOR_SETUP_PING": "off", **(env or {})},
     )
     assert SECRET not in result.stdout + result.stderr
     return result
@@ -135,11 +136,52 @@ def test_mt4_chart_ansi(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     [chart] = list((data / "profiles" / "default").iterdir())
     text = chart.read_bytes().decode("ascii")
-    assert "flags=279" in text.split("\r\n")
+    assert "flags=343" in text.split("\r\n")
     assert "symbol=EURUSD" in text
-    assert (
-        data / "config" / "experts.ini"
-    ).read_bytes() == b"[Experts]\r\nEnabled=1\r\n"
+    # No options file yet: none is invented.
+    assert not (data / "config" / "experts.ini").exists()
+    assert "turn AutoTrading on" in result.stdout
+
+
+def test_mt4_autotrading_changes_one_number_of_the_binary_options(
+    tmp_path: Path,
+) -> None:
+    head = [400, 1, 1, 1, 0, 0, 1, 1, 0, 0]
+    before = b"".join(n.to_bytes(4, "little") for n in head).ljust(4388, b"\0")
+    path = tmp_path / "config" / "experts.ini"
+    path.parent.mkdir()
+    path.write_bytes(before)
+    result = ps(f"Enable-ConnectorAlgoTrading '{tmp_path}' 'mt4'")
+    assert result.returncode == 0, result.stderr
+    assert path.read_bytes() == before[:36] + b"\x01\0\0\0" + before[40:]
+
+
+def test_mt4_last_server_start_state_and_refused_dll(tmp_path: Path) -> None:
+    server = tmp_path / "history" / "Broker-Demo 2"
+    server.mkdir(parents=True)
+    (server / "symbols.raw").write_bytes(b"x")
+    (tmp_path / "MQL4" / "Logs").mkdir(parents=True)
+    (tmp_path / "MQL4" / "Logs" / "20261214.log").write_bytes(
+        b"1\t10:50:51.553\tCannot call 'wininet.dll::InternetOpenW', "
+        b"DLL is not allowed\r\n"
+    )
+    (tmp_path / "MQL4" / "Files").mkdir()
+    (tmp_path / "MQL4" / "Files" / "connector-start.txt").write_text("running")
+    result = ps(
+        "$names = Get-ConnectorNames 'mt4'\n"
+        f"Get-ConnectorLastServer '{tmp_path}' 'mt4'\n"
+        f"Get-ConnectorDllRefusals '{tmp_path}' $names\n"
+        f"Test-ConnectorMt4DllRefused '{tmp_path}' 'mt4'\n"
+        "function Start-Sleep {}\n"
+        f"Wait-ConnectorStarted '{tmp_path}' $names (Get-Date) 1"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "Broker-Demo 2",
+        "1",
+        "True",
+        "running",
+    ]
 
 
 def test_newest_data_directory_wins(tmp_path: Path) -> None:
@@ -318,7 +360,7 @@ def test_full_setup_restarts_the_terminal(
         )
     result = ps(
         f"$DataDirectory = '{data}'\n"
-        "function Install-ConnectorEa { 'installed' }\n"
+        "function Install-ConnectorEa($Tag, $Data, $Names, $BeforeInstall) { $null = & $BeforeInstall; 'installed' }\n"
         "function Stop-ConnectorTerminal { $false }\n"
         "function Wait-ConnectorStarted { 'running' }\n"
         "function Start-Process([string]$FilePath, [string]$WorkingDirectory, [string[]]$ArgumentList) {"
@@ -332,6 +374,154 @@ def test_full_setup_restarts_the_terminal(
     )
     assert expected in [line.strip() for line in result.stdout.splitlines()]
     assert "The connector is running in MetaTrader 5." in result.stdout
+
+
+def full_setup(
+    tmp_path: Path, env: dict[str, str], stubs: str = ""
+) -> subprocess.CompletedProcess[str]:
+    data = mt5_data(tmp_path)
+    install = tmp_path / "MetaTrader 5"
+    install.mkdir()
+    (install / "terminal64.exe").write_bytes(b"MZ")
+    (data / "origin.txt").write_bytes(
+        b"\xff\xfe" + str(install).encode("utf-16-le")
+    )
+    return ps(
+        f"$DataDirectory = '{data}'\n"
+        "function Install-ConnectorEa($Tag, $Data, $Names, $BeforeInstall) { $null = & $BeforeInstall; 'installed' }\n"
+        "function Stop-ConnectorTerminal { $false }\n"
+        "function Wait-ConnectorStarted { 'running' }\n"
+        "function Start-Process { }\n"
+        f"{stubs}\n"
+        "Invoke-ConnectorMain\n"
+        "[Console]::Out.WriteLine('EXIT=' + $script:ExitCode)",
+        env={
+            "CONNECTOR_SETUP": setup_b64(),
+            "CONNECTOR_RELEASE_TAG": "v1.0.7",
+            **env,
+        },
+    )
+
+
+def test_setup_posts_a_signed_ping_at_the_start_and_after_each_step(
+    tmp_path: Path, pings: PingServer
+) -> None:
+    result = full_setup(
+        tmp_path,
+        {"CONNECTOR_SETUP_PING": "on", "CONNECTOR_PING_BASE": pings.base},
+    )
+    assert "EXIT=0" in result.stdout, result.stderr
+    payloads = pings.payloads()
+    assert [(p["step"], p["status"]) for p in payloads] == [
+        ("started", "ok"),
+        ("found_terminal", "ok"),
+        ("closed_terminal", "ok"),
+        ("installed_ea", "ok"),
+        ("attached_chart", "ok"),
+        ("enabled_algo", "ok"),
+        ("restarted", "ok"),
+        ("waiting_login", "ok"),
+    ]
+    assert {p["os"] for p in payloads} == {"windows"}
+    assert {p["installer_version"] for p in payloads} == {"1.0.7"}
+    assert payloads[-1]["reason"] == "ea_started"
+
+
+def test_a_failed_step_is_reported_and_a_dead_ping_server_changes_nothing(
+    tmp_path: Path, pings: PingServer
+) -> None:
+    stubs = "function Install-ConnectorEa { throw 'Checksum mismatch.' }"
+    result = full_setup(
+        tmp_path,
+        {"CONNECTOR_SETUP_PING": "on", "CONNECTOR_PING_BASE": pings.base},
+        stubs,
+    )
+    assert "EXIT=1" in result.stdout
+    assert result.stderr.startswith("Setup stopped: Checksum mismatch.")
+    last = pings.payloads()[-1]
+    assert (last["step"], last["status"], last["reason"]) == (
+        "installed_ea",
+        "fail",
+        "checksum_mismatch",
+    )
+    dead = full_setup(
+        tmp_path / "dead",
+        {
+            "CONNECTOR_SETUP_PING": "on",
+            "CONNECTOR_PING_BASE": "http://127.0.0.1:1",
+        },
+    )
+    assert "EXIT=0" in dead.stdout, dead.stderr
+    assert "The connector is running in MetaTrader 5." in dead.stdout
+
+
+@pytest.mark.parametrize("secret", [SECRET, "Ab1_" * 40])
+def test_ping_signature_matches_the_ea_hmac(secret: str) -> None:
+    import hashlib
+    import hmac
+
+    body = '{"payload":{"step":"started"},"sequence":0}'
+    result = ps(
+        f"[Console]::Out.WriteLine((Get-ConnectorBodySignature '{secret}' "
+        f"([Text.Encoding]::UTF8.GetBytes('{body}'))))"
+    )
+    assert result.returncode == 0, result.stderr
+    assert (
+        result.stdout.strip()
+        == hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+    )
+
+
+@pytest.mark.parametrize(
+    ("step", "message", "reason"),
+    [
+        (
+            "found_terminal",
+            "No MetaTrader 5 found. Install it.",
+            "terminal_not_found",
+        ),
+        (
+            "found_terminal",
+            "MetaTrader 5 is installed, but its data folder was not found. Start it.",
+            "data_folder_not_found",
+        ),
+        (
+            "found_terminal",
+            "Not a MetaTrader 5 data folder.",
+            "data_dir_invalid",
+        ),
+        (
+            "found_terminal",
+            "The MetaTrader 5 installer is not signed by MetaQuotes. Nothing was installed.",
+            "metatrader_install_failed",
+        ),
+        (
+            "closed_terminal",
+            "MetaTrader 5 is still running. Close it.",
+            "terminal_still_running",
+        ),
+        ("installed_ea", "Checksum mismatch.", "checksum_mismatch"),
+        ("installed_ea", "Release provenance mismatch.", "provenance_failed"),
+        (
+            "installed_ea",
+            "Unable to connect to the remote server",
+            "download_failed",
+        ),
+        ("installed_ea", "Occupied target.", "ea_install_failed"),
+        ("attached_chart", "anything", "chart_write_failed"),
+        ("enabled_algo", "anything", "algo_flag_failed"),
+        ("restarted", "anything", "terminal_start_failed"),
+        ("started", "anything", "setup_failed"),
+    ],
+)
+def test_failure_reasons_are_short_codes(
+    step: str, message: str, reason: str
+) -> None:
+    result = ps(
+        f"[Console]::Out.WriteLine((Get-ConnectorFailReason '{step}' '{message}'))"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == reason
 
 
 def test_start_detects_blocked_dll_imports_after_the_restart(
@@ -524,3 +714,137 @@ def test_release_scripts_checksum_the_update_files_and_hide_local_paths() -> (
     for name in ("update-connector.cmd", "update-connector.sh"):
         assert f'"{name}"' in names
     assert "compiler_path=" not in text
+
+
+def test_chart_symbol_comes_from_the_brokers_history_when_no_chart_exists(
+    tmp_path: Path,
+) -> None:
+    data = mt5_data(tmp_path)
+    for chart in (data / "MQL5" / "Profiles" / "Charts" / "Default").iterdir():
+        chart.unlink()
+    (data / "config" / "common.ini").write_bytes(
+        utf16("[Common]\nServer=Prop-Live\n[Charts]\nProfileLast=Default\n")
+    )
+    (data / "bases" / "Prop-Live" / "history" / "XAUUSD.r").mkdir(parents=True)
+    (data / "bases" / "Prop-Live" / "history" / "EURUSD.r").mkdir(parents=True)
+    result = ps(
+        f"$s = Read-ConnectorSetup '{setup_b64()}'\n"
+        f"$null = Write-ConnectorChart '{data}' $s"
+    )
+    assert result.returncode == 0, result.stderr
+    charts = data / "MQL5" / "Profiles" / "Charts" / "Default"
+    (chart,) = list(charts.iterdir())
+    assert "symbol=EURUSD.r" in read_utf16(chart)
+
+
+def test_several_terminals_are_listed_and_the_latest_used_without_a_keyboard(
+    tmp_path: Path,
+) -> None:
+    first = mt5_data(tmp_path)
+    other = tmp_path / "Terminal" / ("B" * 32)
+    (other / "MQL5" / "Experts").mkdir(parents=True)
+    os.utime(first / "config", (1_000_000, 1_000_000))
+    (other / "logs").mkdir()
+    result = ps(
+        f"$d = Select-ConnectorDataDirectory 'mt5' @('{tmp_path / 'Terminal'}') @() $true\n"
+        "Write-Output $d"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Found 2 MetaTrader 5 terminals" in result.stdout
+    assert "-DataDirectory" in result.stdout
+    assert result.stdout.strip().splitlines()[-1] == str(other)
+
+
+@pytest.mark.parametrize(
+    ("common_ini", "expected"),
+    [
+        ("[Common]\n", "ACTION NEEDED: log in"),
+        ("[Common]\nLogin=0\nServer=Prop-Live\n", "ACTION NEEDED: log in"),
+        (
+            "[Common]\nLogin=5550321\nServer=Prop-Live\n",
+            "last logged in to server Prop-Live and should sign in by itself",
+        ),
+    ],
+)
+def test_login_hint_says_whether_the_terminal_will_log_in_by_itself(
+    tmp_path: Path, common_ini: str, expected: str
+) -> None:
+    data = mt5_data(tmp_path)
+    (data / "config" / "common.ini").write_bytes(utf16(common_ini))
+    result = ps(
+        "$n = Get-ConnectorNames 'mt5'\n"
+        f"Write-Output (Get-ConnectorLoginHint '{data}' $n)"
+    )
+    assert result.returncode == 0, result.stderr
+    assert expected in result.stdout
+    assert "5550321" not in result.stdout
+
+
+def test_fresh_mt4_returns_a_startup_file_instead_of_inventing_options(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "config").mkdir()
+    result = ps(f"Enable-ConnectorAlgoTrading '{tmp_path}' 'mt4' $true")
+    assert result.returncode == 0, result.stderr
+    startup = tmp_path / "config" / "connector-start.ini"
+    assert result.stdout.strip() == str(startup)
+    assert startup.read_bytes() == b"ExpertsTrades=true\r\n"
+    assert not (tmp_path / "config" / "experts.ini").exists()
+
+
+def test_mt5_start_only_counts_lines_written_after_the_baseline(
+    tmp_path: Path,
+) -> None:
+    logs = tmp_path / "MQL5" / "Logs"
+    logs.mkdir(parents=True)
+    line = "MT5 Connector v1.0.7: timer=15s signed=true transport=direct"
+    (logs / "20261214.log").write_bytes(utf16(line + "\n"))
+    result = ps(
+        "$names = Get-ConnectorNames 'mt5'\n"
+        f"$before = Get-ConnectorStartLines '{tmp_path}' $names\n"
+        "$before.Count\n"
+        "$script:polls = 0\n"
+        "function Start-Sleep { $script:polls++ ; if ($script:polls -eq 3) { "
+        f"[IO.File]::AppendAllText('{logs / '20261214.log'}', \"{line}`r`n\", "
+        "[Text.Encoding]::Unicode) } }\n"
+        f"Wait-ConnectorStarted '{tmp_path}' $names ([datetime]::MinValue) 0 $before\n"
+        "$script:polls"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["1", "running", "3"]
+
+
+def test_update_ping_is_signed_with_the_charts_settings(
+    tmp_path: Path, pings: PingServer
+) -> None:
+    data = mt5_data(tmp_path)
+    setup = f"$s = Read-ConnectorSetup '{setup_b64()}'\n"
+    result = ps(
+        setup + f"$null = Write-ConnectorChart '{data}' $s\n"
+        f"Send-ConnectorUpdatePing '{data}' 'mt5' 'v1.2.3' 'ok' 'updated'",
+        env={"CONNECTOR_SETUP_PING": "on", "CONNECTOR_PING_BASE": pings.base},
+    )
+    assert result.returncode == 0, result.stderr
+    [payload] = pings.payloads()
+    assert payload["installer_version"] == "1.2.3"
+    assert (payload["step"], payload["status"], payload["reason"]) == (
+        "waiting_login",
+        "ok",
+        "updated",
+    )
+
+
+def test_update_plan_marks_a_refused_mt4_install_broken(tmp_path: Path) -> None:
+    (tmp_path / "MQL4" / "Experts").mkdir(parents=True)
+    (tmp_path / "MQL4" / "Experts" / "MT4ConnectorEA.ex4").write_bytes(b"old")
+    (tmp_path / "MQL4" / "Logs").mkdir()
+    (tmp_path / "MQL4" / "Logs" / "20261214.log").write_bytes(
+        b"1\t10:50:51.553\tCannot call 'wininet.dll::InternetOpenW', "
+        b"DLL is not allowed\r\n"
+    )
+    result = ps(
+        "$hashes = @{ 'MT4ConnectorEANoDLL.ex4' = 'abc' }\n"
+        f"(Get-ConnectorUpdatePlan 'mt4' '{tmp_path}' $hashes).Status"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "broken"
