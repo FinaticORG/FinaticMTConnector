@@ -43,7 +43,7 @@ jobs:
           $PSVersionTable | ConvertTo-Json -Compress
           uv run pytest tests/release/test_ea_installer.py tests/release/test_setup_connector_ps.py tests/release/test_white_label.py -q -rP -o junit_logging=all --junitxml=installer-results.xml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: installer-fixtures-${{ matrix.shell }}
